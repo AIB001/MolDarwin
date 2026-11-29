@@ -132,11 +132,37 @@ def find_cadd_executable(
     *,
     extra_dirs: Sequence[str | Path] = (),
 ) -> str | None:
-    """Resolve a CADD/agent executable across PATH, venv base bin dirs, and runtime roots."""
+    """Resolve a CADD/agent executable across explicit overrides, PATH, and venv base bin dirs."""
+    # 1. Explicit caller/operator overrides take precedence cleanly
+    override_dirs: list[Path] = []
+    for item in extra_dirs:
+        p = Path(item).expanduser()
+        if p.is_dir():
+            override_dirs.append(p)
+    for tok in os.environ.get(ENV_EXTRA_BIN_DIRS, "").split(os.pathsep):
+        if tok.strip():
+            p = Path(tok.strip()).expanduser()
+            if p.is_dir():
+                override_dirs.append(p)
+    raw_root = os.environ.get(ENV_RUNTIME_ROOT, "").strip()
+    if raw_root:
+        rt = Path(raw_root).expanduser()
+        for sub in ("bin", "gnina", "unidock", "codex"):
+            p = rt / sub
+            if p.is_dir():
+                override_dirs.append(p)
+    for folder in override_dirs:
+        candidate = folder / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+
+    # 2. Standard PATH
     direct = shutil.which(name)
     if direct:
         return direct
-    for folder in _candidate_bin_dirs(extra_dirs=extra_dirs):
+
+    # 3. Symlink-penetrating venv / base interpreter bin directories
+    for folder in _candidate_bin_dirs():
         candidate = folder / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
