@@ -374,14 +374,212 @@ def infer_complementary_buckets(core_smiles: str, reaction_name: str) -> list[st
     return complements
 
 
+def build_fpsim2_index_from_catalog(
+    db_path: str | Path,
+    h5_path: str | Path | None = None,
+    *,
+    fp_type: str = "Morgan",
+    radius: int = 2,
+    n_bits: int = 2048,
+    max_rows: int | None = None,
+) -> dict[str, Any]:
+    """Build a paired FPSim2 HDF5 fingerprint index keyed by SQLite ``compounds.rowid``.
+
+    Enables millisecond Tanimoto nearest-neighbor search across multi-million-row local
+    supplier catalogs whenever ``FPSim2`` is installed. Fails honestly if ``FPSim2`` is
+    absent (Hard Constraint 7).
+    """
+    try:
+        from FPSim2.io import create_db_file
+    except ImportError as exc:
+        return {
+            "schema": "moldarwin-fpsim2-index/1",
+            "status": "unavailable",
+            "reason": f"FPSim2 not installed ({exc})",
+            "db_path": str(Path(db_path).resolve()),
+            "h5_path": None,
+        }
+
+    src_db = Path(db_path).resolve()
+    if not src_db.is_file():
+        raise FileNotFoundError(f"catalog index not found: {src_db}")
+    dest_h5 = Path(h5_path).resolve() if h5_path is not None else src_db.with_suffix(".h5")
+    dest_h5.parent.mkdir(parents=True, exist_ok=True)
+    if dest_h5.exists():
+        dest_h5.unlink()
+
+    conn = sqlite3.connect(str(src_db))
+    try:
+        sql = "SELECT canonical_smiles, rowid FROM compounds ORDER BY rowid ASC"
+        if max_rows is not None:
+            sql += f" LIMIT {max(1, int(max_rows))}"
+        mols_source = [(str(smi), int(rid)) for smi, rid in conn.execute(sql).fetchall()]
+    finally:
+        conn.close()
+
+    if not mols_source:
+        raise ValueError(f"catalog {src_db} contains zero indexed compounds")
+
+    create_db_file(
+        mols_source=mols_source,
+        filename=str(dest_h5),
+        mol_format="smiles",
+        fp_type=fp_type,
+        fp_params={"radius": int(radius), "fpSize": int(n_bits)},
+    )
+    return {
+        "schema": "moldarwin-fpsim2-index/1",
+        "status": "built",
+        "db_path": str(src_db),
+        "h5_path": str(dest_h5),
+        "indexed_compounds": len(mols_source),
+        "fp_type": fp_type,
+        "radius": int(radius),
+        "n_bits": int(n_bits),
+    }
+
+
+def search_similar_in_catalog(
+    db_path: str | Path,
+    query_smiles: str,
+    *,
+    fpsim2_index: str | Path | None = None,
+    min_tanimoto: float = 0.55,
+    top_k: int = 3,
+    mw_window: float = 90.0,
+    clogp_window: float = 1.8,
+    scan_limit: int = 2500,
+) -> dict[str, Any]:
+    """Find exact matches or closest purchasable structural analogs in a local catalog.
+
+    Automatically uses ``FPSim2`` HDF5 search when both ``FPSim2`` and a paired ``.h5``
+    index exist; otherwise falls back cleanly to RDKit Morgan Tanimoto over a
+    physicochemically windowed SQLite slice so purchasable-analog rescue always works.
+    """
+    from rdkit import Chem, DataStructs
+    from rdkit.Chem import Descriptors, rdFingerprintGenerator
+
+    src_db = Path(db_path).resolve()
+    if not src_db.is_file():
+        raise FileNotFoundError(f"catalog index not found: {src_db}")
+
+    qmol = Chem.MolFromSmiles(query_smiles)
+    if qmol is None:
+        raise ValueError(f"invalid query SMILES: {query_smiles!r}")
+    q_can = Chem.MolToSmiles(qmol, canonical=True)
+    exact = lookup_exact_smiles(src_db, [q_can]).get(q_can, [])
+
+    h5_cand = (
+        Path(fpsim2_index).resolve()
+        if fpsim2_index is not None
+        else src_db.with_suffix(".h5")
+    )
+    neighbors: list[dict[str, Any]] = []
+    backend = "rdkit_sqlite_window"
+
+    if h5_cand.is_file():
+        try:
+            from FPSim2 import FPSim2Engine
+
+            eng = FPSim2Engine(str(h5_cand), in_memory_fps=False)
+            raw_hits = eng.on_disk_similarity(q_can, float(min_tanimoto))
+            top_hits = sorted(
+                ((int(mid), float(sim)) for mid, sim in raw_hits),
+                key=lambda item: (-item[1], item[0]),
+            )[: max(1, int(top_k))]
+            if top_hits:
+                rids = [mid for mid, _ in top_hits]
+                sim_by_rid = dict(top_hits)
+                placeholders = ",".join("?" for _ in rids)
+                conn = sqlite3.connect(str(src_db))
+                try:
+                    rows = conn.execute(
+                        f"SELECT rowid, supplier_id, canonical_smiles, mw, clogp "
+                        f"FROM compounds WHERE rowid IN ({placeholders})",
+                        rids,
+                    ).fetchall()
+                finally:
+                    conn.close()
+                for rid, sid, smi, mw, clogp in rows:
+                    neighbors.append({
+                        "supplier_id": str(sid),
+                        "smiles": str(smi),
+                        "tanimoto": round(float(sim_by_rid[int(rid)]), 4),
+                        "mw": float(mw),
+                        "clogp": float(clogp),
+                        "exact_match": str(smi) == q_can,
+                    })
+                neighbors.sort(key=lambda r: (-r["tanimoto"], r["mw"], r["supplier_id"]))
+            backend = "fpsim2_h5"
+        except Exception:  # noqa: BLE001
+            backend = "rdkit_sqlite_window"
+
+    if backend == "rdkit_sqlite_window":
+        q_mw = float(Descriptors.MolWt(qmol))
+        q_clogp = float(Descriptors.MolLogP(qmol))
+        fpgen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+        q_fp = fpgen.GetFingerprint(qmol)
+        conn = sqlite3.connect(str(src_db))
+        try:
+            rows = conn.execute(
+                """
+                SELECT supplier_id, canonical_smiles, mw, clogp
+                FROM compounds
+                WHERE mw BETWEEN ? AND ? AND clogp BETWEEN ? AND ?
+                ORDER BY ABS(mw - ?) ASC, ABS(clogp - ?) ASC
+                LIMIT ?
+                """,
+                (
+                    q_mw - float(mw_window),
+                    q_mw + float(mw_window),
+                    q_clogp - float(clogp_window),
+                    q_clogp + float(clogp_window),
+                    q_mw,
+                    q_clogp,
+                    max(1, int(scan_limit)),
+                ),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        scored: list[dict[str, Any]] = []
+        for sid, smi, mw, clogp in rows:
+            cmol = Chem.MolFromSmiles(str(smi))
+            if cmol is None:
+                continue
+            sim = float(DataStructs.TanimotoSimilarity(q_fp, fpgen.GetFingerprint(cmol)))
+            if sim >= float(min_tanimoto):
+                scored.append({
+                    "supplier_id": str(sid),
+                    "smiles": str(smi),
+                    "tanimoto": round(sim, 4),
+                    "mw": float(mw),
+                    "clogp": float(clogp),
+                    "exact_match": str(smi) == q_can,
+                })
+        scored.sort(key=lambda r: (-r["tanimoto"], r["mw"], r["supplier_id"]))
+        neighbors = scored[: max(1, int(top_k))]
+
+    return {
+        "query_smiles": q_can,
+        "exact_match": bool(exact),
+        "exact_supplier_ids": exact,
+        "backend": backend,
+        "min_tanimoto": float(min_tanimoto),
+        "nearest_purchasable": neighbors,
+    }
+
+
 __all__ = [
     "CATALOG_INDEX_SCHEMA",
     "DEFAULT_BUILDING_BLOCK_ELEMENTS",
     "REACTION_PARTNER_BUCKETS",
     "REACTIVE_BUCKET_SMARTS",
     "build_building_block_index",
+    "build_fpsim2_index_from_catalog",
     "infer_complementary_buckets",
     "lookup_exact_smiles",
     "query_building_blocks",
     "read_catalog_metadata",
+    "search_similar_in_catalog",
 ]

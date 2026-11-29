@@ -6,10 +6,12 @@ from moldarwin.evolve.catalog import (
     REACTION_PARTNER_BUCKETS,
     REACTIVE_BUCKET_SMARTS,
     build_building_block_index,
+    build_fpsim2_index_from_catalog,
     infer_complementary_buckets,
     lookup_exact_smiles,
     query_building_blocks,
     read_catalog_metadata,
+    search_similar_in_catalog,
 )
 from moldarwin.evolve.engine import (
     BIOISOSTERE_MUTATIONS,
@@ -34,6 +36,7 @@ __all__ = [
     "REACTION_PARTNER_BUCKETS",
     "REACTIVE_BUCKET_SMARTS",
     "build_building_block_index",
+    "build_fpsim2_index_from_catalog",
     "enumerate_reaction_analogs",
     "generate_bioisostere_analogs",
     "infer_complementary_buckets",
@@ -42,4 +45,5 @@ __all__ = [
     "query_building_blocks",
     "rank_evolution_generation",
     "read_catalog_metadata",
+    "search_similar_in_catalog",
 ]

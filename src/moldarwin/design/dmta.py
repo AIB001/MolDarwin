@@ -163,11 +163,28 @@ def score_drug_design_mpo(
                 has_basic_amine = True
             soft_spots.append({"motif": name, "remedy": remedy})
 
-    # hERG risk heuristic (basic amine + elevated lipophilicity, Evidence: literature)
-    herg_risk = (
-        "high" if (has_basic_amine and clogp > 3.5)
-        else ("moderate" if (has_basic_amine and clogp > 2.5) or clogp > 5.0 else "low")
-    )
+    # hERG risk: prefer trained ADMET-AI / OpenADMET probability when supplied; fallback to heuristic
+    ann = molcat_annotations or {}
+    herg_prob_raw = ann.get("herg_prob")
+    if herg_prob_raw is not None and math.isfinite(float(herg_prob_raw)):
+        hp = float(herg_prob_raw)
+        herg_risk = "high" if hp >= 0.5 else ("moderate" if hp >= 0.3 else "low")
+        herg_source = str(ann.get("admet_source") or "admet_ai")
+    else:
+        herg_risk = (
+            "high" if (has_basic_amine and clogp > 3.5)
+            else ("moderate" if (has_basic_amine and clogp > 2.5) or clogp > 5.0 else "low")
+        )
+        herg_source = "rdkit_heuristic"
+
+    # Solubility: prefer trained AqSolDB logS when supplied; fallback to RDKit Delaney ESOL
+    sol_raw = ann.get("solubility_aqsoldb")
+    if sol_raw is not None and math.isfinite(float(sol_raw)):
+        effective_log_s = float(sol_raw)
+        solubility_source = str(ann.get("admet_source") or "admet_ai")
+    else:
+        effective_log_s = esol_log_s
+        solubility_source = "rdkit_esol"
 
     # Profile-specific continuous MPO desirability components in [0, 1]
     if profile == "cns":
@@ -178,7 +195,7 @@ def score_drug_design_mpo(
             "tpsa": _desirability_trapezoid(tpsa, 20.0, 40.0, 90.0, 120.0),
             "hbd": _desirability_upper(float(hbd), 0.5, 3.5),
             "basic_pka_proxy": 0.4 if (has_basic_amine and clogp > 3.0) else (0.75 if has_basic_amine else 1.0),
-            "esol_solubility": _desirability_lower(esol_log_s, -6.0, -3.5),
+            "esol_solubility": _desirability_lower(effective_log_s, -6.0, -3.5),
         }
     elif profile == "ppi_bro5":
         comps = {
@@ -187,7 +204,7 @@ def score_drug_design_mpo(
             "tpsa": _desirability_trapezoid(tpsa, 30.0, 60.0, 150.0, 200.0),
             "hbd": _desirability_upper(float(hbd), 4.0, 7.0),
             "rotb": _desirability_upper(float(rotb), 10.0, 16.0),
-            "esol_solubility": _desirability_lower(esol_log_s, -7.0, -4.0),
+            "esol_solubility": _desirability_lower(effective_log_s, -7.0, -4.0),
         }
     else:  # oral
         comps = {
@@ -197,7 +214,7 @@ def score_drug_design_mpo(
             "hbd": _desirability_upper(float(hbd), 2.0, 5.0),
             "rotb": _desirability_upper(float(rotb), 7.0, 12.0),
             "fsp3": _desirability_lower(fsp3, 0.05, 0.35),
-            "esol_solubility": _desirability_lower(esol_log_s, -6.0, -3.0),
+            "esol_solubility": _desirability_lower(effective_log_s, -6.0, -3.0),
         }
 
     mpo_raw = sum(comps.values()) / len(comps)
@@ -205,6 +222,12 @@ def score_drug_design_mpo(
         mpo_raw *= 0.85
     if herg_risk == "high":
         mpo_raw *= 0.85
+    dili_raw = ann.get("dili_prob")
+    ames_raw = ann.get("ames_prob")
+    if dili_raw is not None and math.isfinite(float(dili_raw)) and float(dili_raw) >= 0.7:
+        mpo_raw *= 0.90
+    if ames_raw is not None and math.isfinite(float(ames_raw)) and float(ames_raw) >= 0.7:
+        mpo_raw *= 0.90
 
     # Potency & selectivity efficiency metrics when binding energies are supplied
     efficiency: dict[str, float | None] = {
@@ -285,6 +308,8 @@ def score_drug_design_mpo(
         "hard_red_flags": hard_flags,
         "has_pains": has_pains,
         "herg_risk": herg_risk,
+        "herg_source": herg_source,
+        "solubility_source": solubility_source,
         "metabolic_soft_spots": soft_spots,
         "molcat_plugins": molcat_summary,
     }

@@ -391,7 +391,15 @@ def enumerate_reaction_analogs(
     for idx_p in protected_set:
         core_mol.GetAtomWithIdx(idx_p).SetProp("_protected", "1")
 
-    catalog_path = Path(catalog_db).resolve() if catalog_db is not None else None
+    catalog_path: Path | None = None
+    if isinstance(catalog_db, str) and catalog_db.strip().lower() == "auto":
+        from moldarwin.runtime.environment import discover_capability_assets
+
+        default_db = discover_capability_assets().get("default_catalog_db")
+        if default_db:
+            catalog_path = Path(default_db).resolve()
+    elif catalog_db is not None:
+        catalog_path = Path(catalog_db).resolve()
     catalog_sources: dict[str, str] | None = None
     core_supplier_ids: list[str] = []
     queried_buckets: list[str] = []

@@ -74,6 +74,69 @@ def public_page(page: dict[str, Any]) -> dict[str, Any]:
             "provenance": public_descriptor(page.get("provenance", []))}
 
 
+_SCIENTIFIC_DATA_SUFFIXES = frozenset({
+    ".xls", ".xlsx", ".csv", ".tsv", ".sdf", ".mol", ".mol2", ".pdb", ".cif",
+    ".mmcif", ".smi", ".gz", ".zip", ".parquet", ".json", ".xml",
+})
+_DISGUISED_HTML_RE = re.compile(
+    r"(^\s*(<!doctype\s+html|<html\b|<head\b)|g-recaptcha|captcha|verify\s+you\s+are\s+human|"
+    r"cf-challenge|cloudflare\s+ray\s+id|just\s+a\s+moment)",
+    re.IGNORECASE,
+)
+
+
+def inspect_scientific_payload(
+    url_or_path: str,
+    body_head: bytes,
+    *,
+    content_type: str = "",
+    status_code: int | None = 200,
+) -> dict[str, Any]:
+    """Detect HTML/CAPTCHA/anti-bot pages masquerading as scientific data downloads.
+
+    Only flags successful (``status_code == 200`` or local file) payloads whose filename/URL
+    promises a scientific data format (e.g. ``.xls``, ``.sdf``, ``.cif``, ``.csv``) yet whose
+    bytes begin with HTML or CAPTCHA challenge markup (empirically caught on PMC supplement
+    reCAPTCHA pages disguised as ``.xls`` workbooks).
+    """
+    if status_code is not None and int(status_code) != 200:
+        return {"disguised_html": False, "reason": None}
+    parsed_path = urlsplit(url_or_path).path if "://" in url_or_path else url_or_path
+    suffix = Path(parsed_path).suffix.lower()
+    if suffix not in _SCIENTIFIC_DATA_SUFFIXES:
+        return {"disguised_html": False, "reason": None}
+
+    head_text = body_head[:2048].decode("utf-8", errors="replace")
+    ct_lower = content_type.lower()
+    if suffix not in {".xml"} and ("text/html" in ct_lower or _DISGUISED_HTML_RE.search(head_text)):
+        return {
+            "disguised_html": True,
+            "reason": (
+                f"expected scientific data ({suffix}) from {public_url(url_or_path)} but received "
+                f"HTML/CAPTCHA payload (content-type={content_type or 'unspecified'})"
+            ),
+        }
+    return {"disguised_html": False, "reason": None}
+
+
+def verify_downloaded_data_file(path: str | Path) -> dict[str, Any]:
+    """Verify a downloaded local scientific file is not an HTML/CAPTCHA wall."""
+    p = Path(path).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"data file not found: {p}")
+    with p.open("rb") as fh:
+        head = fh.read(2048)
+    check = inspect_scientific_payload(str(p), head, status_code=200)
+    return {
+        "path": str(p),
+        "bytes": p.stat().st_size,
+        "sha256": file_hash(p),
+        "valid_scientific_payload": not check["disguised_html"],
+        "disguised_html_detected": check["disguised_html"],
+        "reason": check["reason"],
+    }
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -86,12 +149,16 @@ class _Body:
         self.handle = self.path.open("xb")
         self.sha = hashlib.sha256()
         self.size = 0
+        self._head = bytearray()
         self.closed = False
 
     def write(self, chunk: bytes) -> None:
         self.handle.write(chunk)
         self.sha.update(chunk)
         self.size += len(chunk)
+        if len(self._head) < 2048:
+            need = 2048 - len(self._head)
+            self._head.extend(chunk[:need])
 
     def finish(self, *, complete: bool = False, reason: str | None = None) -> None:
         if self.closed:
@@ -113,7 +180,15 @@ class _Body:
         length = self.attempt["response_headers"].get("content-length", "")
         if complete and not self.decoded and length.isdigit() and int(length) != self.size:
             complete, reason = False, "content_length_mismatch"
-        self.attempt["body"] = {
+        req_url = str((self.attempt.get("request") or {}).get("url") or "")
+        ct = str((self.attempt.get("response_headers") or {}).get("content-type") or "")
+        integrity = inspect_scientific_payload(
+            req_url,
+            bytes(self._head),
+            content_type=ct,
+            status_code=self.attempt.get("status_code"),
+        )
+        body_meta: dict[str, Any] = {
             "path": relative, "sha256": sha, "bytes": self.size,
             "storage_encoding": "binary",
             "digest_scope": "http_content_decoded_body" if self.decoded else "http_content_encoded_body",
@@ -121,6 +196,10 @@ class _Body:
             "complete": complete, "incomplete_reason": None if complete else reason or "stream_not_consumed",
             "encoded_original_available": not self.decoded and complete,
         }
+        if integrity["disguised_html"]:
+            body_meta["disguised_html_detected"] = True
+            body_meta["disguised_html_reason"] = integrity["reason"]
+        self.attempt["body"] = body_meta
         self.attempt["body_finished_at"] = _now()
 
 

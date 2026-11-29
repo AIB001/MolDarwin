@@ -6,7 +6,6 @@ import importlib
 import importlib.metadata
 import os
 import re
-import shutil
 import sys
 from typing import Any
 
@@ -86,15 +85,33 @@ def diagnose(*, prism_python: str | None = None) -> dict[str, Any]:
             simulation["scope"] = "executables only; not a successful PRISM build or affinity calculation"
         except Exception as error:
             simulation = {"ready": False, "problem": str(error)}
+    from moldarwin.runtime.environment import (
+        CLI_ENGINES,
+        discover_capability_assets,
+        find_cadd_executable,
+    )
+
+    cadd_executables = {
+        name: path
+        for name in CLI_ENGINES
+        if (path := find_cadd_executable(name)) is not None
+    }
+    capability_assets = discover_capability_assets()
+
     readiness = {"planning": True, "active": active, "cascade": bool(cascade), "quarry": bool(quarry),
-                 "mcp": mcp["ready"], "prism-build-tools": simulation["ready"]}
+                 "mcp": mcp["ready"], "prism-build-tools": simulation["ready"],
+                 "admet_ai": bool(capability_assets["admet_ai"]["available"]),
+                 "building_block_catalog": bool(capability_assets["default_catalog_db"])}
     return {
         "python": sys.executable, "python_version": sys.version.split()[0],
         "readiness": readiness, "packages": packages, "active_dependencies": active_packages,
         "quarry_dependencies": quarry_packages,
         "infrastructure": infrastructure,
         "components": components, "mcp": mcp, "simulation": simulation,
-        "advisors": {"claude_cli_installed": shutil.which("claude") is not None,
+        "cadd_executables": cadd_executables,
+        "capability_assets": capability_assets,
+        "advisors": {"claude_cli_installed": find_cadd_executable("claude") is not None,
+                     "codex_cli_installed": find_cadd_executable("codex") is not None,
                      "api_key_present": {provider: bool(os.environ.get(key, "").strip())
                                          for provider, key in (("openai", "OPENAI_API_KEY"),
                                                                ("anthropic", "ANTHROPIC_API_KEY"),

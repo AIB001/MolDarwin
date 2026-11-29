@@ -23,6 +23,16 @@ from moldarwin.design.dmta import (
     score_drug_design_mpo,
     select_a_optimal_dmta_batch,
 )
+from moldarwin.design.molcat_bridge import (
+    ADMET_AI_SCHEMA,
+    MEDCHEM_BATCH_SCHEMA,
+    MOLCAT_BRIDGE_SCHEMA,
+    find_purchasable_analogs,
+    probe_molcat_backends,
+    profile_candidates_with_molcat,
+    run_admet_ai_predictions,
+    run_medchem_and_standardize,
+)
 from moldarwin.design.pocket import (
     POCKET_PROFILE_SCHEMA,
     SELECTIVITY_MAP_SCHEMA,
@@ -39,22 +49,30 @@ from moldarwin.design.sar import (
 )
 
 __all__ = [
+    "ADMET_AI_SCHEMA",
     "A_OPTIMAL_DMTA_SCHEMA",
     "DECONFOUND_SCHEMA",
     "DESIGN_DOSSIER_SCHEMA",
     "EHVI_RANKING_SCHEMA",
     "FREE_WILSON_SCHEMA",
+    "MEDCHEM_BATCH_SCHEMA",
     "MMP_DECOMPOSITION_SCHEMA",
+    "MOLCAT_BRIDGE_SCHEMA",
     "MPO_PROFILE_SCHEMA",
     "POCKET_PROFILE_SCHEMA",
     "SELECTIVITY_MAP_SCHEMA",
     "build_design_dossier",
     "deconfound_sar_signal",
     "decompose_congeneric_series",
+    "find_purchasable_analogs",
     "fit_bayesian_free_wilson",
     "map_isoform_selectivity_vectors",
+    "probe_molcat_backends",
     "profile_3d_pocket_and_vectors",
+    "profile_candidates_with_molcat",
     "rank_candidates_ehvi",
+    "run_admet_ai_predictions",
+    "run_medchem_and_standardize",
     "score_drug_design_mpo",
     "select_a_optimal_dmta_batch",
 ]

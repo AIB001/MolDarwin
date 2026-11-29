@@ -13,11 +13,22 @@ import math
 import os
 import shutil
 import subprocess
+import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 ENV_SCHEMA = "moldarwin-environment/1"
 BUDGET_ESTIMATE_SCHEMA = "moldarwin-budget-estimate/1"
+CAPABILITY_ASSETS_SCHEMA = "moldarwin-capability-assets/1"
+
+#: Environment variables for permanent, portable capability discovery across any host/container.
+ENV_EXTRA_BIN_DIRS = "MOLDARWIN_EXTRA_BIN_DIRS"
+ENV_RUNTIME_ROOT = "MOLDARWIN_RUNTIME_ROOT"
+ENV_ADMET_PYTHON = "MOLDARWIN_ADMET_PYTHON"
+ENV_CATALOG_DB = "MOLDARWIN_CATALOG_DB"
+ENV_CATALOG_DIR = "MOLDARWIN_CATALOG_DIR"
+ENV_FORBIDDEN_GPUS = "MOLDARWIN_FORBIDDEN_GPUS"
 
 #: Default thresholds classifying a GPU as safe/idle for autonomous allocation
 #: (Evidence: convention, avoiding active multi-tenant jobs while tolerating desktop/driver contexts).
@@ -28,18 +39,30 @@ CLI_ENGINES: tuple[str, ...] = (
     "unidock",
     "gnina",
     "gmx",
+    "gmx_mpi",
     "MMPBSA.py",
     "antechamber",
+    "parmchk2",
+    "tleap",
+    "propka3",
     "obabel",
     "smina",
     "vina",
     "boltz",
     "chai",
+    "aizynthcli",
+    "openadmet",
+    "mc_first_pass",
+    "codex",
+    "claude",
 )
 
 PY_ENGINES: tuple[str, ...] = (
     "rdkit",
     "meeko",
+    "gemmi",
+    "pdbfixer",
+    "posebusters",
     "openmm",
     "mdtraj",
     "MDAnalysis",
@@ -48,7 +71,184 @@ PY_ENGINES: tuple[str, ...] = (
     "torch",
     "scipy",
     "sklearn",
+    "duckdb",
+    "medchem",
+    "admet_ai",
+    "FPSim2",
+    "chembl_structure_pipeline",
 )
+
+MOLCAT_OPTIONAL_BACKENDS: tuple[str, ...] = (
+    "posebusters",
+    "medchem",
+    "admet_ai",
+    "FPSim2",
+    "chembl_structure_pipeline",
+    "duckdb",
+    "onnxruntime",
+    "mordred",
+)
+
+
+def _candidate_bin_dirs(extra_dirs: Sequence[str | Path] = ()) -> list[Path]:
+    """Build deterministic binary search directories penetrating venv symlinks."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | Path | None) -> None:
+        if not raw:
+            return
+        p = Path(raw).expanduser()
+        key = str(p)
+        if key not in seen and p.is_dir():
+            seen.add(key)
+            dirs.append(p)
+
+    # 1. Current interpreter bin dir and its symlink-resolved base environment bin dir
+    exe = Path(sys.executable)
+    _add(exe.parent)
+    with contextlib.suppress(OSError):
+        _add(exe.resolve().parent)
+
+    # 2. Explicit MOLDARWIN_EXTRA_BIN_DIRS
+    raw_extra = os.environ.get(ENV_EXTRA_BIN_DIRS, "")
+    for item in raw_extra.split(os.pathsep):
+        _add(item.strip())
+
+    # 3. Standard runtime root subdirectories (e.g. <root>/bin, <root>/gnina, <root>/unidock)
+    raw_root = os.environ.get(ENV_RUNTIME_ROOT, "").strip()
+    if raw_root:
+        rt = Path(raw_root).expanduser()
+        for sub in ("bin", "gnina", "unidock", "codex"):
+            _add(rt / sub)
+
+    for item in extra_dirs:
+        _add(item)
+    return dirs
+
+
+def find_cadd_executable(
+    name: str,
+    *,
+    extra_dirs: Sequence[str | Path] = (),
+) -> str | None:
+    """Resolve a CADD/agent executable across PATH, venv base bin dirs, and runtime roots."""
+    direct = shutil.which(name)
+    if direct:
+        return direct
+    for folder in _candidate_bin_dirs(extra_dirs=extra_dirs):
+        candidate = folder / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def resolve_admet_python(explicit: str | Path | None = None) -> str | None:
+    """Locate an executable Python interpreter for isolated ADMET-AI inference."""
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    env_val = os.environ.get(ENV_ADMET_PYTHON, "").strip()
+    if env_val:
+        candidates.append(Path(env_val).expanduser())
+    rt_root = os.environ.get(ENV_RUNTIME_ROOT, "").strip()
+    if rt_root:
+        candidates.append(Path(rt_root).expanduser() / "admet-venv" / "bin" / "python")
+    # Also check sibling runtime/admet-venv next to the current venv root
+    with contextlib.suppress(OSError):
+        venv_root = Path(sys.executable).parent.parent
+        candidates.append(venv_root.parent / "runtime" / "admet-venv" / "bin" / "python")
+
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand.resolve())
+    return None
+
+
+def discover_catalog_dbs(explicit: str | Path | None = None) -> list[Path]:
+    """Locate registered SQLite building-block catalog databases without hardcoding run paths."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if p.is_file():
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                found.append(rp)
+
+    if explicit is not None:
+        _add(Path(explicit).expanduser())
+    raw_db = os.environ.get(ENV_CATALOG_DB, "").strip()
+    if raw_db:
+        for tok in raw_db.split(os.pathsep):
+            if tok.strip():
+                _add(Path(tok.strip()).expanduser())
+    raw_dir = os.environ.get(ENV_CATALOG_DIR, "").strip()
+    if raw_dir:
+        cdir = Path(raw_dir).expanduser()
+        if cdir.is_dir():
+            for item in sorted(cdir.glob("*.sqlite")):
+                _add(item)
+    # Portable sibling convention: <venv_parent>/catalogs/*.sqlite
+    with contextlib.suppress(OSError):
+        sibling_cat = Path(sys.executable).parent.parent.parent / "catalogs"
+        if sibling_cat.is_dir():
+            for item in sorted(sibling_cat.glob("*.sqlite")):
+                _add(item)
+    return found
+
+
+def discover_capability_assets(
+    *,
+    admet_python: str | Path | None = None,
+    catalog_db: str | Path | None = None,
+) -> dict[str, Any]:
+    """Discover persistent cross-pillar capability assets (MolCat extras, isolated workers, catalogs)."""
+    in_proc_admet = importlib.util.find_spec("admet_ai") is not None
+    iso_admet = resolve_admet_python(admet_python)
+    admet_mode = "in_process" if in_proc_admet else ("isolated_worker" if iso_admet else "unavailable")
+
+    molcat_extras = {
+        mod: (importlib.util.find_spec(mod) is not None)
+        for mod in MOLCAT_OPTIONAL_BACKENDS
+    }
+    if admet_mode != "unavailable":
+        molcat_extras["admet_ai"] = True
+
+    catalogs: list[dict[str, Any]] = []
+    for db_path in discover_catalog_dbs(catalog_db):
+        entry: dict[str, Any] = {
+            "name": db_path.stem,
+            "path": str(db_path),
+            "fpsim2_index": None,
+        }
+        h5_cand = db_path.with_suffix(".h5")
+        if h5_cand.is_file():
+            entry["fpsim2_index"] = str(h5_cand)
+        try:
+            from moldarwin.evolve.catalog import read_catalog_metadata
+
+            meta = read_catalog_metadata(db_path)
+            entry["compounds_indexed"] = meta.get("compounds_indexed")
+            entry["bucket_counts"] = meta.get("bucket_counts")
+            entry["schema"] = meta.get("schema")
+        except Exception:  # noqa: BLE001
+            entry["schema"] = "unreadable"
+        catalogs.append(entry)
+
+    return {
+        "schema": CAPABILITY_ASSETS_SCHEMA,
+        "admet_ai": {
+            "mode": admet_mode,
+            "available": admet_mode != "unavailable",
+            "isolated_python": iso_admet,
+        },
+        "molcat_optional_backends": molcat_extras,
+        "catalogs": catalogs,
+        "default_catalog_db": catalogs[0]["path"] if catalogs else None,
+        "default_fpsim2_index": catalogs[0]["fpsim2_index"] if catalogs else None,
+    }
 
 
 def _parse_int_list(raw: str | None) -> list[int] | None:
@@ -75,6 +275,7 @@ def _probe_gpus(
         if allowed_gpus is not None
         else _parse_int_list(os.environ.get("MOLDARWIN_ALLOWED_GPUS"))
     )
+    forbidden_set = set(_parse_int_list(os.environ.get(ENV_FORBIDDEN_GPUS)) or ())
 
     nvsmi = shutil.which("nvidia-smi")
     if not nvsmi:
@@ -137,7 +338,8 @@ def _probe_gpus(
             continue
 
         is_idle = (mem_used <= gpu_idle_mem_mb) and (util <= gpu_idle_util_pct)
-        is_allowed = (explicit_allowed is None) or (idx in explicit_allowed)
+        is_forbidden = idx in forbidden_set
+        is_allowed = (not is_forbidden) and ((explicit_allowed is None) or (idx in explicit_allowed))
         rec = {
             "index": idx,
             "name": name,
@@ -146,6 +348,7 @@ def _probe_gpus(
             "utilization_gpu_pct": util,
             "idle": is_idle,
             "allowed": is_allowed,
+            "forbidden": is_forbidden,
         }
         devices.append(rec)
         if is_idle and is_allowed:
@@ -219,8 +422,15 @@ def probe_environment(
         allowed_gpus=allowed_gpus,
     )
 
-    cli_found = {name: shutil.which(name) for name in CLI_ENGINES if shutil.which(name)}
+    cli_found: dict[str, str] = {}
+    for name in CLI_ENGINES:
+        resolved = find_cadd_executable(name)
+        if resolved:
+            cli_found[name] = resolved
     py_found = [name for name in PY_ENGINES if importlib.util.find_spec(name) is not None]
+    assets = discover_capability_assets()
+    if assets["admet_ai"]["available"] and "admet_ai" not in py_found:
+        py_found.append("admet_ai(isolated)")
 
     pinned_prism = False
     try:
@@ -260,12 +470,13 @@ def probe_environment(
         "engines_cli_paths": cli_found,
         "engines_py": py_found,
         "pinned_prism_available": pinned_prism,
+        "capability_assets": assets,
         "charter": _load_charter(charter_path),
     }
 
 
 def format_environment_card(env: dict[str, Any]) -> str:
-    """Format a compact ~70-120 token environment card for SessionStart or planning."""
+    """Format a compact ~70-130 token environment card for SessionStart or planning."""
     gpus = env.get("gpus") or {}
     idle = gpus.get("idle_gpus", [])
     busy = gpus.get("busy_gpus", [])
@@ -299,6 +510,22 @@ def format_environment_card(env: dict[str, Any]) -> str:
             )
         ),
     ]
+    assets = env.get("capability_assets")
+    if isinstance(assets, dict):
+        asset_parts: list[str] = []
+        admet = assets.get("admet_ai") or {}
+        if admet.get("available"):
+            asset_parts.append(f"admet_ai={admet.get('mode')}")
+        cats = assets.get("catalogs") or []
+        if cats:
+            c0 = cats[0]
+            n_cmp = c0.get("compounds_indexed")
+            tag = f"{c0['name']}({n_cmp})" if n_cmp is not None else c0["name"]
+            if c0.get("fpsim2_index"):
+                tag += "+fpsim2"
+            asset_parts.append(f"catalog={tag}")
+        if asset_parts:
+            lines.append("assets: " + " ".join(asset_parts))
     charter = env.get("charter")
     if isinstance(charter, dict) and charter:
         parts = [f"{k}={v}" for k, v in sorted(charter.items()) if v is not None]

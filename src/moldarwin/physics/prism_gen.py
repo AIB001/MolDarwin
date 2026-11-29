@@ -45,13 +45,15 @@ def qualify_generated_poses(
     sanitize_dir: str | Path | None = None,
     clash_cutoff_A: float = 1.5,
     pocket_contact_cutoff_A: float = 5.0,
+    run_posebusters: bool | str = "auto",
 ) -> dict[str, Any]:
     """Qualify a batch of 3D generated/LLM/co-folded poses before rescoring or PRISM MD.
 
     Runs every pose through :func:`validate_complex_handoff` (3D check, clash check,
-    pocket attachment, optional scorer element compatibility, blank SDF title warning),
-    deduplicates identical ligand bytes by SHA-256, and optionally writes sanitized SDFs
-    into ``sanitize_dir`` for immediate zero-touch PRISM ingestion.
+    pocket attachment, optional scorer element compatibility, blank SDF title warning,
+    and automatic PoseBusters chemical-geometry checking when installed), deduplicates
+    identical ligand bytes by SHA-256, and optionally writes sanitized SDFs into
+    ``sanitize_dir`` for immediate zero-touch PRISM ingestion.
     """
     rec = Path(receptor_pdb).resolve()
     san_root = Path(sanitize_dir).resolve() if sanitize_dir is not None else None
@@ -74,6 +76,7 @@ def qualify_generated_poses(
                 scorer=scorer,
                 clash_cutoff_A=clash_cutoff_A,
                 pocket_contact_cutoff_A=pocket_contact_cutoff_A,
+                run_posebusters=run_posebusters,
             )
         except Exception as exc:
             code = type(exc).__name__

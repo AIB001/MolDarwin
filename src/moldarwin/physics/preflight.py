@@ -301,6 +301,79 @@ def _parse_pdb_heavy_coords(pdb_path: Path) -> list[tuple[str, float, float, flo
     return coords
 
 
+def run_posebusters_check(
+    receptor_pdb: str | Path,
+    ligand_path: str | Path,
+    *,
+    config: str = "dock",
+) -> dict[str, Any]:
+    """Run PoseBusters 3D chemical-geometry and clash checks when installed.
+
+    Never fabricates results when ``posebusters`` is absent (Hard Constraint 7): returns
+    ``status="unavailable"`` honestly so callers know whether full geometry vetting ran.
+    """
+    import importlib.metadata
+
+    try:
+        from posebusters import PoseBusters
+    except ImportError as exc:
+        return {
+            "schema": "moldarwin-posebusters-check/1",
+            "status": "unavailable",
+            "reason": f"posebusters not installed ({exc})",
+            "passed_all": None,
+            "failed_checks": [],
+        }
+
+    rec = Path(receptor_pdb).resolve()
+    lig = Path(ligand_path).resolve()
+    if not rec.is_file() or not lig.is_file():
+        raise FileNotFoundError(f"receptor or ligand not found: {rec}, {lig}")
+
+    try:
+        buster = PoseBusters(config=config)
+        df = buster.bust([str(lig)], None, str(rec))
+        if df is None or len(df) == 0:
+            return {
+                "schema": "moldarwin-posebusters-check/1",
+                "status": "failed",
+                "reason": "PoseBusters returned empty result table",
+                "passed_all": False,
+                "failed_checks": ["empty_result"],
+            }
+        row = df.iloc[0].to_dict()
+        checks: dict[str, bool] = {}
+        failed: list[str] = []
+        for k, v in row.items():
+            if isinstance(v, bool):
+                checks[str(k)] = v
+                if not v:
+                    failed.append(str(k))
+            elif type(v).__name__ in {"bool_", "bool8"}:
+                bv = bool(v)
+                checks[str(k)] = bv
+                if not bv:
+                    failed.append(str(k))
+        return {
+            "schema": "moldarwin-posebusters-check/1",
+            "status": "ran",
+            "config": config,
+            "posebusters_version": importlib.metadata.version("posebusters"),
+            "passed_all": len(failed) == 0,
+            "checks_evaluated": len(checks),
+            "failed_checks": sorted(failed),
+            "checks": checks,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "schema": "moldarwin-posebusters-check/1",
+            "status": "failed",
+            "reason": f"{type(exc).__name__}: {exc}",
+            "passed_all": False,
+            "failed_checks": [type(exc).__name__],
+        }
+
+
 def validate_complex_handoff(
     receptor_pdb: str | Path,
     ligand_path: str | Path,
@@ -309,6 +382,7 @@ def validate_complex_handoff(
     scorer: str | None = None,
     clash_cutoff_A: float = DEFAULT_CLASH_CUTOFF_A,
     pocket_contact_cutoff_A: float = DEFAULT_POCKET_CUTOFF_A,
+    run_posebusters: bool | str = False,
 ) -> dict[str, Any]:
     """Any-Origin 3D complex ingress check before spending docking or MD compute.
 
@@ -422,6 +496,25 @@ def validate_complex_handoff(
                 "unsupported_elements": unsupported,
             })
 
+    pb_report: dict[str, Any] | None = None
+    want_pb = (
+        run_posebusters is True
+        or (isinstance(run_posebusters, str) and run_posebusters.strip().lower() == "auto")
+    )
+    if want_pb and not issues and lig_path.suffix.lower() in {".sdf", ".mol", ".mol2"}:
+        pb_report = run_posebusters_check(rec_path, lig_path, config="dock")
+        if pb_report.get("status") == "ran" and not pb_report.get("passed_all"):
+            issues.append({
+                "code": "F_POSEBUSTERS_GEOMETRY_FAILED",
+                "message": f"PoseBusters failed checks: {pb_report.get('failed_checks', [])}",
+                "failed_checks": pb_report.get("failed_checks", []),
+            })
+        elif pb_report.get("status") == "unavailable" and run_posebusters is True:
+            warnings.append({
+                "code": "W_POSEBUSTERS_UNAVAILABLE",
+                "message": str(pb_report.get("reason") or "posebusters unavailable"),
+            })
+
     return {
         "schema": "moldarwin-complex-handoff-preflight/1",
         "origin": origin,
@@ -441,6 +534,7 @@ def validate_complex_handoff(
             "pocket_contact_cutoff_A": pocket_contact_cutoff_A,
             "thresholds_evidence": "convention",
         },
+        **({"posebusters": pb_report} if pb_report is not None else {}),
         "ready": not issues,
         "blocking_issues": issues,
         "warnings": warnings,

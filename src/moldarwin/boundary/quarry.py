@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from moldarwin.boundary.infra import load
-from moldarwin.data.source_archive import SourceArchive, public_url
+from moldarwin.data.source_archive import SourceArchive, inspect_scientific_payload, public_url
 
 
 @dataclass(frozen=True)
@@ -75,9 +75,22 @@ class Quarry:
                 owner.requests += int(request)
 
         class MeteredStream(httpx.SyncByteStream):
-            def __init__(self, stream: Any, writer: Any = None) -> None:
+            def __init__(
+                self,
+                stream: Any,
+                writer: Any = None,
+                *,
+                req_url: str = "",
+                content_type: str = "",
+                status_code: int | None = None,
+            ) -> None:
                 self.stream = stream
                 self.writer = writer
+                self.req_url = req_url
+                self.content_type = content_type
+                self.status_code = status_code
+                self._head = bytearray()
+                self._integrity_checked = False
 
             def __iter__(self):
                 try:
@@ -86,7 +99,28 @@ class Quarry:
                         if self.writer:
                             self.writer.write(chunk)
                         charge(size=len(chunk))
+                        if not self._integrity_checked:
+                            self._head.extend(chunk[: max(0, 2048 - len(self._head))])
+                            if len(self._head) >= 64:
+                                self._integrity_checked = True
+                                check = inspect_scientific_payload(
+                                    self.req_url,
+                                    bytes(self._head),
+                                    content_type=self.content_type,
+                                    status_code=self.status_code,
+                                )
+                                if check["disguised_html"]:
+                                    raise MolOriginError("disguised_html_payload", str(check["reason"]))
                         yield chunk
+                    if not self._integrity_checked and self._head:
+                        check = inspect_scientific_payload(
+                            self.req_url,
+                            bytes(self._head),
+                            content_type=self.content_type,
+                            status_code=self.status_code,
+                        )
+                        if check["disguised_html"]:
+                            raise MolOriginError("disguised_html_payload", str(check["reason"]))
                 except BaseException:
                     if self.writer:
                         self.writer.finish(reason="stream_aborted")
@@ -126,6 +160,9 @@ class Quarry:
 
         def response_hook(response: Any) -> None:
             writer = owner.archive.response(response) if owner.archive else None
+            req_url = str(response.request.url) if getattr(response, "request", None) is not None else ""
+            ct = str(response.headers.get("content-type", ""))
+            status_code = getattr(response, "status_code", None)
             if response.is_stream_consumed:
                 # Injected transports may return a response whose content is already buffered.
                 if writer:
@@ -138,8 +175,19 @@ class Quarry:
                     raise
                 if writer:
                     writer.finish(complete=True)
+                check = inspect_scientific_payload(
+                    req_url, response.content[:2048], content_type=ct, status_code=status_code
+                )
+                if check["disguised_html"]:
+                    raise MolOriginError("disguised_html_payload", str(check["reason"]))
             else:
-                response.stream = MeteredStream(response.stream, writer)
+                response.stream = MeteredStream(
+                    response.stream,
+                    writer,
+                    req_url=req_url,
+                    content_type=ct,
+                    status_code=status_code,
+                )
 
         class ArchivedHttpClient(HttpClient):
             def _request(self, spec: Any, method: str, url: str, **kwargs: Any) -> Any:
