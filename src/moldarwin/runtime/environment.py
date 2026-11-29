@@ -26,6 +26,7 @@ CAPABILITY_ASSETS_SCHEMA = "moldarwin-capability-assets/1"
 ENV_EXTRA_BIN_DIRS = "MOLDARWIN_EXTRA_BIN_DIRS"
 ENV_RUNTIME_ROOT = "MOLDARWIN_RUNTIME_ROOT"
 ENV_ADMET_PYTHON = "MOLDARWIN_ADMET_PYTHON"
+ENV_MOLCAT_PYTHON = "MOLDARWIN_MOLCAT_PYTHON"
 ENV_CATALOG_DB = "MOLDARWIN_CATALOG_DB"
 ENV_CATALOG_DIR = "MOLDARWIN_CATALOG_DIR"
 ENV_FORBIDDEN_GPUS = "MOLDARWIN_FORBIDDEN_GPUS"
@@ -170,19 +171,22 @@ def find_cadd_executable(
 
 
 def resolve_admet_python(explicit: str | Path | None = None) -> str | None:
-    """Locate an executable Python interpreter for isolated ADMET-AI inference."""
+    """Locate an executable Python interpreter for isolated MolCat-ML / ADMET-AI inference."""
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit).expanduser())
-    env_val = os.environ.get(ENV_ADMET_PYTHON, "").strip()
-    if env_val:
-        candidates.append(Path(env_val).expanduser())
+    for var in (ENV_MOLCAT_PYTHON, ENV_ADMET_PYTHON):
+        env_val = os.environ.get(var, "").strip()
+        if env_val:
+            candidates.append(Path(env_val).expanduser())
     rt_root = os.environ.get(ENV_RUNTIME_ROOT, "").strip()
     if rt_root:
+        candidates.append(Path(rt_root).expanduser() / "molcat-ml-venv" / "bin" / "python")
         candidates.append(Path(rt_root).expanduser() / "admet-venv" / "bin" / "python")
     # Also check sibling runtime/admet-venv next to the current venv root
     with contextlib.suppress(OSError):
         venv_root = Path(sys.executable).parent.parent
+        candidates.append(venv_root.parent / "runtime" / "molcat-ml-venv" / "bin" / "python")
         candidates.append(venv_root.parent / "runtime" / "admet-venv" / "bin" / "python")
 
     for cand in candidates:

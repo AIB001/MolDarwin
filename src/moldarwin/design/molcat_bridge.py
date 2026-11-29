@@ -239,17 +239,126 @@ def run_admet_ai_predictions(
     }
 
 
-def run_medchem_and_standardize(smiles_list: Sequence[str]) -> dict[str, Any]:
-    """Run real ``chembl_structure_pipeline`` and ``medchem`` structural alerts when installed."""
+_MEDCHEM_WORKER_CODE = r"""
+import importlib.util, json, sys
+from collections.abc import Mapping, Sequence
+from rdkit import Chem
+
+payload = json.loads(sys.stdin.read())
+smiles = payload.get("smiles", [])
+mols = [Chem.MolFromSmiles(s) for s in smiles]
+
+chembl_status = "unavailable"
+chembl_results = []
+if importlib.util.find_spec("chembl_structure_pipeline") is not None:
+    try:
+        from chembl_structure_pipeline import standardizer
+
+        chembl_status = "ran"
+        for mol in mols:
+            if mol is None:
+                chembl_results.append({"valid": False, "parent_smiles": None, "salt_stripped": False})
+                continue
+            std_mol = standardizer.standardize_mol(mol)
+            parent_mol, exclude = standardizer.get_parent_mol(std_mol)
+            orig_can = Chem.MolToSmiles(mol, canonical=True)
+            parent_can = Chem.MolToSmiles(parent_mol, canonical=True)
+            chembl_results.append({
+                "valid": True,
+                "parent_smiles": parent_can,
+                "salt_stripped": parent_can != orig_can,
+                "excluded_inorganic": bool(exclude),
+            })
+    except Exception as exc:
+        chembl_status = f"failed:{type(exc).__name__}"
+
+medchem_status = "unavailable"
+medchem_alerts = [[] for _ in smiles]
+if importlib.util.find_spec("medchem") is not None:
+    try:
+        from medchem.structural import CommonAlertsFilters
+
+        filt = CommonAlertsFilters()
+        medchem_status = "ran"
+        for idx, mol in enumerate(mols):
+            if mol is None:
+                continue
+            res = filt(mol)
+            if isinstance(res, Mapping):
+                reasons = res.get("reasons") or res.get("alerts") or []
+                if isinstance(reasons, str):
+                    reasons = [r.strip() for r in reasons.split(";") if r.strip()]
+                elif not isinstance(reasons, Sequence):
+                    reasons = []
+                if not res.get("pass_filter", True) and not reasons:
+                    reasons = ["common_alerts_triggered"]
+                medchem_alerts[idx] = [str(r) for r in reasons if str(r)]
+    except Exception as exc:
+        medchem_status = f"failed:{type(exc).__name__}"
+
+print(json.dumps({
+    "chembl_standardize_status": chembl_status,
+    "medchem_alerts_status": medchem_status,
+    "records": [
+        {
+            "smiles": smi,
+            "chembl": chembl_results[i] if i < len(chembl_results) else None,
+            "medchem_alerts": medchem_alerts[i],
+        }
+        for i, smi in enumerate(smiles)
+    ],
+}))
+"""
+
+
+def run_medchem_and_standardize(
+    smiles_list: Sequence[str],
+    *,
+    worker_python: str | Path | None = None,
+    timeout_s: int = 120,
+) -> dict[str, Any]:
+    """Run real ``chembl_structure_pipeline`` and ``medchem`` structural alerts (in-process or isolated worker)."""
     from rdkit import Chem
 
     clean_smiles = [str(s) for s in smiles_list]
+    has_chembl = importlib.util.find_spec("chembl_structure_pipeline") is not None
+    has_medchem = importlib.util.find_spec("medchem") is not None
+
+    if not has_chembl and not has_medchem:
+        iso_py = resolve_admet_python(worker_python)
+        if iso_py is not None and clean_smiles:
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            try:
+                proc = subprocess.run(
+                    [iso_py, "-c", _MEDCHEM_WORKER_CODE],
+                    input=json.dumps({"smiles": clean_smiles}),
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=max(10, int(timeout_s)),
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+                    if lines:
+                        data = json.loads(lines[-1])
+                        return {
+                            "schema": MEDCHEM_BATCH_SCHEMA,
+                            "mode": "isolated_worker",
+                            "chembl_standardize_status": data.get("chembl_standardize_status", "unavailable"),
+                            "medchem_alerts_status": data.get("medchem_alerts_status", "unavailable"),
+                            "records": data.get("records") or [],
+                        }
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                pass
+
     mols = [Chem.MolFromSmiles(s) for s in clean_smiles]
 
     # 1. ChEMBL structure standardization
     chembl_status = "unavailable"
     chembl_results: list[dict[str, Any]] = []
-    if importlib.util.find_spec("chembl_structure_pipeline") is not None:
+    if has_chembl:
         try:
             from chembl_structure_pipeline import standardizer
 
@@ -274,7 +383,7 @@ def run_medchem_and_standardize(smiles_list: Sequence[str]) -> dict[str, Any]:
     # 2. Industrial medchem alerts (Datamol/MedChem CommonAlertsFilters)
     medchem_status = "unavailable"
     medchem_alerts_per_mol: list[list[str]] = [[] for _ in clean_smiles]
-    if importlib.util.find_spec("medchem") is not None:
+    if has_medchem:
         try:
             from medchem.structural import CommonAlertsFilters
 
@@ -284,7 +393,6 @@ def run_medchem_and_standardize(smiles_list: Sequence[str]) -> dict[str, Any]:
                 if mol is None:
                     continue
                 res = filt(mol)
-                # medchem returns a dict or pandas/object with pass_filter & reasons
                 if isinstance(res, Mapping):
                     reasons = res.get("reasons") or res.get("alerts") or []
                     if isinstance(reasons, str):
@@ -299,6 +407,7 @@ def run_medchem_and_standardize(smiles_list: Sequence[str]) -> dict[str, Any]:
 
     return {
         "schema": MEDCHEM_BATCH_SCHEMA,
+        "mode": "in_process",
         "chembl_standardize_status": chembl_status,
         "medchem_alerts_status": medchem_status,
         "records": [
@@ -329,6 +438,7 @@ def find_purchasable_analogs(
     fpsim2_index: str | Path | None = None,
     min_tanimoto: float = 0.55,
     top_k: int = 3,
+    worker_python: str | Path | None = None,
 ) -> dict[str, Any]:
     """Check exact catalog availability and retrieve closest purchasable structural analogs."""
     resolved_db = _resolve_catalog_db(catalog_db)
@@ -348,6 +458,7 @@ def find_purchasable_analogs(
             fpsim2_index=fpsim2_index,
             min_tanimoto=min_tanimoto,
             top_k=top_k,
+            worker_python=worker_python,
         )
         # Ensure canonical exact_supplier_ids matches batch lookup cleanly
         if not sim["exact_supplier_ids"] and sim["query_smiles"] in exact_map:
@@ -399,7 +510,7 @@ def profile_candidates_with_molcat(
         else {"schema": ADMET_AI_SCHEMA, "status": "not_run", "predictions": []}
     )
     medchem_batch = (
-        run_medchem_and_standardize(smiles_list)
+        run_medchem_and_standardize(smiles_list, worker_python=admet_python)
         if run_medchem
         else {
             "schema": MEDCHEM_BATCH_SCHEMA,
@@ -415,6 +526,7 @@ def profile_candidates_with_molcat(
             fpsim2_index=fpsim2_index,
             min_tanimoto=min_tanimoto,
             top_k=top_k_analogs,
+            worker_python=admet_python,
         )
         if find_purchasable
         else {"status": "not_run", "results": []}
