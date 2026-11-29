@@ -191,7 +191,9 @@ def resolve_admet_python(explicit: str | Path | None = None) -> str | None:
 
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand.resolve())
+            # Preserve venv bin/python symlink (never .resolve(), which dereferences
+            # into base /usr/bin/python and bypasses pyvenv.cfg site-packages!).
+            return str(cand.absolute())
     return None
 
 

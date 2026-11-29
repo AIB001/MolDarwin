@@ -88,7 +88,7 @@ def test_permanent_environment_discovery_and_doctor_assets(tmp_path, monkeypatch
     assets = discover_capability_assets()
     assert assets["admet_ai"]["available"] is True
     assert assets["admet_ai"]["mode"] == "isolated_worker"
-    assert assets["admet_ai"]["isolated_python"] == str(fake_admet_py.resolve())
+    assert assets["admet_ai"]["isolated_python"] == str(fake_admet_py)
     assert assets["default_catalog_db"] == str(db_path.resolve())
     assert assets["catalogs"][0]["compounds_indexed"] == 2
 
