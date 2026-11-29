@@ -279,20 +279,25 @@ if importlib.util.find_spec("medchem") is not None:
         from medchem.structural import CommonAlertsFilters
 
         filt = CommonAlertsFilters()
-        medchem_status = "ran"
-        for idx, mol in enumerate(mols):
-            if mol is None:
-                continue
-            res = filt(mol)
-            if isinstance(res, Mapping):
-                reasons = res.get("reasons") or res.get("alerts") or []
-                if isinstance(reasons, str):
-                    reasons = [r.strip() for r in reasons.split(";") if r.strip()]
-                elif not isinstance(reasons, Sequence):
+        valid_pairs = [(i, m) for i, m in enumerate(mols) if m is not None]
+        if valid_pairs:
+            df = filt(mols=[m for _, m in valid_pairs], n_jobs=1, progress=False)
+            for row_pos, (orig_idx, _) in enumerate(valid_pairs):
+                row = df.iloc[row_pos]
+                raw_reasons = row.get("reasons") if hasattr(row, "get") else None
+                if raw_reasons is None or (isinstance(raw_reasons, float) and raw_reasons != raw_reasons):
                     reasons = []
-                if not res.get("pass_filter", True) and not reasons:
+                elif isinstance(raw_reasons, str):
+                    reasons = [r.strip() for r in raw_reasons.split(";") if r.strip()]
+                elif isinstance(raw_reasons, Sequence):
+                    reasons = [str(r) for r in raw_reasons if str(r)]
+                else:
+                    reasons = [str(raw_reasons)]
+                passed = bool(row.get("pass_filter", True)) if hasattr(row, "get") else True
+                if not passed and not reasons:
                     reasons = ["common_alerts_triggered"]
-                medchem_alerts[idx] = [str(r) for r in reasons if str(r)]
+                medchem_alerts[orig_idx] = reasons
+        medchem_status = "ran"
     except Exception as exc:
         medchem_status = f"failed:{type(exc).__name__}"
 
@@ -388,20 +393,25 @@ def run_medchem_and_standardize(
             from medchem.structural import CommonAlertsFilters
 
             filt = CommonAlertsFilters()
-            medchem_status = "ran"
-            for idx, mol in enumerate(mols):
-                if mol is None:
-                    continue
-                res = filt(mol)
-                if isinstance(res, Mapping):
-                    reasons = res.get("reasons") or res.get("alerts") or []
-                    if isinstance(reasons, str):
-                        reasons = [r.strip() for r in reasons.split(";") if r.strip()]
-                    elif not isinstance(reasons, Sequence):
+            valid_pairs = [(i, m) for i, m in enumerate(mols) if m is not None]
+            if valid_pairs:
+                df = filt(mols=[m for _, m in valid_pairs], n_jobs=1, progress=False)
+                for row_pos, (orig_idx, _) in enumerate(valid_pairs):
+                    row = df.iloc[row_pos]
+                    raw_reasons = row.get("reasons") if hasattr(row, "get") else None
+                    if raw_reasons is None or (isinstance(raw_reasons, float) and raw_reasons != raw_reasons):
                         reasons = []
-                    if not res.get("pass_filter", True) and not reasons:
+                    elif isinstance(raw_reasons, str):
+                        reasons = [r.strip() for r in raw_reasons.split(";") if r.strip()]
+                    elif isinstance(raw_reasons, Sequence):
+                        reasons = [str(r) for r in raw_reasons if str(r)]
+                    else:
+                        reasons = [str(raw_reasons)]
+                    passed = bool(row.get("pass_filter", True)) if hasattr(row, "get") else True
+                    if not passed and not reasons:
                         reasons = ["common_alerts_triggered"]
-                    medchem_alerts_per_mol[idx] = [str(r) for r in reasons if str(r)]
+                    medchem_alerts_per_mol[orig_idx] = reasons
+            medchem_status = "ran"
         except Exception as exc:  # noqa: BLE001
             medchem_status = f"failed:{type(exc).__name__}"
 
