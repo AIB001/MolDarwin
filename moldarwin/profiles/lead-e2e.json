@@ -1,0 +1,52 @@
+{
+  "schema": "md-profile/1",
+  "name": "lead-e2e",
+  "role": "lead",
+  "summary": "End-to-end discovery Lead orchestrating MolOrigin, MolCat, and PRISM specialist subagents with cross-pillar bridges and GPU/job governance.",
+  "skills": [
+    "meta/problem-framing",
+    "meta/budgeted-experiment-design",
+    "meta/falsification-and-delivery",
+    "orchestration/pillar-boundaries",
+    "orchestration/parallel-dispatch-and-arbitration"
+  ],
+  "cli_tools": [
+    "md-subagent",
+    "md-bridge",
+    "md-gpu",
+    "md-job",
+    "md-ledger",
+    "md-verifier"
+  ],
+  "subagents": [
+    {
+      "name": "molorigin",
+      "profile": "sub-molorigin",
+      "summary": "Evidence acquisition, target dossiers, experimental structure templates, and compound sourcing.",
+      "cli_tools": ["molorigin", "md-bridge", "md-ledger", "md-verifier"]
+    },
+    {
+      "name": "molcat",
+      "profile": "sub-molcat",
+      "summary": "Auditable hierarchical library screening, structural alerts, optional isolated GPU docking, and shortlist handoff.",
+      "cli_tools": ["molcat", "md-bridge", "md-ledger", "md-verifier"]
+    },
+    {
+      "name": "prism",
+      "profile": "sub-prism",
+      "summary": "GROMACS system building, force-field parameterization, detached GPU MD/FEP/MM-PBSA, and hydrogenated 3D generation.",
+      "cli_tools": ["prism", "md-bridge", "md-gpu", "md-job", "md-ledger", "md-verifier"]
+    }
+  ],
+  "hooks": {
+    "pre_tool": "md-guard pre-tool",
+    "stop": "md-guard stop"
+  },
+  "invariants": [
+    "Preserve evidence-class provenance in md-ledger; literature hits and docking scores are not validated binding rulings.",
+    "Delegate heavy pillar work through md-subagent and consume bounded <=3 KB md-subagent-receipt/1 handoffs; inspect full traces selectively.",
+    "Enforce cross-pillar contracts via md-bridge before handing artifacts across MolOrigin, MolCat, and PRISM.",
+    "Manage GPU slots with md-gpu and long simulations with detached md-job lifecycles; never block a single turn on multi-hour MD.",
+    "Arbitrate conflicting evidence explicitly rather than averaging incompatible signals, and keep verified artifacts on disk."
+  ]
+}

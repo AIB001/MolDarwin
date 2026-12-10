@@ -1,0 +1,209 @@
+{
+  "schema": "md-evo-archive/1",
+  "pack_id": "pack-scaffold-hopping",
+  "updated_utc": "2026-12-03T08:45:45Z",
+  "variants": [
+    {
+      "variant_id": "gen0_v09",
+      "parent_ids": [],
+      "recorded_utc": "2026-12-03T08:45:44Z",
+      "evaluated_tasks": 6,
+      "passed_count": 2,
+      "passed_tasks": [
+        "smdd_003_7OKM_0",
+        "smdd_003_7OKM_2"
+      ],
+      "mean_primary_fitness": 0.6917,
+      "mean_wall_s": 0.0,
+      "notes": "v0.9 monolithic baseline",
+      "code_mutations": [],
+      "task_fitness": {
+        "smdd_003_7OKM_2": {
+          "primary": 1.0,
+          "interaction_jaccard": 1.0,
+          "steps_frac": 1.0,
+          "passed": 1.0,
+          "boltz_calls": 6.0,
+          "wall_s": 0.0
+        },
+        "smdd_003_8OKQ_0": {
+          "primary": 0.6867,
+          "interaction_jaccard": 0.6667,
+          "steps_frac": 0.8,
+          "passed": 0.0,
+          "boltz_calls": 1.0,
+          "wall_s": 0.0
+        },
+        "smdd_003_5DC8_0": {
+          "primary": 0.6867,
+          "interaction_jaccard": 0.6667,
+          "steps_frac": 0.8,
+          "passed": 0.0,
+          "boltz_calls": 3.0,
+          "wall_s": 0.0
+        },
+        "smdd_003_5UEN_1": {
+          "primary": 0.6867,
+          "interaction_jaccard": 0.6667,
+          "steps_frac": 0.8,
+          "passed": 0.0,
+          "boltz_calls": 3.0,
+          "wall_s": 0.0
+        },
+        "smdd_003_6ME6_0": {
+          "primary": 0.09,
+          "interaction_jaccard": 0.0,
+          "steps_frac": 0.6,
+          "passed": 0.0,
+          "boltz_calls": 2.0,
+          "wall_s": 0.0
+        },
+        "smdd_003_7OKM_0": {
+          "primary": 1.0,
+          "interaction_jaccard": 1.0,
+          "steps_frac": 1.0,
+          "passed": 1.0,
+          "boltz_calls": 4.0,
+          "wall_s": 0.0
+        }
+      },
+      "pareto_status": "pareto"
+    },
+    {
+      "variant_id": "gen1",
+      "parent_ids": [
+        "gen0_v09"
+      ],
+      "recorded_utc": "2026-12-03T08:45:45Z",
+      "evaluated_tasks": 6,
+      "passed_count": 0,
+      "passed_tasks": [],
+      "mean_primary_fitness": 0.4774,
+      "mean_wall_s": 0.0,
+      "notes": "isolated gen1 domain pack",
+      "code_mutations": [],
+      "task_fitness": {
+        "smdd_003_8OKQ_0": {
+          "primary": 0.7575,
+          "interaction_jaccard": 0.75,
+          "steps_frac": 0.8,
+          "passed": 0.0,
+          "boltz_calls": 4.0,
+          "wall_s": 0.0
+        },
+        "smdd_003_7OKM_2": {
+          "primary": 0.7575,
+          "interaction_jaccard": 0.75,
+          "steps_frac": 0.8,
+          "passed": 0.0,
+          "boltz_calls": 8.0,
+          "wall_s": 0.0
+        },
+        "smdd_003_5DC8_0": {
+          "primary": 0.5922,
+          "interaction_jaccard": 0.5556,
+          "steps_frac": 0.8,
+          "passed": 0.0,
+          "boltz_calls": 4.0,
+          "wall_s": 0.0
+        },
+        "smdd_003_5UEN_1": {
+          "primary": 0.7575,
+          "interaction_jaccard": 0.75,
+          "steps_frac": 0.8,
+          "passed": 0.0,
+          "boltz_calls": 8.0,
+          "wall_s": 0.0
+        },
+        "smdd_003_6ME6_0": {
+          "primary": 0.0,
+          "interaction_jaccard": 0.0,
+          "steps_frac": 0.0,
+          "passed": 0.0,
+          "boltz_calls": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_003_7OKM_0": {
+          "primary": 0.0,
+          "interaction_jaccard": 0.0,
+          "steps_frac": 0.0,
+          "passed": 0.0,
+          "boltz_calls": 0.0,
+          "wall_s": 0.0
+        }
+      },
+      "pareto_status": "pareto"
+    }
+  ],
+  "pareto_summary": {
+    "frontier_ids": [
+      "gen0_v09",
+      "gen1"
+    ],
+    "dominated_ids": [],
+    "best_by_task": {
+      "smdd_003_5DC8_0": {
+        "best_passed": false,
+        "best_primary": 0.6867,
+        "winners": [
+          "gen0_v09"
+        ]
+      },
+      "smdd_003_5UEN_1": {
+        "best_passed": false,
+        "best_primary": 0.7575,
+        "winners": [
+          "gen1"
+        ]
+      },
+      "smdd_003_6ME6_0": {
+        "best_passed": false,
+        "best_primary": 0.09,
+        "winners": [
+          "gen0_v09"
+        ]
+      },
+      "smdd_003_7OKM_0": {
+        "best_passed": true,
+        "best_primary": 1.0,
+        "winners": [
+          "gen0_v09"
+        ]
+      },
+      "smdd_003_7OKM_2": {
+        "best_passed": true,
+        "best_primary": 1.0,
+        "winners": [
+          "gen0_v09"
+        ]
+      },
+      "smdd_003_8OKQ_0": {
+        "best_passed": false,
+        "best_primary": 0.7575,
+        "winners": [
+          "gen1"
+        ]
+      }
+    },
+    "crossover_pair": {
+      "parent_a": "gen0_v09",
+      "parent_b": "gen1",
+      "a_stronger_tasks": [
+        "smdd_003_5DC8_0",
+        "smdd_003_6ME6_0",
+        "smdd_003_7OKM_0",
+        "smdd_003_7OKM_2"
+      ],
+      "b_stronger_tasks": [
+        "smdd_003_5UEN_1",
+        "smdd_003_8OKQ_0"
+      ]
+    }
+  },
+  "volatility": {
+    "oscillating_metrics": [],
+    "volatility_index": 0.0,
+    "recommended_max_edits": 2,
+    "recommendation": "targeted_delta"
+  }
+}

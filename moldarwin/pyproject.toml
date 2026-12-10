@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "md-harness"
+version = "0.1.0"
+description = "MolDarwin thin scientific harness: ledger, transparent guards, multi-host dispatch, bridges, instruments, and offline RSI ratchet"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+chem = ["rdkit>=2023.9", "numpy>=1.24"]
+dev = ["pytest>=7.4", "ruff>=0.4"]
+
+[project.scripts]
+md-harness = "md_harness.host.cli:main"
+md-ledger = "md_harness.ledger.cli:main"
+md-subagent = "md_harness.dispatch.cli:subagent_main"
+md-job = "md_harness.dispatch.cli:job_main"
+md-gpu = "md_harness.dispatch.cli:gpu_main"
+md-bridge = "md_harness.bridges.cli:main"
+md-guard = "md_harness.guards.cli:main"
+md-verifier = "md_harness.verifier.cli:main"
+md-oracle-proxy = "md_harness.guards.oracle_proxy:main"
+md-rsi = "md_harness.rsi.cli:main"
+md-evo = "md_harness.evo.cli:main"
+md-pocket = "md_harness.instruments.pocket:main"
+md-complex = "md_harness.instruments.complex:main"
+md-sar = "md_harness.instruments.sar:main"
+md-chem = "md_harness.instruments.chem:main"
+md-fragment = "md_harness.instruments.fragment:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]

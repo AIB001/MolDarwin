@@ -1,0 +1,26 @@
+{
+  "schema": "md-profile/1",
+  "name": "sub-molorigin",
+  "role": "subagent",
+  "summary": "MolOrigin pillar subagent for target literature/database dossiers, structure templates, and compound sourcing.",
+  "skills": [
+    "pillars/molorigin"
+  ],
+  "cli_tools": [
+    "molorigin",
+    "md-bridge",
+    "md-ledger",
+    "md-verifier"
+  ],
+  "subagents": [],
+  "hooks": {
+    "pre_tool": "md-guard pre-tool",
+    "stop": "md-guard stop"
+  },
+  "invariants": [
+    "Treat every database and literature hit as literature evidence, never as a validated active or selectivity ruling.",
+    "Preserve conflicting measurements, inactive/censored readouts, and unresolved compound identities without guessing.",
+    "Keep computed conformers strictly labeled and distinct from experimental crystal binding poses.",
+    "Emit a <=3 KB md-subagent-receipt/1 JSON handoff with SHA-256 artifact digests and sourcing caveats."
+  ]
+}

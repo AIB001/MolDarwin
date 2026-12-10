@@ -1,0 +1,28 @@
+---
+name: offline-evolution-review
+description: Offline asynchronous 3-track RSI evolution review protocol enforcing claim-vs-grader differential audits, skill-first/rule-of-three anti-bloat discipline, and blind single-shot held-out McNemar ratcheting.
+---
+
+# Offline Evolution Review (3-Track RSI Ratchet)
+
+This skill is mounted **strictly offline and asynchronously** in `rsi-reviewer`. Never invoke or mount it during active benchmark or discovery episodes.
+
+## 1. Inputs: Dev Traces vs Blind Held-Out Episodes
+
+- Diagnose exclusively on `dev` episode bundles (`md-episode/1` + compressed trace summaries + `grade_receipt`); keep the blind held-out set physically unseen during diagnosis.
+- Start every review with a **Claim-vs-Grader Differential Audit** (comparing what the agent claimed passed against what the grader measured) and cross-task failure clustering (`md-rsi summarize-episodes`).
+
+## 2. Three Tracks & Anti-Bloat Hierarchy (Skill-First, Tool-Last)
+
+Classify every proposal into one track while enforcing strict anti-bloat discipline:
+
+- **Track A — `code_instrument`**: fix verified deterministic bugs or measurement blind spots (`<= 40 LOC` per bugfix, unit-tested). Promote recurring scripts into deterministic SOP subcommands (`md-evo extract-sop`) only when AST-deduplicated patterns recur across multiple tasks within `MCP-GRANITE` parameter caps (`<= 6` args) and pass counterfactual `LOTS` attribution (`md-evo sleep-gc`).
+- **Track B — `conditional_skill`**: distill failures into boundary-heavy `physics_wiki.json` (`md-evo wiki`) before mutating `playbook.json` (`md-evo evolve`, gated by mandatory `VerMem` and `SIM` `casebook.jsonl` pre-checks). Prefer falsifiable domain contracts (`< 35` lines) with zero benchmark/target names.
+- **Track C — `boundary_hardening`**: co-evolve rubrics (`md-verifier evolve-rubric`) against false-pass escapes while verifying two-sided `Gandalf` anchor calibration (`md-verifier gandalf-eval`: `FPR <= 0.05` and `TPR >= 0.80` anti-deadlock floor), and probe weak boundaries via `md-evo sesa-challenge` & `md-evo eval-stream`.
+- **Mandatory pruning**: audit and delete any prior rule, clamp, or unused code falsified by blind held-out runs before adding new lines, and promote `exploration` bullets to `exploitation` (`md-evo promote-pool`) only after held-out admission.
+
+## 3. Single-Shot Blind Held-Out Ratchet (No Survivorship Bias)
+
+- **Forbid cumulative failed-only merges**: never claim promotion by merging failed-only reruns onto previously passed dev episodes (`pass@k` survivorship inflation).
+- Verify tests/linters (`pytest`, `ruff`, hygiene checks), then run **single-shot fresh paired evaluation** on blind held-out tasks (`md-rsi check-ratchet`) checking both pass-rate gain (`gain > loss`) and wall-time/cost ratio (`--max-cost-ratio`).
+- Enforce fail-closed verdicts (`reject` on regression, unvalidated claims, or cost blowup; `defer` on neutral/underpowered; `admit` only on verified blind net gain or lossless cost win) and log every verdict with `md-rsi record-decision`.

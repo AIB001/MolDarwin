@@ -1,0 +1,26 @@
+{
+  "schema": "md-profile/1",
+  "name": "rsi-reviewer",
+  "role": "reviewer",
+  "summary": "Offline/asynchronous 3-track RSI evolution reviewer evaluating frozen md-episode/1 bundles through the held-out paired ratchet.",
+  "skills": [
+    "rsi/offline-evolution-review"
+  ],
+  "cli_tools": [
+    "md-rsi",
+    "md-ledger",
+    "md-verifier"
+  ],
+  "subagents": [],
+  "hooks": {
+    "pre_tool": "md-guard pre-tool",
+    "stop": "md-guard stop"
+  },
+  "invariants": [
+    "Operate strictly offline and asynchronously on frozen md-episode/1 bundles; never mount this profile in task execution.",
+    "Separate evolution proposals into Track A (Code/Instrument), Track B (Conditional Skill), or Track C (Boundary Hardening).",
+    "Require independent verification and paired held-out evaluation via md-rsi check-ratchet before recommending admission.",
+    "Fail closed: reject any proposal with held-out net regression, zero common held-out tasks, or unvalidated claims.",
+    "Record every admit, reject, or defer verdict to the hash-chained review ledger via md-rsi record-decision."
+  ]
+}

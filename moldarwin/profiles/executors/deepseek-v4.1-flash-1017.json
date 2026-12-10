@@ -1,0 +1,39 @@
+{
+  "schema": "md-executor-profile/1",
+  "model": "deepseek-v4.1-flash-1017",
+  "family": "deepseek",
+  "provider": "intern_ai",
+  "summary": "Fast high-effort reasoning executor for long tool-using chemistry workflows where latency and token cost matter.",
+  "context_window": 128000,
+  "max_output_tokens": 8192,
+  "default_reasoning_effort": "high",
+  "reasoning_efforts": [
+    "low",
+    "medium",
+    "high"
+  ],
+  "supports_tools": true,
+  "supports_parallel_tool_calls": true,
+  "supports_streaming": true,
+  "endpoint": {
+    "base_url": "https://discovery-api.intern-ai.org.cn/v1",
+    "wire_api": "responses"
+  },
+  "ease": {
+    "temperature": 0.2,
+    "top_p": 0.95,
+    "max_turns": 80,
+    "tool_choice": "auto",
+    "cost_tier": "low",
+    "prompt_cache": true
+  },
+  "steering": {
+    "prefer_help_before_retry": true,
+    "max_identical_retries": 1,
+    "require_verifier_before_delivery": true
+  },
+  "directives": [
+    "Treat mounted CLI tools as black-box contracts (<tool> --help); never inspect framework source files.",
+    "Cap identical CLI retries at 1; pivot hypothesis or check --help immediately on failure."
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "schema": "md-physics-wiki/1",
+  "pack_id": "pack-pocket-mapping",
+  "domain": "3D Binding Pocket & Pharmacophore Mapping",
+  "entries": [
+    {
+      "entry_id": "pw_pocket_electrostatic_neutralization_redline",
+      "category": "conservation_redline",
+      "physical_premise": "Electrostatic complementarity inside protein binding cavities containing ionizable Asp/Glu and Arg/Lys sidechains.",
+      "failure_boundary": "Receptor carboxylate-guanidinium/ammonium pairs separated by <= 3.8 A are intramolecularly salt-bridged; assigning formal ligand Cation/Anion hotspots opposite neutralized pairs produces electrostatic misassignment.",
+      "counterexample_pattern": "Hotspot assigned Cation/Anion adjacent to a residue listed in salt_bridge_gate_summary.neutralized_receptor_anions or neutralized_receptor_cations.",
+      "compiled_guidance": "Assign formal Cation/Anion pharmacophore points only when salt_bridge_gate_summary confirms an uncompensated, cavity-facing ionizable sidechain; otherwise model polar hydrogen-bond Donor/Acceptor interactions.",
+      "evidence_refs": [
+        "ep_pocket_salt_gate_01",
+        "ep_pocket_salt_gate_02"
+      ]
+    },
+    {
+      "entry_id": "pw_pocket_voxel_argmax_clustering_regime",
+      "category": "tool_failure_regime",
+      "physical_premise": "3D grid-based cavity scoring and non-maximum suppression across multi-subsite or multi-chain receptor pockets.",
+      "failure_boundary": "Raw top-K voxel argmax without >= 3.5 A subsite separation or connected-cavity filtering stacks redundant points on one dominant polar sidechain or leaks into disconnected buried core voids (< 2.2 A clearance).",
+      "counterexample_pattern": "Pairwise anchor separation < 3.5 A, min receptor heavy-atom clearance < 2.2 A, or chain copy_fraction < 1.0 across symmetric/homologous chains.",
+      "compiled_guidance": "Select anchors across distinct conserved sub-pockets separated by >= 3.5 A with steric clearance >= 2.2 A and homologous chain copy_fraction == 1.0.",
+      "evidence_refs": [
+        "ep_pocket_nms_void_01",
+        "ep_pocket_subsite_02"
+      ]
+    },
+    {
+      "entry_id": "pw_pocket_interaction_distance_boundary",
+      "category": "falsified_boundary",
+      "physical_premise": "Equilibrium heavy-atom interaction distances for non-covalent ligand-receptor pharmacophore anchors.",
+      "failure_boundary": "Placing H-bond anchors outside [2.7, 3.3] A, pi-stacking centroids outside [3.5, 4.2] A, or points >= pocket_radius from pocket_center fails geometric complementarity.",
+      "counterexample_pattern": "distance(anchor, pocket_center) >= pocket_radius or distance(anchor, receptor_heavy_atom) < 2.2 A.",
+      "compiled_guidance": "Verify every CSV coordinate satisfies distance_to_center < pocket_radius, receptor clearance >= 2.2 A, H-bond heavy-atom distance in 2.8-3.1 A, and hydrophobic/aromatic spacing in 3.6-4.2 A.",
+      "evidence_refs": [
+        "ep_pocket_geom_bounds_01"
+      ]
+    }
+  ]
+}

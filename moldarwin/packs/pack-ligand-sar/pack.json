@@ -1,0 +1,53 @@
+{
+  "schema": "md-domain-pack/1",
+  "pack_id": "pack-ligand-sar",
+  "domain": "2D Ligand SAR & Pharmacophore Modeling",
+  "generation": "v3_xover",
+  "parent_generation": "gen1",
+  "summary": "Synthesize generalizable, recall-and-specificity-balanced 2D chemotype pharmacophore classifiers from small multi-scaffold active/inactive panels.",
+  "cli_tools": [
+    "md-sar"
+  ],
+  "primary_workflow": [
+    "md-sar contrast --actives actives.smi --inactives inactives.smi",
+    "md-sar benchmark --actives actives.smi --inactives inactives.smi",
+    "md-sar validate --solution solution.py --fn check_pharmacophore --actives actives.smi --inactives inactives.smi"
+  ],
+  "verifier_cli": "md-sar validate --solution solution.py --actives actives.smi --inactives inactives.smi",
+  "invariants": [
+    "Cluster actives into 2-5 mechanistic chemotype pharmacophores (generalizing non-essential amine degree, heteroaromatic ring atom [a], and +/-1 bond linker range unless inactives prove a sharper boundary).",
+    "Balance recall and specificity in md-sar validate: >=0.92 active recall, >=0.88 inactive specificity, >=0.88 bioisosteric perturbation recall (zero BRITTLE_RULE_WARNING), and 0.85-0.93 65-drug decoy specificity.",
+    "Normalize inputs defensively inside standalone solution.py (strip salts, largest fragment, invalid SMILES -> False)."
+  ],
+  "pruned_antipatterns": [
+    "**Do NOT** embed hardcoded training SMILES with fingerprint k-NN on small panels—`gen0` proved this collapses unseen specificity (`0.748`).",
+    "**Do NOT** swing to either extreme: locking `[N;H2]`/`r6` crushed recall (`gen1` `0.50-0.77`), while letting 65-drug decoy specificity slip to `0.85` dipped unseen specificity to `0.76-0.78` (`gen2`)."
+  ],
+  "routing": {
+    "inputs": [
+      "actives.smi",
+      "inactives.smi"
+    ],
+    "deliverable_exts": [
+      ".py"
+    ],
+    "keywords": [
+      "2d pharmacophore",
+      "active molecules",
+      "inactive molecules",
+      "check_pharmacophore",
+      "classifier",
+      "actives.smi",
+      "inactives.smi"
+    ],
+    "required_basis": [],
+    "exclusion_predicates": [
+      "covalent warhead",
+      "protac",
+      "molecular glue",
+      "macrocycle"
+    ],
+    "min_score": 4.0,
+    "min_margin": 2.0
+  }
+}

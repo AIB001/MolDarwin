@@ -1,0 +1,150 @@
+{
+  "schema": "md-pack-playbook/1",
+  "pack_id": "pack-pocket-mapping",
+  "domain": "3D Binding Pocket & Pharmacophore Mapping",
+  "variant_id": "gen0_stable",
+  "description": "ACE atomic playbook for 3D pocket pharmacophore mapping anchored on verified salt-bridge gating and protein-family biochemistry.",
+  "parent_ids": [
+    "gen0"
+  ],
+  "bullets": [
+    {
+      "id": "wf_cavity",
+      "section": "workflow",
+      "text": "**Map cavity & electrostatics**: `md-pocket cavity --pdb receptor.pdb --center X,Y,Z --radius R` (inspect `hotspots_by_type`, `chain_consensus`, `metals_detected`, `inferred_unmodeled_metal_sites`, and `salt_bridge_gate_summary`).",
+      "helpful": 4,
+      "harmful": 0,
+      "evidence": [
+        "ep_pocket_salt_gate_01"
+      ],
+      "pool": "exploitation",
+      "precondition": "Receptor PDB/mmCIF and pocket center/radius are specified",
+      "postcondition": "Connected cavity hotspots, metal sites, and salt_bridge_gate_summary are extracted before selecting anchors",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-pocket cavity"
+        ],
+        "min_calls": 1
+      },
+      "knowledge_refs": [
+        "pw_pocket_electrostatic_neutralization_redline",
+        "pw_pocket_voxel_argmax_clustering_regime"
+      ]
+    },
+    {
+      "id": "wf_biochem",
+      "section": "workflow",
+      "text": "**Anchor on target biochemistry**: Identify the protein family and catalytic/hinge/cofactor binding sub-sites directly from pocket-lining residues before picking coordinates.",
+      "helpful": 4,
+      "harmful": 0,
+      "evidence": [
+        "ep_pocket_subsite_02"
+      ],
+      "pool": "exploitation",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-pocket cavity",
+          "md-pocket vectors"
+        ],
+        "min_calls": 1
+      }
+    },
+    {
+      "id": "wf_verify_csv",
+      "section": "workflow",
+      "text": "**Verify final CSV by code**: Check distance to `pocket_center` (`< radius`), pairwise separations (`>= 3.5 A`), steric clearance (`>= 2.2 A` across homologous chains), exact row count, and valid type spelling.",
+      "helpful": 5,
+      "harmful": 0,
+      "evidence": [
+        "ep_pocket_geom_bounds_01"
+      ],
+      "pool": "exploitation",
+      "precondition": "Candidate 3D pharmacophore rows are assembled for solution.csv",
+      "postcondition": "All points satisfy distance_to_center < radius, pairwise distance >= 3.5 A, and receptor clearance >= 2.2 A",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "solution.csv"
+        ],
+        "min_calls": 1
+      },
+      "knowledge_refs": [
+        "pw_pocket_interaction_distance_boundary"
+      ]
+    },
+    {
+      "id": "pr_salt_bridge_gate",
+      "section": "principle",
+      "text": "**Strict formal-charge gate**: Assign `Cation`/`Anion` only when `salt_bridge_gate_summary` confirms an exposed, cavity-facing, intramolecularly uncompensated `Asp/Glu` or `Arg/Lys`; treat neutralized catalytic pairs as neutral `Donor`/`Acceptor`.",
+      "helpful": 5,
+      "harmful": 0,
+      "evidence": [
+        "ep_pocket_salt_gate_01",
+        "ep_pocket_salt_gate_02"
+      ],
+      "pool": "exploitation",
+      "precondition": "Evaluating any Cation or Anion pharmacophore feature candidate",
+      "postcondition": "Nearest ionizable receptor residue is absent from neutralized_receptor_anions and neutralized_receptor_cations",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-pocket cavity"
+        ],
+        "min_calls": 1
+      },
+      "knowledge_refs": [
+        "pw_pocket_electrostatic_neutralization_redline"
+      ]
+    },
+    {
+      "id": "pr_subsite_diversity",
+      "section": "principle",
+      "text": "**Conserved distinct sub-sites**: Place each anchor point in a separate functional sub-pocket (`>= 3.5 A` apart, `copy_fraction == 1.0` across homologous chains) around the binding core at ideal interaction geometry (H-bond `2.8-3.1 A`, pi-stack `3.6-4.0 A`, hydrophobic `3.6-4.2 A`).",
+      "helpful": 3,
+      "harmful": 0,
+      "evidence": [
+        "ep_pocket_subsite_02"
+      ],
+      "pool": "exploitation",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-pocket cavity",
+          "solution.csv"
+        ],
+        "min_calls": 1
+      },
+      "knowledge_refs": [
+        "pw_pocket_voxel_argmax_clustering_regime",
+        "pw_pocket_interaction_distance_boundary"
+      ]
+    },
+    {
+      "id": "ap_blind_argmax",
+      "section": "antipattern",
+      "text": "**Do NOT** take raw top-3 global cavity argmax voxels or pipe output to `jq`—blind argmax stacks redundant points on one residue or drifts to peripheral grooves.",
+      "helpful": 3,
+      "harmful": 0,
+      "evidence": [
+        "ep_pocket_nms_void_01"
+      ],
+      "pool": "exploitation",
+      "coverage_probe": {
+        "kind": "event_anti_cmd",
+        "patterns": [
+          "| jq",
+          "|jq"
+        ],
+        "max_calls": 0,
+        "trigger_patterns": [
+          "md-pocket"
+        ]
+      },
+      "knowledge_refs": [
+        "pw_pocket_voxel_argmax_clustering_regime"
+      ]
+    }
+  ]
+}

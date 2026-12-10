@@ -1,0 +1,197 @@
+{
+  "schema": "md-evo-archive/1",
+  "pack_id": "pack-fbdd",
+  "updated_utc": "2026-12-03T08:45:45Z",
+  "variants": [
+    {
+      "variant_id": "gen0_v09",
+      "parent_ids": [],
+      "recorded_utc": "2026-12-03T08:45:45Z",
+      "evaluated_tasks": 6,
+      "passed_count": 0,
+      "passed_tasks": [],
+      "mean_primary_fitness": 0.7167,
+      "mean_wall_s": 0.0,
+      "notes": "v0.9 monolithic baseline",
+      "code_mutations": [],
+      "task_fitness": {
+        "smdd_005_Q9UM73_0": {
+          "primary": 0.7,
+          "steps_frac": 0.6,
+          "hard_pass": 0.0,
+          "boltz_calls": 4.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_005_Q9Y6K1_0": {
+          "primary": 0.85,
+          "steps_frac": 0.8,
+          "hard_pass": 1.0,
+          "boltz_calls": 7.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_005_P48736_0": {
+          "primary": 0.6,
+          "steps_frac": 0.8,
+          "hard_pass": 1.0,
+          "boltz_calls": 0.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_005_Q06124_0": {
+          "primary": 0.85,
+          "steps_frac": 0.8,
+          "hard_pass": 1.0,
+          "boltz_calls": 4.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_005_Q16790_0": {
+          "primary": 0.85,
+          "steps_frac": 0.8,
+          "hard_pass": 1.0,
+          "boltz_calls": 6.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_005_Q96SW2_0": {
+          "primary": 0.45,
+          "steps_frac": 0.6,
+          "hard_pass": 0.0,
+          "boltz_calls": 0.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        }
+      },
+      "pareto_status": "pareto"
+    },
+    {
+      "variant_id": "gen1",
+      "parent_ids": [
+        "gen0_v09"
+      ],
+      "recorded_utc": "2026-12-03T08:45:45Z",
+      "evaluated_tasks": 6,
+      "passed_count": 0,
+      "passed_tasks": [],
+      "mean_primary_fitness": 0.8,
+      "mean_wall_s": 0.0,
+      "notes": "isolated gen1 domain pack",
+      "code_mutations": [],
+      "task_fitness": {
+        "smdd_005_Q9UM73_0": {
+          "primary": 0.7,
+          "steps_frac": 0.6,
+          "hard_pass": 0.0,
+          "boltz_calls": 2.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_005_Q9Y6K1_0": {
+          "primary": 0.85,
+          "steps_frac": 0.8,
+          "hard_pass": 1.0,
+          "boltz_calls": 2.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_005_P48736_0": {
+          "primary": 0.85,
+          "steps_frac": 0.8,
+          "hard_pass": 1.0,
+          "boltz_calls": 5.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_005_Q06124_0": {
+          "primary": 0.85,
+          "steps_frac": 0.8,
+          "hard_pass": 1.0,
+          "boltz_calls": 7.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_005_Q96SW2_0": {
+          "primary": 0.7,
+          "steps_frac": 0.6,
+          "hard_pass": 0.0,
+          "boltz_calls": 3.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_005_Q16790_0": {
+          "primary": 0.85,
+          "steps_frac": 0.8,
+          "hard_pass": 1.0,
+          "boltz_calls": 6.0,
+          "passed": 0.0,
+          "wall_s": 0.0
+        }
+      },
+      "pareto_status": "pareto"
+    }
+  ],
+  "pareto_summary": {
+    "frontier_ids": [
+      "gen0_v09",
+      "gen1"
+    ],
+    "dominated_ids": [],
+    "best_by_task": {
+      "smdd_005_P48736_0": {
+        "best_passed": false,
+        "best_primary": 0.85,
+        "winners": [
+          "gen1"
+        ]
+      },
+      "smdd_005_Q06124_0": {
+        "best_passed": false,
+        "best_primary": 0.85,
+        "winners": [
+          "gen1",
+          "gen0_v09"
+        ]
+      },
+      "smdd_005_Q16790_0": {
+        "best_passed": false,
+        "best_primary": 0.85,
+        "winners": [
+          "gen1",
+          "gen0_v09"
+        ]
+      },
+      "smdd_005_Q96SW2_0": {
+        "best_passed": false,
+        "best_primary": 0.7,
+        "winners": [
+          "gen1"
+        ]
+      },
+      "smdd_005_Q9UM73_0": {
+        "best_passed": false,
+        "best_primary": 0.7,
+        "winners": [
+          "gen1",
+          "gen0_v09"
+        ]
+      },
+      "smdd_005_Q9Y6K1_0": {
+        "best_passed": false,
+        "best_primary": 0.85,
+        "winners": [
+          "gen1",
+          "gen0_v09"
+        ]
+      }
+    },
+    "crossover_pair": null
+  },
+  "volatility": {
+    "oscillating_metrics": [],
+    "volatility_index": 0.0,
+    "recommended_max_edits": 2,
+    "recommendation": "targeted_delta"
+  }
+}

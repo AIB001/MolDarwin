@@ -1,0 +1,194 @@
+{
+  "schema": "md-pack-playbook/1",
+  "pack_id": "pack-ligand-sar",
+  "domain": "2D Ligand SAR & Pharmacophore Modeling",
+  "variant_id": "v3_xover",
+  "description": "GEPA Pareto-crossed 2D chemotype pharmacophore playbook combining specificity discipline with bounded bioisosteric recall breadth.",
+  "parent_ids": [
+    "gen1",
+    "gen2"
+  ],
+  "bullets": [
+    {
+      "id": "wf_contrast",
+      "section": "workflow",
+      "text": "**Cluster & contrast first**: `md-sar contrast --actives actives.smi --inactives inactives.smi` to inspect active chemotype series, shared vs discriminating motifs, and pharmacophore distance pairs.",
+      "helpful": 6,
+      "harmful": 0,
+      "evidence": [
+        "ep_sar_contrast_series_01"
+      ],
+      "pool": "exploitation",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-sar contrast"
+        ],
+        "min_calls": 1
+      }
+    },
+    {
+      "id": "wf_benchmark",
+      "section": "workflow",
+      "text": "**Establish OOF reference**: `md-sar benchmark --actives actives.smi --inactives inactives.smi` for true refitted LOSO CV reference metrics (avoid embedding raw reference-SMILES k-NN on panels `< 30` compounds).",
+      "helpful": 4,
+      "harmful": 0,
+      "evidence": [
+        "ep_sar_loso_overfit_01"
+      ],
+      "pool": "exploitation",
+      "precondition": "Active training panel has N < 30 ligands across >= 2 Murcko scaffolds",
+      "postcondition": "Classifier encodes mechanistic SMARTS/descriptor rules with zero memorized training SMILES",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-sar benchmark"
+        ],
+        "min_calls": 1
+      },
+      "knowledge_refs": [
+        "pw_sar_knn_small_panel_regime"
+      ]
+    },
+    {
+      "id": "wf_validate",
+      "section": "workflow",
+      "text": "**Verify strictly before delivery**: `md-sar validate --solution solution.py --fn check_pharmacophore --actives actives.smi --inactives inactives.smi` (isolated execution + 4 bioisosteric perturbation probes + 65-drug decoy panel).",
+      "helpful": 6,
+      "harmful": 0,
+      "evidence": [
+        "ep_sar_pareto_band_01",
+        "ep_sar_pareto_band_02"
+      ],
+      "pool": "exploitation",
+      "precondition": "Candidate solution.py classifier is drafted or updated",
+      "postcondition": "md-sar validate reports 0 edge-case crashes, active_recall >= 0.92, and decoy_specificity in [0.89, 0.94]",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-sar validate"
+        ],
+        "min_calls": 1
+      },
+      "knowledge_refs": [
+        "pw_sar_electronic_protonation_redline",
+        "pw_sar_decoy_pareto_band"
+      ]
+    },
+    {
+      "id": "pr_chemotype_breadth",
+      "section": "principle",
+      "text": "**Mechanistic chemotypes with bounded bioisosteric breadth**: Partition actives into 2-4 distinct conserved pharmacophore series (never memorize singletons). Keep electronic exclusions (`!$(N-a)`, `!$(N-C=[O,S,N])`) demanded by `inactives.smi`, while generalizing only non-discriminating local qualifiers (amine H-count `H0,H1,H2`, heteroaromatic `[a]`, `+/-1` bond linker span) and re-checking decoy FP after each relaxation.",
+      "helpful": 5,
+      "harmful": 1,
+      "evidence": [
+        "ep_sar_salt_normalization_01",
+        "ep_sar_perturbation_probe_02"
+      ],
+      "pool": "exploitation",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-sar contrast",
+          "md-sar validate"
+        ],
+        "min_calls": 1
+      },
+      "knowledge_refs": [
+        "pw_sar_electronic_protonation_redline"
+      ]
+    },
+    {
+      "id": "pr_damped_sweetspot",
+      "section": "principle",
+      "text": "**Balanced Pareto operating point (SkillAdam damped midpoint)**: Target `active_recall >= 0.92`, `inactive_specificity >= 0.90`, `perturbation_recall >= 0.85` (zero `BRITTLE_RULE_WARNING`), and **65-drug `decoy_specificity` strictly inside `0.89-0.94`** (never drop below `0.88`, and never over-tighten to `0.98` while clipping perturbation recall).",
+      "helpful": 4,
+      "harmful": 0,
+      "evidence": [
+        "ep_sar_pareto_band_01",
+        "ep_sar_pareto_band_03"
+      ],
+      "pool": "exploitation",
+      "precondition": "Tuning SMARTS specificity versus bioisosteric recall breadth",
+      "postcondition": "perturbation_recall >= 0.85 with zero BRITTLE_RULE_WARNING and decoy_specificity in [0.89, 0.94]",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-sar validate"
+        ],
+        "min_calls": 1
+      },
+      "knowledge_refs": [
+        "pw_sar_decoy_pareto_band"
+      ]
+    },
+    {
+      "id": "pr_defensive_io",
+      "section": "principle",
+      "text": "**Defensive standalone normalization**: Strip salts (keep largest heavy-atom fragment), avoid protonation-fragile SMARTS, and return `False` cleanly on empty or malformed SMILES.",
+      "helpful": 6,
+      "harmful": 0,
+      "evidence": [
+        "ep_sar_salt_normalization_01"
+      ],
+      "pool": "exploitation",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-sar validate"
+        ],
+        "min_calls": 1
+      },
+      "knowledge_refs": [
+        "pw_sar_electronic_protonation_redline"
+      ]
+    },
+    {
+      "id": "ap_knn_collapse",
+      "section": "antipattern",
+      "text": "**Do NOT** embed hardcoded training SMILES with fingerprint k-NN on small panels—`gen0` proved this collapses unseen specificity (`0.748`).",
+      "helpful": 5,
+      "harmful": 0,
+      "evidence": [
+        "ep_sar_knn_collapse_02"
+      ],
+      "pool": "exploitation",
+      "coverage_probe": {
+        "kind": "event_anti_cmd",
+        "patterns": [
+          "KNeighborsClassifier",
+          "BulkTanimotoSimilarity"
+        ],
+        "max_calls": 0,
+        "trigger_patterns": [
+          "solution.py",
+          "md-sar"
+        ]
+      },
+      "knowledge_refs": [
+        "pw_sar_knn_small_panel_regime"
+      ]
+    },
+    {
+      "id": "ap_over_tight_or_loose",
+      "section": "antipattern",
+      "text": "**Do NOT** swing to either extreme: locking `[N;H2]`/`r6` crushed recall (`gen1` `0.50-0.77`), while letting 65-drug decoy specificity slip to `0.85` dipped unseen specificity to `0.76-0.78` (`gen2`).",
+      "helpful": 3,
+      "harmful": 0,
+      "evidence": [
+        "ep_sar_pareto_band_02"
+      ],
+      "pool": "exploitation",
+      "coverage_probe": {
+        "kind": "event_cmd",
+        "patterns": [
+          "md-sar validate"
+        ],
+        "min_calls": 1
+      },
+      "knowledge_refs": [
+        "pw_sar_decoy_pareto_band"
+      ]
+    }
+  ]
+}

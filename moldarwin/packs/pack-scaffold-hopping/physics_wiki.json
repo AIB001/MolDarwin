@@ -1,0 +1,44 @@
+{
+  "schema": "md-physics-wiki/1",
+  "pack_id": "pack-scaffold-hopping",
+  "domain": "3D Interaction-Preserving Scaffold Hopping",
+  "entries": [
+    {
+      "entry_id": "pw_hop_jaccard_dilution_redline",
+      "category": "conservation_redline",
+      "physical_premise": "Set-theoretic 3D interaction fingerprint Jaccard similarity J = |Ref ∩ Cand| / |Ref ∪ Cand| under steric pocket volume conservation.",
+      "failure_boundary": "Adding peripheral lipophilic heavy atoms that retain 100% of reference contacts (recall == 1.0) while introducing >= 3 non-reference hydrophobic contacts dilutes Jaccard below 0.75 (e.g., 4 / (4 + 3) = 0.571).",
+      "counterexample_pattern": "reference_contact_recall >= 0.85 paired with extra_contacts_penalty == True or extra_contact_fraction > 0.25 reducing Jaccard <= 0.75.",
+      "compiled_guidance": "Keep candidate heavy-atom count and rotatable bond count compact relative to the reference ligand and prune peripheral substituents driving top_extra_contacts.",
+      "evidence_refs": [
+        "ep_hop_jaccard_dilution_01",
+        "ep_hop_extra_contacts_02"
+      ]
+    },
+    {
+      "entry_id": "pw_hop_rigid_o3a_cofold_regime",
+      "category": "tool_failure_regime",
+      "physical_premise": "Rigid 3D CrippenO3A conformer alignment pre-screening versus flexible all-atom co-folding ensembles with 1-based SEQRES renumbering.",
+      "failure_boundary": "Flexible scaffolds (> 7 rotatable bonds) score high single-conformer O3A overlap locally but disperse across flexible co-folding ensembles (std_tanimoto > 0.12), or raw residue IDs mismatch crystal PDB numbering without sequence alignment.",
+      "counterexample_pattern": "screen-hops clash_count == 0 on 1 conformer followed by co-folded ensemble frac_models_gt_075 < 0.50 or steric clashes < 2.2 A.",
+      "compiled_guidance": "Prefer rigid bioisosteric cores during md-complex screen-hops and audit co-folded pose directories with md-complex diff and md-complex counterexamples (sequence-aligned residue mapping).",
+      "evidence_refs": [
+        "ep_hop_ensemble_variance_01",
+        "ep_hop_seqres_remap_02"
+      ]
+    },
+    {
+      "entry_id": "pw_hop_strict_gt075_rational_boundary",
+      "category": "falsified_boundary",
+      "physical_premise": "Discrete rational ratios of small integer contact counts (3/4, 6/8, 9/12 == 0.7500) evaluated against strict '>' 0.75 similarity gates.",
+      "failure_boundary": "Exact rational Jaccard == 0.7500 (e.g., 6 preserved out of 8 union contacts) deterministically FAILS strict '> 0.75' verification with zero numerical deficit margin.",
+      "counterexample_pattern": "STRICT_GT_075_BOUNDARY warning active with median_tanimoto == 0.7500 or top_confidence_tanimoto <= 0.7500.",
+      "compiled_guidance": "Treat Jaccard <= 0.7500 as a hard failure; require ensemble median_tanimoto >= 0.80 and frac_models_gt_075 >= 0.70 by recovering 1 lost anchor or removing 1 excess contact.",
+      "evidence_refs": [
+        "ep_hop_strict_boundary_01",
+        "ep_hop_strict_boundary_02",
+        "ep_hop_strict_boundary_03"
+      ]
+    }
+  ]
+}

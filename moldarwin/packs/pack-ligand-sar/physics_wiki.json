@@ -1,0 +1,44 @@
+{
+  "schema": "md-physics-wiki/1",
+  "pack_id": "pack-ligand-sar",
+  "domain": "2D Ligand SAR & Pharmacophore Modeling",
+  "entries": [
+    {
+      "entry_id": "pw_sar_electronic_protonation_redline",
+      "category": "conservation_redline",
+      "physical_premise": "2D SMARTS pharmacophore matching across salt-form, tautomeric, and secondary/tertiary amine bioisosteres.",
+      "failure_boundary": "Unstripped counterions or fixed protonation qualifiers ([N;H2] or unguarded formal charge) misclassify >= 20% of active salt/amine analogs or crash on malformed SMILES.",
+      "counterexample_pattern": "edge_cases.crashed == True or perturbation_recall < 0.85 with BRITTLE_RULE_WARNING in md-sar validate.",
+      "compiled_guidance": "Isolate the largest heavy-atom fragment before SMARTS matching, return False on unparseable SMILES, and allow H0/H1/H2 variation unless inactive pairs prove an N-H donor requirement.",
+      "evidence_refs": [
+        "ep_sar_salt_normalization_01",
+        "ep_sar_perturbation_probe_02"
+      ]
+    },
+    {
+      "entry_id": "pw_sar_knn_small_panel_regime",
+      "category": "tool_failure_regime",
+      "physical_premise": "Morgan-fingerprint k-NN or Tanimoto memorization over small multi-scaffold SAR training panels (< 30 ligands).",
+      "failure_boundary": "When active panel size N < 30 across >= 2 scaffolds, raw reference-SMILES k-NN achieves >= 0.95 apparent in-sample accuracy while unseen scaffold specificity collapses to <= 0.75.",
+      "counterexample_pattern": "KNeighborsClassifier or BulkTanimotoSimilarity against hardcoded training SMILES yielding LOSO balanced_accuracy - train_accuracy <= -0.15.",
+      "compiled_guidance": "Use md-sar benchmark only as a refitted leave-one-scaffold-out reference ceiling; encode 2-4 mechanistic chemotype SMARTS/descriptor rules rather than memorized training SMILES.",
+      "evidence_refs": [
+        "ep_sar_loso_overfit_01",
+        "ep_sar_knn_collapse_02"
+      ]
+    },
+    {
+      "entry_id": "pw_sar_decoy_pareto_band",
+      "category": "falsified_boundary",
+      "physical_premise": "Recall-specificity Pareto frontier across panel actives, panel inactives, bioisosteric perturbations, and 65 diverse drug decoys.",
+      "failure_boundary": "65-drug decoy_specificity < 0.88 leaks false positives on unseen chemotypes (unseen specificity <= 0.78), whereas decoy_specificity >= 0.97 clips bioisosteric perturbation_recall below 0.80.",
+      "counterexample_pattern": "decoy_check.decoy_specificity < 0.88 or (decoy_check.decoy_specificity > 0.96 and perturbation_stress.recall < 0.85).",
+      "compiled_guidance": "Calibrate rule conjunctions so active_recall >= 0.92, inactive_specificity >= 0.90, perturbation_recall >= 0.85, and 65-drug decoy_specificity sits inside [0.89, 0.94].",
+      "evidence_refs": [
+        "ep_sar_pareto_band_01",
+        "ep_sar_pareto_band_02",
+        "ep_sar_pareto_band_03"
+      ]
+    }
+  ]
+}

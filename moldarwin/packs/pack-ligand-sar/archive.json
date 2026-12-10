@@ -1,0 +1,279 @@
+{
+  "schema": "md-evo-archive/1",
+  "pack_id": "pack-ligand-sar",
+  "updated_utc": "2026-12-03T08:45:45Z",
+  "variants": [
+    {
+      "variant_id": "gen0_v09",
+      "parent_ids": [],
+      "recorded_utc": "2026-12-03T08:45:44Z",
+      "evaluated_tasks": 6,
+      "passed_count": 0,
+      "passed_tasks": [],
+      "mean_primary_fitness": 0.6502,
+      "mean_wall_s": 0.0,
+      "notes": "v0.9 monolithic baseline",
+      "code_mutations": [],
+      "task_fitness": {
+        "smdd_001_Q99873_0": {
+          "primary": 0.7481,
+          "recall": 1.0,
+          "specificity": 0.7481,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q9NTG7_0": {
+          "primary": 0.7831,
+          "recall": 0.9375,
+          "specificity": 0.7831,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q86SK9_0": {
+          "primary": 0.7263,
+          "recall": 0.8654,
+          "specificity": 0.7263,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q8WUI4_0": {
+          "primary": 0.5563,
+          "recall": 0.5563,
+          "specificity": 0.8,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q96RJ0_0": {
+          "primary": 0.6429,
+          "recall": 0.6429,
+          "specificity": 0.8804,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q9C0B1_0": {
+          "primary": 0.4444,
+          "recall": 0.4444,
+          "specificity": 0.8833,
+          "passed": 0.0,
+          "wall_s": 0.0
+        }
+      },
+      "pareto_status": "pareto"
+    },
+    {
+      "variant_id": "gen1",
+      "parent_ids": [
+        "gen0_v09"
+      ],
+      "recorded_utc": "2026-12-03T08:45:45Z",
+      "evaluated_tasks": 6,
+      "passed_count": 1,
+      "passed_tasks": [
+        "smdd_001_Q99873_0"
+      ],
+      "mean_primary_fitness": 0.6751,
+      "mean_wall_s": 0.0,
+      "notes": "chemotype SMARTS + 65-drug decoy>=0.90",
+      "code_mutations": [],
+      "task_fitness": {
+        "smdd_001_Q99873_0": {
+          "primary": 0.9286,
+          "recall": 0.9286,
+          "specificity": 0.9771,
+          "passed": 1.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q9NTG7_0": {
+          "primary": 0.7229,
+          "recall": 0.7344,
+          "specificity": 0.7229,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q8WUI4_0": {
+          "primary": 0.5298,
+          "recall": 0.5298,
+          "specificity": 0.8842,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q86SK9_0": {
+          "primary": 0.7692,
+          "recall": 0.7692,
+          "specificity": 0.8211,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q9C0B1_0": {
+          "primary": 0.5,
+          "recall": 0.5,
+          "specificity": 0.9833,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q96RJ0_0": {
+          "primary": 0.6,
+          "recall": 0.6,
+          "specificity": 0.9565,
+          "passed": 0.0,
+          "wall_s": 0.0
+        }
+      },
+      "pareto_status": "pareto"
+    },
+    {
+      "variant_id": "gen2",
+      "parent_ids": [
+        "gen1"
+      ],
+      "recorded_utc": "2026-12-03T08:45:45Z",
+      "evaluated_tasks": 6,
+      "passed_count": 1,
+      "passed_tasks": [
+        "smdd_001_Q99873_0"
+      ],
+      "mean_primary_fitness": 0.7117,
+      "mean_wall_s": 0.0,
+      "notes": "relaxed bioisosteric SMARTS decoy 0.85-0.94",
+      "code_mutations": [],
+      "task_fitness": {
+        "smdd_001_Q8WUI4_0": {
+          "primary": 0.6821,
+          "recall": 0.6821,
+          "specificity": 0.7684,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q99873_0": {
+          "primary": 0.8015,
+          "recall": 1.0,
+          "specificity": 0.8015,
+          "passed": 1.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q9C0B1_0": {
+          "primary": 0.5833,
+          "recall": 0.75,
+          "specificity": 0.5833,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q86SK9_0": {
+          "primary": 0.7579,
+          "recall": 0.7885,
+          "specificity": 0.7579,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q9NTG7_0": {
+          "primary": 0.6627,
+          "recall": 0.8594,
+          "specificity": 0.6627,
+          "passed": 0.0,
+          "wall_s": 0.0
+        },
+        "smdd_001_Q96RJ0_0": {
+          "primary": 0.7826,
+          "recall": 0.7857,
+          "specificity": 0.7826,
+          "passed": 0.0,
+          "wall_s": 0.0
+        }
+      },
+      "pareto_status": "pareto"
+    }
+  ],
+  "pareto_summary": {
+    "frontier_ids": [
+      "gen0_v09",
+      "gen1",
+      "gen2"
+    ],
+    "dominated_ids": [],
+    "best_by_task": {
+      "smdd_001_Q86SK9_0": {
+        "best_passed": false,
+        "best_primary": 0.7692,
+        "winners": [
+          "gen1"
+        ]
+      },
+      "smdd_001_Q8WUI4_0": {
+        "best_passed": false,
+        "best_primary": 0.6821,
+        "winners": [
+          "gen2"
+        ]
+      },
+      "smdd_001_Q96RJ0_0": {
+        "best_passed": false,
+        "best_primary": 0.7826,
+        "winners": [
+          "gen2"
+        ]
+      },
+      "smdd_001_Q99873_0": {
+        "best_passed": true,
+        "best_primary": 0.9286,
+        "winners": [
+          "gen1"
+        ]
+      },
+      "smdd_001_Q9C0B1_0": {
+        "best_passed": false,
+        "best_primary": 0.5833,
+        "winners": [
+          "gen2"
+        ]
+      },
+      "smdd_001_Q9NTG7_0": {
+        "best_passed": false,
+        "best_primary": 0.7831,
+        "winners": [
+          "gen0_v09"
+        ]
+      }
+    },
+    "crossover_pair": {
+      "parent_a": "gen0_v09",
+      "parent_b": "gen1",
+      "a_stronger_tasks": [
+        "smdd_001_Q8WUI4_0",
+        "smdd_001_Q96RJ0_0",
+        "smdd_001_Q9NTG7_0"
+      ],
+      "b_stronger_tasks": [
+        "smdd_001_Q86SK9_0",
+        "smdd_001_Q99873_0",
+        "smdd_001_Q9C0B1_0"
+      ]
+    }
+  },
+  "volatility": {
+    "oscillating_metrics": [
+      {
+        "metric": "recall",
+        "recent_means": [
+          0.7411,
+          0.677,
+          0.811
+        ],
+        "delta_prev": -0.0641,
+        "delta_last": 0.134
+      },
+      {
+        "metric": "specificity",
+        "recent_means": [
+          0.8035,
+          0.8909,
+          0.7261
+        ],
+        "delta_prev": 0.0874,
+        "delta_last": -0.1648
+      }
+    ],
+    "volatility_index": 0.12,
+    "recommended_max_edits": 1,
+    "recommendation": "damped_half_step_or_pareto_crossover"
+  }
+}

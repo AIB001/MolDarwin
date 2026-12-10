@@ -1,0 +1,52 @@
+{
+  "schema": "md-domain-pack/1",
+  "pack_id": "pack-scaffold-hopping",
+  "domain": "3D Interaction-Preserving Scaffold Hopping",
+  "generation": "v2_strict_gt075",
+  "parent_generation": "gen1",
+  "summary": "Design structurally novel, compact scaffolds that clear Tanimoto/MCS novelty caps while maximizing full-ensemble 3D protein-ligand interaction Jaccard.",
+  "cli_tools": [
+    "md-complex",
+    "md-chem"
+  ],
+  "primary_workflow": [
+    "md-complex interactions --complex complex.pdb --engine auto",
+    "md-complex screen-hops --complex complex.pdb --ref-ligand reference.sdf --smiles-file cands.smi --max-seconds 25",
+    "md-complex diff --reference complex.pdb --candidate <pose_dir> --engine auto"
+  ],
+  "verifier_cli": "md-complex diff --reference complex.pdb --candidate <pose_dir> --engine auto",
+  "invariants": [
+    "Pre-screen 30-100 compact, low-similarity (Tanimoto < cap, MCS < cap) scaffolds locally with md-complex screen-hops (--max-seconds 25) before spending 3D folding budget.",
+    "Judge co-folded ensembles strictly by Jaccard/Tanimoto (median & frac_models_ge_075), never by recall alone.",
+    "Never early-stop when EXTRA_CONTACTS_PENALTY fires or after a single evaluation if ensemble Jaccard < 0.80."
+  ],
+  "pruned_antipatterns": [
+    "**Do NOT** stop on `tanimoto == 0.750` or high recall when `STRICT_GT_075_BOUNDARY` / `EXTRA_CONTACTS_PENALTY` fires—exact rational `3/4` or `6/8` Jaccard (`0.7500`) deterministically fails strict `> 0.75` verification."
+  ],
+  "routing": {
+    "inputs": [
+      "complex.pdb",
+      "reference.sdf"
+    ],
+    "deliverable_exts": [
+      ".smi"
+    ],
+    "keywords": [
+      "different scaffold",
+      "scaffold hop",
+      "bemis-murcko",
+      "maintains the same binding interactions",
+      "tanimoto similarity must be <",
+      "mcs atom count"
+    ],
+    "required_basis": [],
+    "exclusion_predicates": [
+      "covalent warhead",
+      "protac",
+      "molecular glue",
+      "macrocycle"
+    ],
+    "min_score": 4.0,
+    "min_margin": 2.0
+  }
+}

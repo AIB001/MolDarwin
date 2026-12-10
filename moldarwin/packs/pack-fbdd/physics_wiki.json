@@ -1,0 +1,42 @@
+{
+  "schema": "md-physics-wiki/1",
+  "pack_id": "pack-fbdd",
+  "domain": "Fragment-Based Drug Design (Linking & Growing)",
+  "entries": [
+    {
+      "entry_id": "pw_fbdd_pocket_frame_superposition_redline",
+      "category": "conservation_redline",
+      "physical_premise": "Rigid-body reference frame invariance when measuring 3D crystal fragment pose retention inside co-folded protein-ligand complexes.",
+      "failure_boundary": "Ligand-only Kabsch RMSD (without receptor pocket C-alpha superposition) reports ~0.0 A internal RMSD even when a rigid fragment translates >= 2.4 A away from its crystal sub-pocket.",
+      "counterexample_pattern": "internal_kabsch_rmsd_A < 0.3 A while pocket_aligned_rmsd_A >= 2.0 A under md-complex pose-rmsd --pocket-pdb pocket.pdb.",
+      "compiled_guidance": "Measure fragment 3D pose retention exclusively in the receptor pocket C-alpha coordinate frame via md-complex pose-rmsd --pocket-pdb pocket.pdb.",
+      "evidence_refs": [
+        "ep_fbdd_pocket_frame_01",
+        "ep_fbdd_pocket_frame_02"
+      ]
+    },
+    {
+      "entry_id": "pw_fbdd_duplicate_substructure_regime",
+      "category": "tool_failure_regime",
+      "physical_premise": "Subgraph isomorphism atom mapping between placed crystal fragments and linked candidate molecules.",
+      "failure_boundary": "Inserting a linker motif containing a ring or subgraph isomorphic to fragment_0 or fragment_1 creates distinct_substructure_matches >= 2, causing rigid subgraph evaluators to map onto the linker ring (RMSD > 4.0 A).",
+      "counterexample_pattern": "duplicate_match_risk == True in md-fragment screen or AMBIGUOUS_DUPLICATE_FRAGMENT_SUBSTRUCTURE warning in md-complex pose-rmsd.",
+      "compiled_guidance": "Enforce distinct_substructure_matches == 1 (duplicate_match_risk == False) in md-fragment check-incorporation and md-fragment screen before any 3D co-folding call.",
+      "evidence_refs": [
+        "ep_fbdd_unique_subgraph_01"
+      ]
+    },
+    {
+      "entry_id": "pw_fbdd_linker_strain_gap_boundary",
+      "category": "falsified_boundary",
+      "physical_premise": "Torsional and bond-angle conformational strain when bridging two fixed crystal exit vectors across Euclidean gap_distance_A.",
+      "failure_boundary": "Linkers whose extended length mismatches gap_distance_A by > 1.2 A or induce conformational strain > 6.0 kcal/mol force one anchor fragment to tilt >= 2.0 A out of its crystal binding mode or clash (< 2.2 A) with pocket walls.",
+      "counterexample_pattern": "max_fragment_pocket_aligned_rmsd_A >= 2.0 A or receptor clash_count >= 1 on over-short or floppy linkers.",
+      "compiled_guidance": "Match linker heavy-atom span and exit-vector dihedral to md-fragment geometry gap_distance_A, and advance only clash_count == 0, low-strain candidates validated by md-complex counterexamples.",
+      "evidence_refs": [
+        "ep_fbdd_linker_strain_01",
+        "ep_fbdd_linker_strain_02"
+      ]
+    }
+  ]
+}

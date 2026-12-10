@@ -1,0 +1,26 @@
+{
+  "schema": "md-profile/1",
+  "name": "sub-molcat",
+  "role": "subagent",
+  "summary": "MolCat pillar subagent for hierarchical library triage, contract-checked screening cascades, and 3D handoff export.",
+  "skills": [
+    "pillars/molcat"
+  ],
+  "cli_tools": [
+    "molcat",
+    "md-bridge",
+    "md-ledger",
+    "md-verifier"
+  ],
+  "subagents": [],
+  "hooks": {
+    "pre_tool": "md-guard pre-tool",
+    "stop": "md-guard stop"
+  },
+  "invariants": [
+    "Fail closed on missing dependencies, undeclared copyleft backends, or missing required evidence columns.",
+    "Never invent or pass flat 2D SMILES coordinates as 3D poses; export validated md_system_input/v1 handoffs.",
+    "Report docking and ADMET outputs as predicted_model evidence with full content-addressed provenance.",
+    "Emit a <=3 KB md-subagent-receipt/1 JSON handoff with artifact SHA-256 digests and filter attrition counts."
+  ]
+}

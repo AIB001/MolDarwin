@@ -1,0 +1,43 @@
+{
+  "schema": "md-physics-wiki/1",
+  "pack_id": "pack-lead-optimization",
+  "domain": "Multi-Objective Lead Optimization",
+  "entries": [
+    {
+      "entry_id": "pw_lo_hold_constant_drift_redline",
+      "category": "conservation_redline",
+      "physical_premise": "Coupled physicochemical and ADMET trade-offs (lipophilicity, TPSA, pKa, clearance, hERG) under simultaneous optimize and hold-constant bands.",
+      "failure_boundary": "Large single-site lipophilic or polar shifts (|delta_cLogP| > 1.2 or |delta_TPSA| > 35 A^2) improve one primary objective while pushing >= 1 hold-constant endpoint outside its +/- tolerance band (normalized_margin < 0).",
+      "counterexample_pattern": "scorecard by_category.hold.fail >= 1 or Tanimoto similarity to reference drops below the hard >= 0.70 structural conservation floor.",
+      "compiled_guidance": "Pre-screen analogs locally via md-chem funnel or md-chem profile (--reference reference.sdf) so only candidates clearing all local hard/similarity gates with positive margin headroom spend assay budget.",
+      "evidence_refs": [
+        "ep_lo_hold_drift_01",
+        "ep_lo_local_funnel_02"
+      ]
+    },
+    {
+      "entry_id": "pw_lo_nonadditive_same_site_regime",
+      "category": "tool_failure_regime",
+      "physical_premise": "Free-Wilson linear additivity assumption in Matched Molecular Pair (MMP) multi-site combination prediction.",
+      "failure_boundary": "Combining two substituents that modify overlapping or adjacent conjugated heavy atoms (orthogonal_sites == False) violates Free-Wilson additivity with electronic/steric cross-terms exceeding 2x single-edit uncertainty.",
+      "counterexample_pattern": "orthogonal_sites == False in md-chem mmp or 6 redundant Round-1 probes clustered on a single reference attachment atom.",
+      "compiled_guidance": "Cluster Round-1 probes across 3-4 spatially disjoint solvent-exposed reference atoms (<= 1/3 oracle budget), then combine only orthogonal_sites == True Pareto pairs/triples maximizing lcb_worst_margin in md-chem mmp.",
+      "evidence_refs": [
+        "ep_lo_orthogonal_mmp_01",
+        "ep_lo_orthogonal_mmp_02"
+      ]
+    },
+    {
+      "entry_id": "pw_lo_late_3d_anchor_disruption",
+      "category": "falsified_boundary",
+      "physical_premise": "3D binding pocket steric and H-bond anchor conservation during multi-parameter ADMET optimization.",
+      "failure_boundary": "Modifying buried pharmacophore anchor atoms or deferring 3D co-folding until >= 85% of ADMET budget is exhausted yields ADMET-passing leads that lose buried H-bonds or clash (< 2.2 A) in 3D verification.",
+      "counterexample_pattern": "hard_and_hold_pass == True on 2D/ADMET scorecard paired with lost buried reference anchor contacts or 0 remaining budget for 3D recovery.",
+      "compiled_guidance": "Freeze buried potency anchors identified by md-complex interactions and run sequential 3D verification immediately after the first candidate clears all ADMET scorecard gates.",
+      "evidence_refs": [
+        "ep_lo_early_3d_gate_01",
+        "ep_lo_anchor_freeze_02"
+      ]
+    }
+  ]
+}

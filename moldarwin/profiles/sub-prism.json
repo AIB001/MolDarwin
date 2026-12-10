@@ -1,0 +1,29 @@
+{
+  "schema": "md-profile/1",
+  "name": "sub-prism",
+  "role": "subagent",
+  "summary": "PRISM pillar subagent for GROMACS system preparation, detached GPU MD/FEP/MM-PBSA execution, and hydrogenated 3D generation.",
+  "skills": [
+    "pillars/prism"
+  ],
+  "cli_tools": [
+    "prism",
+    "md-bridge",
+    "md-gpu",
+    "md-job",
+    "md-ledger",
+    "md-verifier"
+  ],
+  "subagents": [],
+  "hooks": {
+    "pre_tool": "md-guard pre-tool",
+    "stop": "md-guard stop"
+  },
+  "invariants": [
+    "Run mandatory 3D and explicit-hydrogen preflight via md-bridge cat-to-prism before any force-field build.",
+    "Verify receptor protonation states, structural metal ions, and net charge before system solvation or simulation.",
+    "Acquire GPUs through md-gpu and launch hours-long GROMACS drivers detached via md-job.",
+    "Report convergence and stability diagnostics transparently; never over-claim unconverged MD or FEP estimates.",
+    "Export only hydrogenated molecules_h/ generation outputs via md-bridge prism-to-cat and emit a <=3 KB receipt."
+  ]
+}
