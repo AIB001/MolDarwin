@@ -100,6 +100,7 @@ def collect_tier1(runs_root: Path, local_bench_root: Path | None = None) -> dict
         ("blind8_opus5_25turns", runs_root / "tier1_chembl_blind8_opus5" / "tier1_summary.json"),
         ("blind8_opus5_cal45", runs_root / "tier1_chembl_blind8_opus5_cal45" / "tier1_summary.json"),
         ("train12_opus5_cal45", runs_root / "tier1_chembl_train12_opus5_cal45" / "tier1_summary.json"),
+        ("blind8_sonnet5_cal45", runs_root / "tier1_chembl_blind8_sonnet5_cal45" / "tier1_summary.json"),
     ]:
         d = _load_json(sub)
         if d:
@@ -308,6 +309,41 @@ def collect_tier3(runs_root: Path) -> dict[str, Any]:
             "mean_cycle_closure_kcal_mol": _mean(closures),
             "per_target": rbfe_targets,
         }
+
+    # Optional 0.50 ns/window production-convergence RBFE cohort (paired with 0.25 ns v3)
+    prod_root = runs_root / "tier3_rbfe_prod05ns_v4"
+    if prod_root.exists() and list(prod_root.glob("*/tier3_rbfe_cycle_report.json")):
+        p_targets = {}
+        p_errs, p_l0_errs, p_clos = [], [], []
+        p_l0, p_tot = 0, 0
+        for fp in sorted(prod_root.glob("*/tier3_rbfe_cycle_report.json")):
+            d = _load_json(fp)
+            if not d:
+                continue
+            p_targets[fp.parent.name] = d
+            if d.get("cycle_closure_error_kcal_mol") is not None:
+                p_clos.append(float(d["cycle_closure_error_kcal_mol"]))
+            for e in d.get("edges") or []:
+                p_tot += 1
+                if e.get("l0_passed"):
+                    p_l0 += 1
+                if e.get("abs_error_kcal_mol") is not None:
+                    val = float(e["abs_error_kcal_mol"])
+                    p_errs.append(val)
+                    if e.get("l0_passed"):
+                        p_l0_errs.append(val)
+        out["rbfe_cycles_prod05ns_v4"] = {
+            "source_dir": prod_root.name,
+            "n_targets": len(p_targets),
+            "n_edges": p_tot,
+            "n_l0_passed": p_l0,
+            "overall_mue_kcal_mol": _mean(p_errs),
+            "overall_rmse_kcal_mol": round(math.sqrt(sum(e * e for e in p_errs) / len(p_errs)), 4) if p_errs else None,
+            "l0_passed_mue_kcal_mol": _mean(p_l0_errs),
+            "l0_passed_rmse_kcal_mol": round(math.sqrt(sum(e * e for e in p_l0_errs) / len(p_l0_errs)), 4) if p_l0_errs else None,
+            "mean_cycle_closure_kcal_mol": _mean(p_clos),
+            "per_target": p_targets,
+        }
     return out
 
 
@@ -318,6 +354,8 @@ def collect_tier4(runs_root: Path) -> dict[str, Any]:
         ("tier4a_prism_empowered_rsi_v1", runs_root / "tier4_prism_empowered_rsi_v1" / "prism_empowered_rsi_summary.json"),
         ("tier4a_prism_skill_agent_eval_v3", runs_root / "tier4_prism_skill_agent_eval_v3" / "prism_skill_agent_summary.json"),
         ("tier4a_prism_skill_agent_eval_v3_s1", runs_root / "tier4_prism_skill_agent_eval_v3_s1" / "prism_skill_agent_summary.json"),
+        ("tier4a_prism_skill_agent_eval_v3_sonnet5", runs_root / "tier4_prism_skill_agent_eval_v3_sonnet5" / "prism_skill_agent_summary.json"),
+        ("tier4a_prism_skill_agent_eval_v3_sonnet5_s1", runs_root / "tier4_prism_skill_agent_eval_v3_sonnet5_s1" / "prism_skill_agent_summary.json"),
         ("tier4a_prism_skill_agent_eval_v2", runs_root / "tier4_prism_skill_agent_eval_v2" / "prism_skill_agent_summary.json"),
         ("tier4a_prism_skill_agent_eval_v1", runs_root / "tier4_prism_skill_agent_eval_v1" / "prism_skill_agent_summary.json"),
         ("tier4a_7arm_blind_v2", runs_root / "tier4_physics_rsi_7arm_v2" / "tier4_evolution_summary.json"),
@@ -367,8 +405,10 @@ def collect_tier5(runs_root: Path) -> dict[str, Any]:
     for label, p in [
         ("ptp1b_self_healing", runs_root / "tier5_ptp1b_self_healing" / "ptp1b_self_healing_eval.json"),
         ("shp2_e2e_showcase_v2", runs_root / "tier5_shp2_showcase_v2" / "tier5_shp2_showcase_summary.json"),
+        ("shp2_e2e_showcase_v2_sonnet5", runs_root / "tier5_shp2_showcase_v2_sonnet5" / "tier5_shp2_showcase_summary.json"),
         ("shp2_e2e_showcase", runs_root / "tier5_shp2_showcase" / "tier5_shp2_showcase_summary.json"),
         ("unprompted_decision_trap_v3", runs_root / "tier5_unprompted_decision_trap_v3" / "unprompted_decision_trap_summary.json"),
+        ("unprompted_decision_trap_v3_sonnet5", runs_root / "tier5_unprompted_decision_trap_v3_sonnet5" / "unprompted_decision_trap_summary.json"),
         ("unprompted_decision_trap_v2", runs_root / "tier5_unprompted_decision_trap_v2" / "unprompted_decision_trap_summary.json"),
         ("unprompted_decision_trap_v1", runs_root / "tier5_unprompted_decision_trap_v1" / "unprompted_decision_trap_summary.json"),
     ]:
