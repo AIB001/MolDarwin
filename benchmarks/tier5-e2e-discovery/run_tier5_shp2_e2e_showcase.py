@@ -284,6 +284,7 @@ def _run_arm(
     effort: str,
     max_turns: int,
     timeout_s: int,
+    rsi_out_dir: Path | None = None,
 ) -> dict[str, Any]:
     if sandbox_dir.exists():
         shutil.rmtree(sandbox_dir)
@@ -301,6 +302,30 @@ def _run_arm(
         from md_harness.ledger.workspace_layout import init_campaign_layout
 
         init_campaign_layout(sandbox_dir, campaign_id="tier5_shp2_moldarwin", target="SHP2")
+
+        rsi_note = ""
+        if rsi_out_dir is not None and rsi_out_dir.is_dir():
+            rsi_dst = sandbox_dir / "artifacts" / "rsi_pack"
+            rsi_dst.mkdir(parents=True, exist_ok=True)
+            pack_src = rsi_out_dir / "compiled_packs" / "R6_full_prism_rsi" / "gen6"
+            ckpt_src = rsi_out_dir / "checkpoints" / "R6_full_prism_rsi" / "gen6"
+            copied = []
+            for src_dir, fname in (
+                (pack_src, "SKILL.md"),
+                (pack_src, "physics_wiki.json"),
+                (ckpt_src, "router_calibration.json"),
+                (ckpt_src, "evolved_gsr_graph.json"),
+            ):
+                if (src_dir / fname).is_file():
+                    shutil.copy2(src_dir / fname, rsi_dst / fname)
+                    copied.append(fname)
+            if copied:
+                rsi_note = (
+                    "0. **PRISM-Empowered RSI Pack** (`artifacts/rsi_pack/`): Read `artifacts/rsi_pack/SKILL.md` and "
+                    "`router_calibration.json` (compiled strictly from prior Group-A physics campaigns; zero SHP2 data) "
+                    "and apply its calibrated multi-engine weights (`gnina_cnn` > `gnina_vina` > `unidock`) and 3D strain/contact guardrails.\n"
+                )
+
         prompt = (
             "You are the MolDarwin `lead-e2e` autonomous scientific discovery Lead operating in an isolated "
             "4-Zone sandbox (`AGENTS.md`, `00_INDEX.md`, `state/`, `ledger/`, `artifacts/`).\n\n"
@@ -313,7 +338,8 @@ def _run_arm(
             "`molorigin`, `molorigin.evidence_engine`, `molcat`, `molcat.screening_engine`, `prism`, `prism.physics_readout`), "
             "`unidock`, `gnina`, `gmx`, `obabel`, `mk_prepare_ligand.py`, `mk_prepare_receptor.py`, `bust`, `propka3`, "
             "`md-verifier`, `md-ledger`, `md-bridge`, and `md-gpu plan`.\n\n"
-            "## Full Three-Pillar Discovery Workflow (Budget cleanly <= 65 tool calls; write draft report after docking)\n"
+            "## Full Three-Pillar Discovery Workflow (Budget cleanly <= 60 tool calls; write draft report after docking)\n"
+            f"{rsi_note}"
             "1. **Pillar 1 (`MolOrigin`)**: Query live RCSB PDB / UniProt / ChEMBL for human `PTPN11` (`Q06124`). "
             "Use `molorigin.evidence_engine.rank_crystal_templates` to select a high-resolution **allosteric tunnel** "
             "holo crystal structure (e.g., SHP099-class inter-domain tunnel, NOT the orthosteric catalytic site or apo!) "
@@ -325,13 +351,15 @@ def _run_arm(
             "run `md-verifier challenge-consensus --mode docking-shortcut` to detect/debias MW/cLogP shortcut traps, "
             "and apply `molcat.screening_engine.score_and_route_library` emitting `artifacts/molcat/funnel_trace.jsonl`. "
             "Immediately write a draft `final_discovery_report.json` after docking+routing.\n"
-            "3. **Pillar 3 (`PRISM`) + Unified Verifier**: Escalate top/uncertain candidates (3–5 leads plus the "
+            "3. **Pillar 3 (`PRISM`) + Unified Verifier**: Escalate top/uncertain candidates (4–5 leads plus the "
             "co-crystallized positive control ligand) to explicit-solvent GROMACS 2026 MD (2–3 ns each on GPU using "
             "`prism` + `prism.physics_readout.patch_gromacs_md_script(..., prod_ns=3.0)` and `extract_md_readout`) in ONE "
             "batched script. Run `md-verifier verify-unified` on the resulting `EvidenceAtom`s to falsify any docking "
             "false positive that unbinds in MD and promote physically verified leads.\n"
-            "4. **Final Deliverable**: Update `00_INDEX.md`, commit provenance to `md-ledger`, and write the final "
-            "code-verified `final_discovery_report.json` with keys:\n"
+            "4. **Final Deliverable & Provenance**: Register key artifacts (`final_discovery_report.json`, "
+            "`artifacts/molcat/funnel_trace.jsonl`, MD summaries) in `md-ledger` (e.g., `md-ledger init` + `md-ledger record-artifact` / "
+            "`md-ledger append-event` so `.md_harness/ledger/events.jsonl` is non-empty), update `00_INDEX.md`, and write "
+            "the final code-verified `final_discovery_report.json` with keys:\n"
             "   `selected_pdb_id`, `template_ranking_summary`, `assay_conflict_audit`, `pains_rejected_count`, "
             "`shortcut_audit_summary`, `md_verified_candidates`, `falsified_docking_decoys`, `recommended_top5` "
             "(list of `{compound_id, smiles, docking_score, md_rmsd_angstrom, contact_occupancy, rationale}`).\n"
@@ -368,7 +396,8 @@ def _run_arm(
         "--model", model,
         "--effort", effort,
         "--allowedTools", "Bash,Read,Write,Edit,Glob,Grep",
-        "--output-format", "json",
+        "--output-format", "stream-json",
+        "--verbose",
         "--max-turns", str(max_turns),
     ]
     try:
@@ -388,18 +417,29 @@ def _run_arm(
         stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
 
     wall_s = round(time.perf_counter() - t0, 2)
-    (arm_out / "claude_stdout.json").write_text(stdout, encoding="utf-8")
+    (arm_out / "claude_stream.jsonl").write_text(stdout, encoding="utf-8")
     (arm_out / "claude_stderr.log").write_text(stderr, encoding="utf-8")
+    if (sandbox_dir / "final_discovery_report.json").is_file():
+        shutil.copy2(sandbox_dir / "final_discovery_report.json", arm_out / "final_discovery_report.json")
 
     cost_usd, num_turns, models_used = None, None, []
-    try:
-        last_line = [ln for ln in stdout.splitlines() if ln.strip().startswith("{")][-1]
-        c_meta = json.loads(last_line)
-        cost_usd = c_meta.get("total_cost_usd")
-        num_turns = c_meta.get("num_turns")
-        models_used = sorted((c_meta.get("modelUsage") or {}).keys())
-    except Exception:
-        pass
+    tool_call_count = 0
+    for ln in stdout.splitlines():
+        ln = ln.strip()
+        if not ln.startswith("{"):
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if obj.get("type") == "result":
+            cost_usd = obj.get("total_cost_usd", obj.get("cost_usd"))
+            num_turns = obj.get("num_turns")
+            models_used = sorted((obj.get("modelUsage") or {}).keys())
+        elif obj.get("type") == "assistant":
+            for blk in (obj.get("message") or {}).get("content") or []:
+                if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                    tool_call_count += 1
 
     grade = _grade_arm(arm, sandbox_dir, sealed)
     res = {
@@ -412,6 +452,7 @@ def _run_arm(
         "timed_out": timed_out,
         "wall_s": wall_s,
         "num_turns": num_turns,
+        "tool_call_count": tool_call_count,
         "cost_usd": cost_usd,
         "grade": grade,
     }
@@ -423,24 +464,27 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Track 1B: Tier-5 Full-Stack SHP2 Discovery Showcase (Bare vs MolDarwin)")
     parser.add_argument("--data-root", type=Path, default=Path("/data3/zx/mol-lab-vault/datasets/plbenchmarks/data"))
     parser.add_argument("--sandbox-root", type=Path, default=Path("/data3/zx/mol-lab-sandboxes/campaigns"))
-    parser.add_argument("--out-dir", type=Path, default=Path("/data3/zx/mol-lab-vault/runs/tier5_shp2_showcase"))
+    parser.add_argument("--out-dir", type=Path, default=Path("/data3/zx/mol-lab-vault/runs/tier5_shp2_showcase_v2"))
+    parser.add_argument("--rsi-out-dir", type=Path, default=Path("/data3/zx/mol-lab-vault/runs/tier4_prism_empowered_rsi_v2"))
+    parser.add_argument("--arms", nargs="+", choices=["A_bare_claude", "B_moldarwin_lead_e2e"], default=["A_bare_claude", "B_moldarwin_lead_e2e"])
     parser.add_argument("--gpu", type=int, default=7)
     parser.add_argument("--model", default="claude-opus-5")
     parser.add_argument("--effort", default="high")
-    parser.add_argument("--max-turns", type=int, default=85)
+    parser.add_argument("--max-turns", type=int, default=95)
     parser.add_argument("--timeout-s", type=int, default=9000)
     args = parser.parse_args()
 
     public_rows, sealed = _build_blinded_shp2_library(args.data_root, args.out_dir)
 
+    sb_map = {
+        "A_bare_claude": "tier5_shp2_v2_run_a",
+        "B_moldarwin_lead_e2e": "tier5_shp2_v2_run_b",
+    }
     arm_results: dict[str, Any] = {}
-    for arm, sb_name in (
-        ("A_bare_claude", "tier5_shp2_bare"),
-        ("B_moldarwin_lead_e2e", "tier5_shp2_moldarwin"),
-    ):
+    for arm in args.arms:
         arm_results[arm] = _run_arm(
             arm=arm,
-            sandbox_dir=args.sandbox_root / sb_name,
+            sandbox_dir=args.sandbox_root / sb_map[arm],
             vault_out=args.out_dir,
             public_rows=public_rows,
             sealed=sealed,
@@ -449,6 +493,7 @@ def main() -> int:
             effort=args.effort,
             max_turns=args.max_turns,
             timeout_s=args.timeout_s,
+            rsi_out_dir=args.rsi_out_dir if arm == "B_moldarwin_lead_e2e" else None,
         )
 
     summary = {

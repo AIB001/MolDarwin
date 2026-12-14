@@ -1912,6 +1912,42 @@ def calibrate_uncertainty_router_from_physics(
     rho = _spearman_correlation(up_fav_rank, phys_fav_rank)
     reweighted_applied = any(p["score_reweighted"] for p in pairs)
 
+    # When pairwise RBFE edges calibrated engine_weights, compute raw_rho & reweighted rho
+    # strictly in homogeneous pairwise delta units (delta_engine vs fep_ddg_kcal_mol) so
+    # single-ligand absolute docking scores are never correlated against relative ddG deltas.
+    if engine_cal_metric == "fep_ddg_kcal_mol_pairwise" and chosen_phys_metric == "fep_ddg_kcal_mol":
+        pw_raw_x: list[float] = []
+        pw_wt_x: list[float] = []
+        pw_y: list[float] = []
+        for cand in admitted:
+            u_pred = cand.get("upstream_predicted") if isinstance(cand.get("upstream_predicted"), Mapping) else {}
+            p_meas = cand.get("prism_measured") if isinstance(cand.get("prism_measured"), Mapping) else {}
+            ddg = _to_finite_float(p_meas.get("fep_ddg_kcal_mol"))
+            if ddg is None:
+                continue
+            unif_vals = []
+            w_sum = 0.0
+            w_used = 0.0
+            for ek, _eh, escale in engine_specs:
+                dv = _to_finite_float(u_pred.get(f"delta_{ek}"))
+                if dv is not None:
+                    scaled = dv * escale
+                    unif_vals.append(scaled)
+                    ew = float(engine_weights.get(ek, 0.0))
+                    if ew > 0.0:
+                        w_sum += ew * scaled
+                        w_used += ew
+            if unif_vals and w_used > 0.0:
+                raw_delta = _to_finite_float(u_pred.get("delta_score"))
+                if raw_delta is None:
+                    raw_delta = sum(unif_vals) / len(unif_vals)
+                pw_raw_x.append(-raw_delta)
+                pw_wt_x.append(-(w_sum / w_used))
+                pw_y.append(-ddg)
+        if len(pw_y) >= min_pairs:
+            raw_rho = _spearman_correlation(pw_raw_x, pw_y)
+            rho = _spearman_correlation(pw_wt_x, pw_y)
+
     up_fav = [p["upstream_score"] if higher_is_better else -p["upstream_score"] for p in pairs]
     phys_fav = [-p["physical_metric"] for p in pairs]
 

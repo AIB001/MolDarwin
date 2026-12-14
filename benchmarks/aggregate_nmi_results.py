@@ -99,6 +99,7 @@ def collect_tier1(runs_root: Path, local_bench_root: Path | None = None) -> dict
         ("pilot_v2", runs_root / "tier1_chembl_pilot_v2" / "tier1_summary.json"),
         ("blind8_opus5_25turns", runs_root / "tier1_chembl_blind8_opus5" / "tier1_summary.json"),
         ("blind8_opus5_cal45", runs_root / "tier1_chembl_blind8_opus5_cal45" / "tier1_summary.json"),
+        ("train12_opus5_cal45", runs_root / "tier1_chembl_train12_opus5_cal45" / "tier1_summary.json"),
     ]:
         d = _load_json(sub)
         if d:
@@ -315,6 +316,8 @@ def collect_tier4(runs_root: Path) -> dict[str, Any]:
     for label, p in [
         ("tier4a_prism_empowered_rsi_v2", runs_root / "tier4_prism_empowered_rsi_v2" / "prism_empowered_rsi_summary.json"),
         ("tier4a_prism_empowered_rsi_v1", runs_root / "tier4_prism_empowered_rsi_v1" / "prism_empowered_rsi_summary.json"),
+        ("tier4a_prism_skill_agent_eval_v3", runs_root / "tier4_prism_skill_agent_eval_v3" / "prism_skill_agent_summary.json"),
+        ("tier4a_prism_skill_agent_eval_v3_s1", runs_root / "tier4_prism_skill_agent_eval_v3_s1" / "prism_skill_agent_summary.json"),
         ("tier4a_prism_skill_agent_eval_v2", runs_root / "tier4_prism_skill_agent_eval_v2" / "prism_skill_agent_summary.json"),
         ("tier4a_prism_skill_agent_eval_v1", runs_root / "tier4_prism_skill_agent_eval_v1" / "prism_skill_agent_summary.json"),
         ("tier4a_7arm_blind_v2", runs_root / "tier4_physics_rsi_7arm_v2" / "tier4_evolution_summary.json"),
@@ -363,7 +366,9 @@ def collect_tier5(runs_root: Path) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for label, p in [
         ("ptp1b_self_healing", runs_root / "tier5_ptp1b_self_healing" / "ptp1b_self_healing_eval.json"),
+        ("shp2_e2e_showcase_v2", runs_root / "tier5_shp2_showcase_v2" / "tier5_shp2_showcase_summary.json"),
         ("shp2_e2e_showcase", runs_root / "tier5_shp2_showcase" / "tier5_shp2_showcase_summary.json"),
+        ("unprompted_decision_trap_v3", runs_root / "tier5_unprompted_decision_trap_v3" / "unprompted_decision_trap_summary.json"),
         ("unprompted_decision_trap_v2", runs_root / "tier5_unprompted_decision_trap_v2" / "unprompted_decision_trap_summary.json"),
         ("unprompted_decision_trap_v1", runs_root / "tier5_unprompted_decision_trap_v1" / "unprompted_decision_trap_summary.json"),
     ]:

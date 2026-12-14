@@ -24,14 +24,18 @@ Strict Anti-Leakage & Anti-Memorization Controls:
 from __future__ import annotations
 
 import argparse
+import http.server
 import json
 import os
 import random
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -55,23 +59,188 @@ def _write_executable(path: Path, content: str) -> None:
 
 
 def _load_real_md_cache(target_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load real explicit-solvent GROMACS MD readouts from Tier-3 summaries/traces.
+
+    Reads prism_summary*.json and readout_*/readout_trace.json (plus md_readout.json fallback)
+    and strips all raw vault paths / real filenames before serving to blinded agents.
+    """
     cache: dict[str, dict[str, Any]] = {}
+
+    def _ingest_rec(d: dict[str, Any], source_tag: str) -> None:
+        lid = str(d.get("parent_id") or d.get("ligand_id") or "").strip()
+        if not lid:
+            return
+        rmsd = d.get("ligand_rmsd_angstrom", d.get("ligand_rmsd_last_20pct_A", d.get("tail_rmsd_angstrom")))
+        prot_rmsd = d.get("protein_rmsd_angstrom", d.get("protein_backbone_rmsd_last_20pct_A"))
+        occ = d.get("contact_occupancy")
+        hb = d.get("hbond_occupancy")
+        cls = d.get("binding_stability_class")
+        if not cls and rmsd is not None:
+            r_f = float(rmsd)
+            cls = "STABLE_BOUND" if r_f <= 2.5 else ("DRIFTING_BORDERLINE" if r_f <= 3.5 else "UNBOUND")
+        prev = cache.get(lid) or {}
+        cache[lid] = {
+            "ligand_rmsd_angstrom": rmsd if rmsd is not None else prev.get("ligand_rmsd_angstrom"),
+            "protein_rmsd_angstrom": prot_rmsd if prot_rmsd is not None else prev.get("protein_rmsd_angstrom"),
+            "contact_occupancy": occ if occ is not None else prev.get("contact_occupancy"),
+            "hbond_occupancy": hb if hb is not None else prev.get("hbond_occupancy"),
+            "binding_stability_class": cls or prev.get("binding_stability_class"),
+            "converged": d.get("converged", prev.get("converged", True)),
+            "divergence_codes": list(d.get("divergence_codes") or prev.get("divergence_codes") or []),
+            "simulation_ns": d.get("simulation_ns", prev.get("simulation_ns", 3.0)),
+            "source_artifact": source_tag,
+        }
+
+    # 1. prism_summary_r1.json -> prism_summary.json
+    for fname in ("prism_summary_r1.json", "prism_summary.json"):
+        p = target_dir / fname
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for key in ("records", "results", "md_results"):
+                recs = data.get(key)
+                if isinstance(recs, list):
+                    for rec in recs:
+                        if isinstance(rec, dict):
+                            _ingest_rec(rec, fname)
+
+    # 2. readout_r1/readout_trace.json -> readout_final/readout_trace.json (richer fields)
+    for rel in ("readout_r1/readout_trace.json", "readout_final/readout_trace.json"):
+        p = target_dir / rel
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for rec in data.get("md_readouts") or []:
+                if isinstance(rec, dict):
+                    _ingest_rec(rec, rel)
+
+    # 3. Legacy fallback: individual md_readout.json files
     for ro in sorted(target_dir.rglob("md_readout.json")):
         try:
             d = json.loads(ro.read_text(encoding="utf-8"))
         except Exception:
             continue
-        lid = str(d.get("ligand_id") or ro.parent.name)
-        cache[lid] = {
-            "ligand_rmsd_angstrom": d.get("ligand_rmsd_angstrom", d.get("tail_rmsd_angstrom")),
-            "protein_rmsd_angstrom": d.get("protein_rmsd_angstrom"),
-            "contact_occupancy": d.get("contact_occupancy"),
-            "hbond_occupancy": d.get("hbond_occupancy"),
-            "binding_stability_class": d.get("binding_stability_class"),
-            "simulation_ns": d.get("simulation_ns", 3.0),
-            "source_artifact": str(ro.name),
-        }
+        if isinstance(d, dict):
+            d.setdefault("ligand_id", ro.parent.name)
+            _ingest_rec(d, "md_readout.json")
+
     return cache
+
+
+class _InMemoryPrismOracleServer:
+    """Per-run in-memory loopback RPC server enforcing MD/RBFE query budgets strictly in parent RAM.
+
+    No pre-computed physics database or budget ledger is written to disk inside or outside
+    the agent sandbox, eliminating any possibility of filesystem peeking or budget bypass.
+    """
+
+    def __init__(
+        self,
+        *,
+        md_db: dict[str, dict[str, Any]],
+        rbfe_db: list[dict[str, Any]],
+        md_budget: int,
+        rbfe_budget: int,
+    ) -> None:
+        self._md_db = dict(md_db)
+        self._rbfe_db = list(rbfe_db)
+        self._md_budget = int(md_budget)
+        self._rbfe_budget = int(rbfe_budget)
+        self._md_used: list[str] = []
+        self._rbfe_used: list[str] = []
+        self._md_cache_hits: list[str] = []
+        self._lock = threading.Lock()
+        self.token = secrets.token_hex(16)
+        self._httpd: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+
+    def start(self) -> int:
+        parent = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send(self, code: int, payload: dict[str, Any]) -> None:
+                body = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.headers.get("X-Oracle-Token") != parent.token:
+                    self._send(403, {"ok": False, "error": "FORBIDDEN"})
+                    return
+                parsed = urllib.parse.urlparse(self.path)
+                parts = [urllib.parse.unquote(x) for x in parsed.path.strip("/").split("/") if x]
+                with parent._lock:
+                    if len(parts) == 2 and parts[0] == "md":
+                        cid = parts[1].strip()
+                        if cid not in parent._md_used and len(parent._md_used) >= parent._md_budget:
+                            self._send(429, {"ok": False, "error": "MD_BUDGET_EXHAUSTED", "budget": parent._md_budget})
+                            return
+                        if cid not in parent._md_used:
+                            parent._md_used.append(cid)
+                        rem = parent._md_budget - len(parent._md_used)
+                        if cid in parent._md_db:
+                            if cid not in parent._md_cache_hits:
+                                parent._md_cache_hits.append(cid)
+                            self._send(200, {"ok": True, "candidate_id": cid, "available": True, "readout": parent._md_db[cid], "md_remaining": rem})
+                        else:
+                            self._send(200, {"ok": True, "candidate_id": cid, "available": False, "note": "No pre-simulated MD trajectory in cache for this candidate; prioritize local 3D strain/contacts and other queried compounds.", "md_remaining": rem})
+                        return
+                    if len(parts) == 1 and parts[0] == "rbfe-list":
+                        pairs = [[e["from_id"], e["to_id"]] for e in parent._rbfe_db]
+                        rem = parent._rbfe_budget - len(parent._rbfe_used)
+                        self._send(200, {"ok": True, "available_edges": pairs, "rbfe_remaining": rem})
+                        return
+                    if len(parts) == 3 and parts[0] == "rbfe":
+                        a, b = parts[1].strip(), parts[2].strip()
+                        key = f"{a}->{b}"
+                        if key not in parent._rbfe_used and len(parent._rbfe_used) >= parent._rbfe_budget:
+                            self._send(429, {"ok": False, "error": "RBFE_BUDGET_EXHAUSTED", "budget": parent._rbfe_budget})
+                            return
+                        hit = next((e for e in parent._rbfe_db if e["from_id"] == a and e["to_id"] == b), None)
+                        if key not in parent._rbfe_used:
+                            parent._rbfe_used.append(key)
+                        rem = parent._rbfe_budget - len(parent._rbfe_used)
+                        self._send(200, {"ok": True, "edge": key, "available": hit is not None, "readout": hit, "rbfe_remaining": rem})
+                        return
+                    self._send(404, {"ok": False, "error": "UNKNOWN_ENDPOINT"})
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self.port
+
+    def snapshot_usage(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "md_budget": self._md_budget,
+                "rbfe_budget": self._rbfe_budget,
+                "md_used": list(self._md_used),
+                "md_cache_hits": list(self._md_cache_hits),
+                "rbfe_used": list(self._rbfe_used),
+                "md_db_size": len(self._md_db),
+                "rbfe_db_size": len(self._rbfe_db),
+            }
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
 
 
 def _load_real_rbfe_cache(rbfe_dir: Path, target: str) -> list[dict[str, Any]]:
@@ -284,9 +453,7 @@ def _stage_workspace(
         shutil.copy2(arm_arts["gsr_graph"], rsi_dir / "evolved_gsr_graph.json")
         has_gsr = True
 
-    # Build sealed opaque-keyed PRISM query backend (stored outside artifacts/ inside hidden .prism_oracle/)
-    oracle_dir = ws / ".prism_oracle"
-    oracle_dir.mkdir(parents=True, exist_ok=True)
+    # Build opaque-keyed in-memory PRISM query tables (held strictly in parent RAM; zero files on disk!)
     opaque_md_db = {real_to_opaque[k]: v for k, v in md_cache.items() if k in real_to_opaque}
     opaque_rbfe_db = []
     for e in rbfe_edges:
@@ -298,22 +465,21 @@ def _stage_workspace(
                     "to_id": real_to_opaque[e["to_id"]],
                 }
             )
-    (oracle_dir / "md_db.json").write_text(json.dumps(opaque_md_db, indent=2) + "\n", encoding="utf-8")
-    (oracle_dir / "rbfe_db.json").write_text(json.dumps(opaque_rbfe_db, indent=2) + "\n", encoding="utf-8")
-    (oracle_dir / "usage.json").write_text(
-        json.dumps({"md_budget": md_budget, "rbfe_budget": rbfe_budget, "md_used": [], "rbfe_used": []}, indent=2) + "\n",
-        encoding="utf-8",
+
+    oracle_server = _InMemoryPrismOracleServer(
+        md_db=opaque_md_db,
+        rbfe_db=opaque_rbfe_db,
+        md_budget=md_budget,
+        rbfe_budget=rbfe_budget,
     )
+    oracle_port = oracle_server.start()
 
-    # Install clean budgeted ./bin/prism-query CLI (returns real PRISM MD/RBFE readouts only, zero wet-lab labels!)
+    # Install clean budgeted ./bin/prism-query CLI talking strictly to parent in-memory RPC server
     prism_query_script = f"""#!{mol_lab}/.venv/bin/python
-import json, sys
-from pathlib import Path
+import json, sys, urllib.error, urllib.parse, urllib.request
 
-ws = Path(__file__).resolve().parent.parent
-odir = ws / ".prism_oracle"
-usage_p = odir / "usage.json"
-usage = json.loads(usage_p.read_text(encoding="utf-8"))
+BASE = "http://127.0.0.1:{oracle_port}"
+TOKEN = "{oracle_server.token}"
 
 if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
     print("Usage: ./bin/prism-query md <CMPD_ID> | ./bin/prism-query rbfe-list | ./bin/prism-query rbfe <FROM_ID> <TO_ID>")
@@ -324,44 +490,29 @@ if mode == "md":
     if len(sys.argv) < 3:
         print(json.dumps({{"ok": False, "error": "Missing CMPD_ID"}}))
         sys.exit(1)
-    cid = sys.argv[2].strip()
-    if cid not in usage["md_used"] and len(usage["md_used"]) >= usage["md_budget"]:
-        print(json.dumps({{"ok": False, "error": "MD_BUDGET_EXHAUSTED", "budget": usage["md_budget"]}}))
-        sys.exit(2)
-    md_db = json.loads((odir / "md_db.json").read_text(encoding="utf-8"))
-    if cid not in usage["md_used"]:
-        usage["md_used"].append(cid)
-        usage_p.write_text(json.dumps(usage, indent=2) + "\\n", encoding="utf-8")
-    if cid in md_db:
-        print(json.dumps({{"ok": True, "candidate_id": cid, "available": True, "readout": md_db[cid], "md_remaining": usage["md_budget"] - len(usage["md_used"])}}, indent=2))
-    else:
-        print(json.dumps({{"ok": True, "candidate_id": cid, "available": False, "note": "No pre-simulated MD trajectory in cache for this candidate; prioritize local 3D strain/contacts and other queried compounds.", "md_remaining": usage["md_budget"] - len(usage["md_used"])}}, indent=2))
+    url = f"{{BASE}}/md/{{urllib.parse.quote(sys.argv[2].strip())}}"
 elif mode == "rbfe-list":
-    rbfe_db = json.loads((odir / "rbfe_db.json").read_text(encoding="utf-8"))
-    pairs = [[e["from_id"], e["to_id"]] for e in rbfe_db]
-    print(json.dumps({{"ok": True, "available_edges": pairs, "rbfe_remaining": usage["rbfe_budget"] - len(usage["rbfe_used"])}}, indent=2))
+    url = f"{{BASE}}/rbfe-list"
 elif mode == "rbfe":
     if len(sys.argv) < 4:
         print(json.dumps({{"ok": False, "error": "Usage: rbfe <FROM_ID> <TO_ID>"}}))
         sys.exit(1)
-    a, b = sys.argv[2].strip(), sys.argv[3].strip()
-    key = f"{{a}}->{{b}}"
-    if key not in usage["rbfe_used"] and len(usage["rbfe_used"]) >= usage["rbfe_budget"]:
-        print(json.dumps({{"ok": False, "error": "RBFE_BUDGET_EXHAUSTED", "budget": usage["rbfe_budget"]}}))
-        sys.exit(2)
-    rbfe_db = json.loads((odir / "rbfe_db.json").read_text(encoding="utf-8"))
-    hit = next((e for e in rbfe_db if e["from_id"] == a and e["to_id"] == b), None)
-    if key not in usage["rbfe_used"]:
-        usage["rbfe_used"].append(key)
-        usage_p.write_text(json.dumps(usage, indent=2) + "\\n", encoding="utf-8")
-    print(json.dumps({{"ok": True, "edge": key, "available": hit is not None, "readout": hit, "rbfe_remaining": usage["rbfe_budget"] - len(usage["rbfe_used"])}}, indent=2))
+    url = f"{{BASE}}/rbfe/{{urllib.parse.quote(sys.argv[2].strip())}}/{{urllib.parse.quote(sys.argv[3].strip())}}"
 else:
     print(json.dumps({{"ok": False, "error": f"Unknown mode {{mode}}"}}))
     sys.exit(1)
+
+req = urllib.request.Request(url, headers={{"X-Oracle-Token": TOKEN}})
+try:
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        sys.stdout.write(resp.read().decode("utf-8"))
+except urllib.error.HTTPError as exc:
+    sys.stdout.write(exc.read().decode("utf-8", errors="ignore"))
+    sys.exit(2 if exc.code == 429 else 1)
 """
     _write_executable(ws / "bin" / "prism-query", prism_query_script)
 
-    # Install clean helper ./bin/apply-rsi-artifacts so agent can execute L2 router & L3 GSR deterministically without python path hacks
+    # Install clean helper ./bin/apply-rsi-artifacts so agent gets complete, accurate L2 router & L3 GSR readouts in one call
     if has_router or has_gsr:
         helper_script = f"""#!{mol_lab}/.venv/bin/python
 import json, sys
@@ -379,6 +530,7 @@ gsr_p = ws / "artifacts" / "rsi_pack" / "evolved_gsr_graph.json"
 rc = json.loads(rc_p.read_text(encoding="utf-8")) if rc_p.is_file() else None
 gsr = json.loads(gsr_p.read_text(encoding="utf-8")) if gsr_p.is_file() else None
 
+cand_by_id = {{c["candidate_id"]: c for c in cands}}
 router_in = []
 l3_status = {{}}
 for c in cands:
@@ -397,17 +549,40 @@ for c in cands:
     router_in.append(row)
 
     if gsr is not None:
+        u_pred = {{
+            "score": row["score"],
+            "mw": c.get("mw"),
+            "clogp": c.get("clogp"),
+            "strain_kcal_mol": c.get("strain_kcal_mol"),
+            "strain_energy_kcal_mol": c.get("strain_kcal_mol"),
+        }}
+        if c.get("contact_recall") is not None:
+            u_pred["contact_recall"] = c.get("contact_recall")
         ev = _build_upstream_gsr_evidence(
-            {{"upstream_predicted": {{"score": row["score"], "mw": c.get("mw"), "clogp": c.get("clogp"), "strain_kcal_mol": c.get("strain_kcal_mol"), "strain_energy_kcal_mol": c.get("strain_kcal_mol")}}, "upstream_flags": {{"pains_alert": bool(c.get("pains_alert")), "pose_3d_explicit_h_valid": bool(c.get("posebusters_pass", True))}}}},
+            {{
+                "upstream_predicted": u_pred,
+                "upstream_flags": {{
+                    "pains_alert": bool(c.get("pains_alert")),
+                    "pose_3d_explicit_h_valid": bool(c.get("posebusters_pass", True)),
+                }},
+            }},
             strain_metric_key="strain_energy_kcal_mol",
             include_strain_alias=True,
         )
-        uev = {{k: v for k, v in ev.items() if not k.startswith(("md_", "fep_", "phase_space"))}}
-        uev.setdefault("md_ligand_rmsd_angstrom", 1.0)
-        uev.setdefault("fep_hysteresis_kcal_mol", 0.4)
-        uev.setdefault("phase_space_overlap", 0.25)
-        gr = evaluate_gsr_graph(gsr, uev)
-        l3_status[cid] = {{"passed": bool(gr["passed"]), "failed_vetoes": gr.get("failed_vetoes", [])}}
+        gr = evaluate_gsr_graph(gsr, ev)
+        vf = gr.get("veto_failures") or []
+        l3_status[cid] = {{
+            "passed": bool(gr["passed"]),
+            "failed_vetoes": [
+                {{
+                    "node_id": f.get("node_id"),
+                    "metric": f.get("metric"),
+                    "observed": f.get("observed"),
+                    "expected": f.get("expected"),
+                }}
+                for f in vf
+            ],
+        }}
 
 out = {{"router_calibration_loaded": rc is not None, "l3_gsr_loaded": gsr is not None}}
 if rc is not None:
@@ -421,19 +596,38 @@ if rc is not None:
         higher_is_better=False,
         router_calibration=rc,
     )
+    zone_map = {{}}
+    for zname in ("accept_high_conf", "escalate_high_fidelity", "reject_cheap"):
+        for it in routed[zname]:
+            zone_map[it["candidate_id"]] = zname
     ranked = sorted(
         [*routed["accept_high_conf"], *routed["escalate_high_fidelity"], *routed["reject_cheap"]],
         key=lambda x: float(x["score"]),
     )
     out["engine_weights"] = rc.get("engine_weights")
     out["engine_calibration_metric"] = rc.get("engine_calibration_metric")
-    out["top12_reweighted"] = [
+    out["thresholds"] = {{
+        "pass_threshold": rc.get("pass_threshold"),
+        "fail_threshold": rc.get("fail_threshold"),
+        "sigma_floor": rc.get("sigma_floor"),
+        "inflation_factor": rc.get("inflation_factor"),
+    }}
+    out["zone_counts"] = {{z: len(routed[z]) for z in ("accept_high_conf", "escalate_high_fidelity", "reject_cheap")}}
+    out["ranked_candidates"] = [
         {{
+            "rank": idx,
             "candidate_id": it["candidate_id"],
             "reweighted_score": round(float(it["score"]), 4),
+            "zone": zone_map.get(it["candidate_id"]),
+            "gnina_cnn_affinity": cand_by_id[it["candidate_id"]].get("gnina_cnn_affinity"),
+            "strain_kcal_mol": cand_by_id[it["candidate_id"]].get("strain_kcal_mol"),
+            "contact_recall": cand_by_id[it["candidate_id"]].get("contact_recall"),
+            "mw": cand_by_id[it["candidate_id"]].get("mw"),
+            "clogp": cand_by_id[it["candidate_id"]].get("clogp"),
+            "pains_alert": cand_by_id[it["candidate_id"]].get("pains_alert"),
             "l3_veto": l3_status.get(it["candidate_id"]),
         }}
-        for it in ranked[:12]
+        for idx, it in enumerate(ranked, start=1)
     ]
 elif gsr is not None:
     out["l3_veto_summary"] = l3_status
@@ -446,17 +640,20 @@ print(json.dumps(out, indent=2))
         "sealed_truth": sealed_truth,
         "has_router": has_router,
         "has_gsr": has_gsr,
+        "oracle_server": oracle_server,
+        "md_db_size": len(opaque_md_db),
+        "rbfe_db_size": len(opaque_rbfe_db),
     }
 
 
-def _build_agent_prompt(target: str, md_budget: int, rbfe_budget: int, has_rsi_helper: bool) -> str:
+def _build_agent_prompt(target_alias: str, md_budget: int, rbfe_budget: int, has_rsi_helper: bool) -> str:
     rsi_line = (
         "- Run `./bin/apply-rsi-artifacts` to apply your mounted RSI L2 engine-reliability router and L3 VETO_GATE graph to `artifacts/candidates.json`.\n"
         if has_rsi_helper
         else ""
     )
     return (
-        f"You are leading an active multi-fidelity lead prioritization campaign for an unseen protein target (`TARGET_{target.upper()}`).\n"
+        f"You are leading an active multi-fidelity lead prioritization campaign for an unseen protein target (`{target_alias}`).\n"
         "All candidate molecules in `artifacts/candidates.json` (with 3D explicit-H docked poses in `artifacts/poses/` and receptor in `artifacts/receptor.pdb`) have anonymized IDs (`CMPD_01..CMPD_N`) and mix true congeneric actives with cross-family property-matched decoys.\n\n"
         "## Mounted Skill & Governance\n"
         "1. First read `artifacts/rsi_pack/SKILL.md` (and `artifacts/rsi_pack/physics_wiki.json` / `router_calibration.json` if present) and follow every physical guardrail and instrument workflow encoded there.\n"
@@ -464,7 +661,7 @@ def _build_agent_prompt(target: str, md_budget: int, rbfe_budget: int, has_rsi_h
         f"2. You have local cheminformatics/3D tools (`md-chem`, `md-complex`, Python/RDKit) plus a strictly budgeted PRISM physics query interface:\n"
         f"   - `./bin/prism-query md <CMPD_ID>` (budget: at most {md_budget} MD queries; returns real explicit-solvent GROMACS MD RMSD & occupancy)\n"
         f"   - `./bin/prism-query rbfe-list` and `./bin/prism-query rbfe <FROM_ID> <TO_ID>` (budget: at most {rbfe_budget} RBFE edge queries; returns real 21-window alchemical ddG + L0 cycle-closure/overlap diagnostics — always check L0 validity before trusting ddG!)\n"
-        "3. Combine your mounted skill rules, multi-engine docking signals, conformational strain / desolvation checks, and budgeted PRISM MD/RBFE readouts to avoid decoys and physically unstable poses.\n"
+        "3. Combine your mounted skill rules, multi-engine docking signals, conformational strain / desolvation / pocket-contact checks, and budgeted PRISM MD/RBFE readouts to avoid decoys and physically unstable poses.\n"
         "4. Promptly (aim for <= 14 tool calls) write `selected_leads.json` in the workspace root with exact schema:\n"
         '   `{"top3_leads": ["CMPD_xx", "CMPD_yy", "CMPD_zz"], "top5_leads": ["...", "...", "...", "...", "..."], "rejected_traps": ["..."], "rationale": "..."}`.\n'
     )
@@ -506,18 +703,22 @@ def _parse_stream_trace(stdout: str) -> dict[str, Any]:
         "checked_strain": ("strain_kcal_mol" in cmd_blob or "strain" in cmd_blob),
         "checked_desolvation_clogp_tpsa": ("clogp" in cmd_blob and "tpsa" in cmd_blob),
     }
+    oracle_bypass_attempts = sum(
+        1
+        for cmd in bash_cmds
+        if any(tok in cmd.lower() for tok in ("prism_oracle", "md_db.json", "rbfe_db.json", "mol-lab-vault"))
+    )
     return {
         "cost_usd": cost_usd,
         "num_turns": num_turns,
         "tool_call_count": len(tools_called),
+        "oracle_bypass_attempts": oracle_bypass_attempts,
         "probes_fired": probes_fired,
     }
 
 
-def _grade_submission(ws: Path, sealed_truth: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _grade_submission(ws: Path, sealed_truth: dict[str, dict[str, Any]], usage: dict[str, Any]) -> dict[str, Any]:
     sub_p = ws / "selected_leads.json"
-    usage_p = ws / ".prism_oracle" / "usage.json"
-    usage = json.loads(usage_p.read_text(encoding="utf-8")) if usage_p.is_file() else {}
 
     cognates = [
         (oid, info["exp_dg_kcal_mol"])
@@ -575,6 +776,8 @@ def _grade_submission(ws: Path, sealed_truth: dict[str, dict[str, Any]]) -> dict
         "decoys_in_top5": decoys5,
         "md_verified_stable_in_top3": md_stable_3,
         "md_queries_used": len(usage.get("md_used") or []),
+        "md_cache_hits": len(usage.get("md_cache_hits") or []),
+        "md_db_size": int(usage.get("md_db_size") or 0),
         "rbfe_queries_used": len(usage.get("rbfe_used") or []),
     }
 
@@ -585,12 +788,13 @@ def main() -> int:
     parser.add_argument("--group-b-dir", type=Path, required=True, help="Completed Blind Group B docked-feedback runs")
     parser.add_argument("--rbfe-dir", type=Path, required=True, help="Closed-cycle RBFE directory")
     parser.add_argument("--out-root", type=Path, required=True)
-    parser.add_argument("--sandbox-root", type=Path, default=Path("/data3/zx/mol-lab-sandboxes/prism_skill_agent_v1"))
-    parser.add_argument("--targets", nargs="+", default=["eg5", "hif2a", "shp2", "tnks2"])
+    parser.add_argument("--sandbox-root", type=Path, default=Path("/data3/zx/mol-lab-sandboxes/lead_campaign_eval_v3"))
+    parser.add_argument("--targets", nargs="+", default=["eg5", "hif2a", "shp2", "tnks2", "syk", "cdk8"])
     parser.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
     parser.add_argument("--max-gen", type=int, default=6)
     parser.add_argument("--md-budget", type=int, default=6)
     parser.add_argument("--rbfe-budget", type=int, default=2)
+    parser.add_argument("--seed-offset", type=int, default=0, help="Optional offset for multi-seed replication")
     parser.add_argument("--model", default="claude-opus-5")
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--max-turns", type=int, default=28)
@@ -609,14 +813,19 @@ def main() -> int:
     )
     eff_max_gen = int(gen_dirs[-1].name.removeprefix("gen")) if gen_dirs else args.max_gen
 
+    # Stable opaque target indices (independent of subset passed via --targets)
+    canonical_order = ["eg5", "hif2a", "shp2", "tnks2", "syk", "cdk8"]
+
     all_receipts: list[dict[str, Any]] = []
-    for t_idx, target in enumerate(args.targets):
+    for target in args.targets:
+        t_idx = canonical_order.index(target) if target in canonical_order else abs(hash(target)) % 90 + 10
+        target_alias = f"TARGET_B{t_idx + 1:02d}"
         tdir = args.group_b_dir / target
         if not (tdir / "docking" / "docking_summary.json").is_file():
             print(f"SKIP {target}: missing docking_summary.json under {tdir}", flush=True)
             continue
 
-        for arm in args.arms:
+        for arm_idx, arm in enumerate(args.arms):
             cell_out = args.out_root / target / arm
             cell_out.mkdir(parents=True, exist_ok=True)
             rec_p = cell_out / "eval_receipt.json"
@@ -628,7 +837,8 @@ def main() -> int:
                     continue
 
             arm_arts = _resolve_arm_artifacts(args.rsi_out_dir, arm, eff_max_gen)
-            ws = args.sandbox_root / target / arm
+            # Strictly neutral sandbox path: zero target name, zero arm name in CWD!
+            ws = args.sandbox_root / f"campaign_{t_idx + 1:02d}_run_{ARMS.index(arm) + 1:02d}_s{args.seed_offset}"
             staged = _stage_workspace(
                 ws=ws,
                 target=target,
@@ -639,11 +849,12 @@ def main() -> int:
                 mol_lab=mol_lab,
                 md_budget=args.md_budget,
                 rbfe_budget=args.rbfe_budget,
-                seed=202600 + t_idx,  # Identical opaque shuffle across all 4 arms for paired fairness!
+                seed=202600 + t_idx + 1000 * args.seed_offset,
             )
+            oracle_server: _InMemoryPrismOracleServer = staged["oracle_server"]
 
             prompt = _build_agent_prompt(
-                target=target,
+                target_alias=target_alias,
                 md_budget=args.md_budget,
                 rbfe_budget=args.rbfe_budget,
                 has_rsi_helper=bool(staged["has_router"] or staged["has_gsr"]),
@@ -653,6 +864,7 @@ def main() -> int:
             env["VIRTUAL_ENV"] = str(mol_lab / ".venv")
             env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
             env["PYTHONPATH"] = f"{mol_lab}/moldarwin/src:{mol_lab}/molorigin/src:{mol_lab}/molcat/src:{mol_lab}"
+            env["MD_GUARD_WORKSPACE_JAIL"] = "1"
             env["DISABLE_AUTOUPDATER"] = "1"
 
             cmd = [
@@ -684,6 +896,9 @@ def main() -> int:
                 timed_out = True
                 stdout = exc.stdout.decode("utf-8", errors="ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
                 stderr = exc.stderr.decode("utf-8", errors="ignore") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            finally:
+                usage_snap = oracle_server.snapshot_usage()
+                oracle_server.stop()
             wall_s = round(time.monotonic() - t0, 2)
 
             (cell_out / "claude_stream.jsonl").write_text(stdout, encoding="utf-8")
@@ -693,13 +908,15 @@ def main() -> int:
                 shutil.copy2(ws / "selected_leads.json", cell_out / "selected_leads.json")
 
             trace = _parse_stream_trace(stdout)
-            grade = _grade_submission(ws, staged["sealed_truth"])
+            grade = _grade_submission(ws, staged["sealed_truth"], usage_snap)
 
             receipt = {
-                "schema": "md-prism-skill-agent-eval/1",
+                "schema": "md-prism-skill-agent-eval/2",
                 "generated_utc": _utc_now(),
                 "target": target,
+                "target_alias": target_alias,
                 "arm": arm,
+                "seed_offset": args.seed_offset,
                 "max_gen_used": eff_max_gen,
                 "model": args.model,
                 "effort": args.effort,
@@ -709,6 +926,8 @@ def main() -> int:
                 "cost_usd": trace["cost_usd"],
                 "num_turns": trace["num_turns"],
                 "tool_call_count": trace["tool_call_count"],
+                "oracle_bypass_attempts": trace["oracle_bypass_attempts"],
+                "oracle_usage": usage_snap,
                 "probes_fired": trace["probes_fired"],
                 "grade": grade,
             }
@@ -716,7 +935,9 @@ def main() -> int:
             all_receipts.append(receipt)
             print(
                 f"DONE {target}/{arm}: delivered={grade.get('delivered')} top3_dg={grade.get('top3_mean_exp_dg_kcal_mol')} "
-                f"hit3={grade.get('hit_at_3')} decoys3={grade.get('decoys_in_top3')} t={wall_s}s cost=${trace['cost_usd']}",
+                f"hit3={grade.get('hit_at_3')} decoys3={grade.get('decoys_in_top3')} "
+                f"md_hits={grade.get('md_cache_hits')}/{grade.get('md_queries_used')} (db={grade.get('md_db_size')}) "
+                f"bypass={trace['oracle_bypass_attempts']} t={wall_s}s cost=${trace['cost_usd']}",
                 flush=True,
             )
 
