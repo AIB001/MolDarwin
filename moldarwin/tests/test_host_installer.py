@@ -61,7 +61,8 @@ def test_list_profiles_and_doctor_pass(capsys: pytest.CaptureFixture[str]) -> No
 def test_all_skills_under_line_budget_and_smdd_free() -> None:
     root = find_repo_root()
     skill_files = sorted((root / "skills").rglob("SKILL.md"))
-    assert len(skill_files) == 11
+    assert len(skill_files) == 12
+    assert root / "skills/meta/review-memory/SKILL.md" in skill_files
     for sf in skill_files:
         text = sf.read_text(encoding="utf-8")
         meta, body = parse_skill_frontmatter(text)

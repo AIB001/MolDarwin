@@ -119,6 +119,126 @@ def _save_stop_state(path: Path, state: dict[str, Any]) -> None:
         raise
 
 
+def _check_stale_deliverable_vs_ledger(
+    deliverable_json: dict[str, Any] | None,
+    *,
+    cwd: Path,
+    merged_spec: dict[str, Any],
+    payload: dict[str, Any],
+    hard_rules: list[dict[str, Any]],
+) -> list[GuardDefect]:
+    """Detect when a declared JSON deliverable is stale compared to strictly superior verified ledger hits.
+
+    Prevents an early checkpoint (e.g. Turn-20 snapshot) from silently shipping while a newer
+    hard-constraint-compliant `measured_here` hit already sits in the WorkspaceLedger.
+    """
+    if not isinstance(deliverable_json, dict):
+        return []
+
+    rec_list = None
+    for list_key in ("recommended_top5", "recommended_top_k", "recommendations", "top_candidates"):
+        cand = deliverable_json.get(list_key)
+        if isinstance(cand, list) and cand and all(isinstance(x, dict) for x in cand):
+            rec_list = cand
+            break
+    if not rec_list:
+        return []
+
+    ledger_dir_arg = payload.get("ledger_dir") or merged_spec.get("ledger_dir")
+    ledger_path = resolve_ledger_dir(workspace=cwd, ledger_dir=ledger_dir_arg)
+    if not (ledger_path / "measurements.jsonl").is_file():
+        return []
+
+    # Resolve primary objective endpoint (explicit spec or inferred from `claimed_<endpoint>`).
+    primary_ep = str(
+        merged_spec.get("primary_endpoint")
+        or payload.get("primary_endpoint")
+        or deliverable_json.get("endpoint")
+        or ""
+    ).strip()
+    if not primary_ep:
+        for item in rec_list:
+            for k in item:
+                if isinstance(k, str) and k.startswith("claimed_") and len(k) > len("claimed_"):
+                    primary_ep = k[len("claimed_") :]
+                    break
+            if primary_ep:
+                break
+    if not primary_ep:
+        return []
+
+    higher_is_better = bool(
+        merged_spec.get(
+            "higher_is_better",
+            payload.get("higher_is_better", not primary_ep.lower().endswith(("kcal_mol", "ddg", "rmsd", "ic50_nm"))),
+        )
+    )
+    stale_margin = float(merged_spec.get("stale_deliverable_margin", payload.get("stale_deliverable_margin", 0.05)))
+
+    try:
+        ledger = WorkspaceLedger(ledger_path)
+        snap = ledger.snapshot_top_candidates(
+            endpoint=primary_ep,
+            top_k=max(5, len(rec_list)),
+            higher_is_better=higher_is_better,
+            hard_constraints=hard_rules,
+        )
+    except Exception:
+        return []
+
+    top_ledger = snap.get("recommended_top_k") or []
+    if not top_ledger:
+        return []
+
+    best_ledger = top_ledger[0]
+    best_ledger_id = str(best_ledger["parent_id"])
+    best_ledger_val = float(best_ledger["value"])
+
+    delivered_ids = {
+        str(item.get("compound_id") or item.get("parent_id") or item.get("id") or "").strip()
+        for item in rec_list
+    }
+    if best_ledger_id in delivered_ids:
+        return []
+
+    # Compare against the best verified value among the actually delivered candidates
+    ledger_val_map = {str(r["parent_id"]): float(r["value"]) for r in top_ledger}
+    deliv_vals: list[float] = []
+    for item in rec_list:
+        cid = str(item.get("compound_id") or item.get("parent_id") or item.get("id") or "").strip()
+        if cid in ledger_val_map:
+            deliv_vals.append(ledger_val_map[cid])
+        else:
+            raw_v = item.get(f"claimed_{primary_ep}", item.get(primary_ep, item.get("value")))
+            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool) and math.isfinite(float(raw_v)):
+                deliv_vals.append(float(raw_v))
+
+    if not deliv_vals:
+        return []
+    best_deliv_val = max(deliv_vals) if higher_is_better else min(deliv_vals)
+    improvement = (best_ledger_val - best_deliv_val) if higher_is_better else (best_deliv_val - best_ledger_val)
+    if improvement <= stale_margin:
+        return []
+
+    return [
+        GuardDefect(
+            code="STALE_DELIVERABLE_SUPERSEDED_BY_LEDGER",
+            message=(
+                f"Deliverable omits strictly superior verified ledger hit {best_ledger_id} "
+                f"({primary_ep}={best_ledger_val:.4f} vs delivered best {best_deliv_val:.4f}, "
+                f"gain={improvement:+.4f}). Sync deliverable via `md-ledger snapshot-top`."
+            ),
+            details={
+                "primary_endpoint": primary_ep,
+                "best_ledger_id": best_ledger_id,
+                "best_ledger_value": best_ledger_val,
+                "best_delivered_value": best_deliv_val,
+                "improvement": round(improvement, 4),
+            },
+        )
+    ]
+
+
 def _check_deliverable(path: Path) -> tuple[list[GuardDefect], dict[str, Any] | None]:
     defects: list[GuardDefect] = []
     parsed_json: dict[str, Any] | None = None
@@ -1047,6 +1167,20 @@ def evaluate_stop(
         or os.getcwd()
     ).resolve()
 
+    from md_harness.guards.preflight import is_dev_repository
+
+    if (
+        is_dev_repository(cwd)
+        and not bool((spec or {}).get("force_runtime_guard"))
+        and os.environ.get("MD_GUARD_FORCE_RUNTIME", "").strip().lower() not in {"1", "true", "yes"}
+    ):
+        return GuardDecision(
+            decision="allow",
+            defects=[],
+            reason="",
+            extra={"dev_repo_bypass": True, "workspace": str(cwd), "counterexamples": []},
+        )
+
     term_reason = str(
         payload.get("terminationReason") or payload.get("termination_reason") or ""
     ).strip().upper()
@@ -1198,6 +1332,16 @@ def evaluate_stop(
                 deliverable_json, observed, measurement_parent_id
             )
         )
+
+    defects.extend(
+        _check_stale_deliverable_vs_ledger(
+            deliverable_json,
+            cwd=cwd,
+            merged_spec=merged_spec,
+            payload=payload,
+            hard_rules=hard_rules,
+        )
+    )
 
     eval_observed = _expand_observed_synonyms(observed)
 

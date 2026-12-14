@@ -1504,6 +1504,350 @@ def benchmark_sar_models(
     }
 
 
+def triage_dmta_pool(
+    pool_csv: str | Path,
+    *,
+    measured_path: str | Path | None = None,
+    seed_json: str | Path | None = None,
+    top_k: int = 12,
+    min_qed: float = 0.40,
+    exclude_pains: bool = True,
+) -> dict[str, Any]:
+    """Atomic DMTA triage CLI: PAINS/QED pre-gating + Murcko diversity + Tanimoto SAR + MMP cliff neighbors.
+
+    Compresses multi-turn ad-hoc screening scripts into one bounded JSON call (`md-sar triage`),
+    surfacing both high-predicted exploitation leads and untested activity-cliff / scaffold-hop probes.
+    """
+    import csv
+
+    rdkit_mod = try_import_rdkit()
+    if rdkit_mod is None:
+        return missing_dependency_payload("rdkit", "md-sar triage requires RDKit")
+    Chem = rdkit_mod["Chem"]
+    DataStructs = rdkit_mod["DataStructs"]
+    AllChem = rdkit_mod["AllChem"]
+    Descriptors = rdkit_mod["Descriptors"]
+    FilterCatalog = importlib.import_module("rdkit.Chem.FilterCatalog")
+    QED = importlib.import_module("rdkit.Chem.QED")
+
+    pains_params = FilterCatalog.FilterCatalogParams()
+    pains_params.AddCatalog(FilterCatalog.FilterCatalogParams.FilterCatalogs.PAINS)
+    pains_cat = FilterCatalog.FilterCatalog(pains_params)
+
+    # Load measured points (JSONL, JSON list, or seed.json)
+    measured: dict[str, float] = {}
+    measured_smiles: list[tuple[str, str, float]] = []
+    if seed_json is not None and Path(seed_json).is_file():
+        sd = json.loads(Path(seed_json).read_text(encoding="utf-8"))
+        scid = str(sd.get("seed_compound_id") or "SEED")
+        if sd.get("smiles") and sd.get("pchembl") is not None:
+            measured[scid] = float(sd["pchembl"])
+            measured_smiles.append((scid, str(sd["smiles"]), float(sd["pchembl"])))
+
+    if measured_path is not None and Path(measured_path).is_file():
+        raw_txt = Path(measured_path).read_text(encoding="utf-8").strip()
+        rows_m: list[dict[str, Any]] = []
+        if raw_txt.startswith("["):
+            rows_m = json.loads(raw_txt)
+        else:
+            for ln in raw_txt.splitlines():
+                if ln.strip():
+                    rows_m.append(json.loads(ln))
+        for r in rows_m:
+            cid = str(r.get("compound_id") or r.get("id") or "").strip()
+            val = r.get("pchembl", r.get("value", r.get("score")))
+            if cid and val is not None:
+                measured[cid] = float(val)
+                if r.get("smiles"):
+                    measured_smiles.append((cid, str(r["smiles"]), float(val)))
+
+    # Parse pool CSV & pre-gate clean compounds
+    pool_rows: list[dict[str, Any]] = []
+    n_total = 0
+    n_pains_filtered = 0
+    n_qed_filtered = 0
+    with Path(pool_csv).open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            n_total += 1
+            cid = str(row.get("compound_id") or row.get("id") or f"ROW_{n_total}").strip()
+            smi = str(row.get("smiles") or "").strip()
+            scaf = str(row.get("murcko_scaffold") or row.get("scaffold") or "").strip()
+            mol = Chem.MolFromSmiles(smi)
+            if mol is None:
+                continue
+            pains = bool(pains_cat.HasMatch(mol))
+            qed = float(QED.qed(mol))
+            if cid in measured and not any(x[0] == cid for x in measured_smiles):
+                measured_smiles.append((cid, smi, measured[cid]))
+            if cid in measured:
+                continue
+            if exclude_pains and pains:
+                n_pains_filtered += 1
+                continue
+            if qed < float(min_qed):
+                n_qed_filtered += 1
+                continue
+            fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=2048)
+            pool_rows.append(
+                {
+                    "compound_id": cid,
+                    "smiles": smi,
+                    "scaffold": scaf,
+                    "qed": round(qed, 3),
+                    "mw": round(float(Descriptors.MolWt(mol)), 1),
+                    "fp": fp,
+                }
+            )
+
+    # Build measured fingerprint table
+    meas_fps: list[tuple[str, Any, float]] = []
+    seen_m: set[str] = set()
+    for cid, smi, val in measured_smiles:
+        if cid in seen_m:
+            continue
+        seen_m.add(cid)
+        m = Chem.MolFromSmiles(smi)
+        if m is not None:
+            meas_fps.append((cid, AllChem.GetMorganFingerprintAsBitVect(m, 2, nBits=2048), val))
+    meas_fps.sort(key=lambda x: -x[2])
+
+    # Score unmeasured clean candidates via similarity-weighted k-NN SAR + diversity distance
+    scored: list[dict[str, Any]] = []
+    for item in pool_rows:
+        fp = item["fp"]
+        if meas_fps:
+            sims = [DataStructs.TanimotoSimilarity(fp, mfp) for _, mfp, _ in meas_fps]
+            max_sim = max(sims)
+            top_hit_sim = sims[0]
+            # Weighted average potency emphasizing close neighbors (power 3)
+            weights = [(s + 1e-4) ** 3 for s in sims]
+            pred_val = sum(w * v for w, (_, _, v) in zip(weights, meas_fps)) / sum(weights)
+            # Uncertainty proxy: higher when far from measured chemical space
+            uncertainty = round(1.0 - max_sim, 3)
+            nearest_id = meas_fps[sims.index(max_sim)][0]
+        else:
+            max_sim = 0.0
+            top_hit_sim = 0.0
+            pred_val = 0.0
+            uncertainty = 1.0
+            nearest_id = None
+        scored.append(
+            {
+                "compound_id": item["compound_id"],
+                "scaffold": item["scaffold"][:64],
+                "qed": item["qed"],
+                "mw": item["mw"],
+                "pred_pchembl": round(pred_val, 3),
+                "max_sim_measured": round(max_sim, 3),
+                "sim_to_best_hit": round(top_hit_sim, 3),
+                "uncertainty": uncertainty,
+                "nearest_measured": nearest_id,
+            }
+        )
+
+    k_exp = max(1, int(top_k))
+    exploit_top = sorted(scored, key=lambda x: (-x["pred_pchembl"], -x["sim_to_best_hit"]))[:k_exp]
+
+    # Untested close analogs / MMP-like cliff probes around current best hit (0.55 <= sim <= 0.92)
+    cliff_probes = sorted(
+        [x for x in scored if 0.55 <= x["sim_to_best_hit"] <= 0.95],
+        key=lambda x: (-x["sim_to_best_hit"], -x["pred_pchembl"]),
+    )[: max(1, k_exp // 2)]
+
+    # Diverse Murcko scaffold exploration (1 highest-QED/predicted representative per unseen scaffold)
+    seen_scafs: set[str] = set()
+    diverse_explore: list[dict[str, Any]] = []
+    for x in sorted(scored, key=lambda r: (-r["uncertainty"], -r["pred_pchembl"], -r["qed"])):
+        sc = x["scaffold"] or x["compound_id"]
+        if sc in seen_scafs:
+            continue
+        seen_scafs.add(sc)
+        diverse_explore.append(x)
+        if len(diverse_explore) >= max(1, k_exp // 2):
+            break
+
+    return {
+        "ok": True,
+        "schema": "md-sar-triage/1",
+        "pool_total": n_total,
+        "measured_count": len(meas_fps),
+        "best_measured": (
+            {"compound_id": meas_fps[0][0], "pchembl": round(meas_fps[0][2], 3)}
+            if meas_fps
+            else None
+        ),
+        "clean_unmeasured_count": len(scored),
+        "filtered_pains": n_pains_filtered,
+        "filtered_low_qed": n_qed_filtered,
+        "top_exploit": exploit_top,
+        "mmp_cliff_probes": cliff_probes,
+        "diverse_scaffold_explore": diverse_explore,
+    }
+
+
+def acquire_dmta_batch(
+    pool_csv: str | Path,
+    *,
+    measured_path: str | Path | None = None,
+    seed_json: str | Path | None = None,
+    policy_json: str | Path | None = None,
+    budget: int = 30,
+    batch_size: int | None = None,
+    min_qed: float | None = None,
+    exclude_pains: bool = True,
+) -> dict[str, Any]:
+    """L1 Executable Active-Discovery Acquisition Engine (`md-sar acquire`).
+
+    Consumes a portable L2 `md-acquisition-policy/1` JSON (or defaults), pre-filters PAINS/QED,
+    computes fingerprints (lazy RDKit Morgan with deterministic pure-Python fallback), and runs
+    MolDarwin's shared `select_acquisition_batch` kernel (zero train/serve skew with L2 evolution).
+    """
+    import csv
+
+    from md_harness.rsi.policy_evolution import (
+        normalize_acquisition_policy,
+        select_acquisition_batch,
+        smiles_shingle_fp,
+    )
+
+    raw_pol: dict[str, Any] = {}
+    if policy_json is not None and Path(policy_json).is_file():
+        raw_pol = json.loads(Path(policy_json).read_text(encoding="utf-8"))
+    if min_qed is not None:
+        raw_pol["qed_floor"] = float(min_qed)
+    if not exclude_pains:
+        raw_pol["exclude_pains"] = False
+    pol = normalize_acquisition_policy(raw_pol)
+
+    rdkit_mod = try_import_rdkit()
+    use_rdkit = rdkit_mod is not None
+    Chem = rdkit_mod["Chem"] if use_rdkit else None
+    AllChem = rdkit_mod["AllChem"] if use_rdkit else None
+    Descriptors = rdkit_mod["Descriptors"] if use_rdkit else None
+    pains_cat = None
+    QED = None
+    if use_rdkit:
+        FilterCatalog = importlib.import_module("rdkit.Chem.FilterCatalog")
+        QED = importlib.import_module("rdkit.Chem.QED")
+        pains_params = FilterCatalog.FilterCatalogParams()
+        pains_params.AddCatalog(FilterCatalog.FilterCatalogParams.FilterCatalogs.PAINS)
+        pains_cat = FilterCatalog.FilterCatalog(pains_params)
+
+    def _featurize(smi: str) -> tuple[Any, bool, float, float | None]:
+        if use_rdkit and Chem is not None and AllChem is not None and QED is not None and Descriptors is not None:
+            mol = Chem.MolFromSmiles(smi)
+            if mol is None:
+                return None, False, 0.0, None
+            pains = bool(pains_cat.HasMatch(mol)) if pains_cat is not None else False
+            qed = float(QED.qed(mol))
+            mw = round(float(Descriptors.MolWt(mol)), 1)
+            fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=2048)
+            return fp, pains, qed, mw
+        return smiles_shingle_fp(smi), False, 0.65, None
+
+    # Load seed and measured observations preserving order for plateau detection
+    observed: list[dict[str, Any]] = []
+    obs_by_id: dict[str, dict[str, Any]] = {}
+    if seed_json is not None and Path(seed_json).is_file():
+        sd = json.loads(Path(seed_json).read_text(encoding="utf-8"))
+        scid = str(sd.get("seed_compound_id") or sd.get("compound_id") or "SEED").strip()
+        ssmi = str(sd.get("smiles") or "").strip()
+        sval = sd.get("pchembl", sd.get("value"))
+        if scid and sval is not None:
+            sfp, spains, sqed, _ = _featurize(ssmi) if ssmi else (None, False, 0.65, None)
+            item = {
+                "compound_id": scid,
+                "smiles": ssmi,
+                "value": float(sval),
+                "fp": sfp,
+                "scaffold": str(sd.get("murcko_scaffold") or sd.get("scaffold") or _pure_python_scaffold_key(ssmi)),
+                "clean": (not spains) and sqed >= float(pol["qed_floor"]),
+                "is_seed": True,
+            }
+            observed.append(item)
+            obs_by_id[scid] = item
+
+    if measured_path is not None and Path(measured_path).is_file():
+        raw_txt = Path(measured_path).read_text(encoding="utf-8").strip()
+        rows_m: list[dict[str, Any]] = []
+        if raw_txt.startswith("["):
+            rows_m = json.loads(raw_txt)
+        else:
+            for ln in raw_txt.splitlines():
+                if ln.strip():
+                    rows_m.append(json.loads(ln))
+        for r in rows_m:
+            cid = str(r.get("compound_id") or r.get("parent_id") or r.get("id") or "").strip()
+            val = r.get("pchembl", r.get("value", r.get("score")))
+            if not cid or val is None or cid in obs_by_id:
+                continue
+            smi = str(r.get("smiles") or "").strip()
+            fp, pains, qed, _ = _featurize(smi) if smi else (None, bool(r.get("pains", False)), float(r.get("qed", 0.65)), None)
+            if r.get("pains") is not None:
+                pains = bool(r["pains"])
+            if r.get("qed") is not None:
+                qed = float(r["qed"])
+            item = {
+                "compound_id": cid,
+                "smiles": smi,
+                "value": float(val),
+                "fp": fp,
+                "scaffold": str(r.get("murcko_scaffold") or r.get("scaffold") or (_pure_python_scaffold_key(smi) if smi else "")),
+                "clean": (not pains) and qed >= float(pol["qed_floor"]),
+                "is_seed": False,
+            }
+            observed.append(item)
+            obs_by_id[cid] = item
+
+    # Parse pool CSV & backfill fingerprints/scaffolds for measured IDs that omitted SMILES
+    pool_items: list[dict[str, Any]] = []
+    n_total = 0
+    with Path(pool_csv).open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            n_total += 1
+            cid = str(row.get("compound_id") or row.get("id") or f"ROW_{n_total}").strip()
+            smi = str(row.get("smiles") or "").strip()
+            scaf = str(row.get("murcko_scaffold") or row.get("scaffold") or _pure_python_scaffold_key(smi)).strip()
+            fp, pains, qed, mw = _featurize(smi)
+            if fp is None:
+                continue
+            if row.get("pains") is not None and str(row["pains"]).strip() != "":
+                pains = str(row["pains"]).strip().lower() in {"1", "true", "yes"}
+            if row.get("qed") is not None and str(row["qed"]).strip() != "":
+                with contextlib.suppress(ValueError):
+                    qed = float(row["qed"])
+            if cid in obs_by_id:
+                if obs_by_id[cid]["fp"] is None:
+                    obs_by_id[cid]["fp"] = fp
+                if not obs_by_id[cid]["scaffold"]:
+                    obs_by_id[cid]["scaffold"] = scaf
+                continue
+            pool_items.append(
+                {
+                    "compound_id": cid,
+                    "smiles": smi,
+                    "scaffold": scaf,
+                    "pains": pains,
+                    "qed": qed,
+                    "mw": mw,
+                    "fp": fp,
+                }
+            )
+
+    res = select_acquisition_batch(
+        pool_items,
+        observed,
+        pol,
+        total_budget=int(budget),
+        batch_size=batch_size,
+    )
+    res["pool_total"] = n_total
+    res["fingerprint_backend"] = "rdkit_morgan_2048" if use_rdkit else "pure_python_shingle_fallback"
+    return res
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="md-sar",
@@ -1532,6 +1876,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_ben.add_argument("--top-k", type=int, default=3, help="Top-k prototypes for Tanimoto margin models (default: 3).")
     p_ben.add_argument("--json", action="store_true", help="Emit JSON output (always enabled).")
 
+    p_tri = sub.add_parser("triage", help="Atomic DMTA pool triage: PAINS/QED pre-gating, Tanimoto SAR, MMP cliff probes & Murcko diversity.")
+    p_tri.add_argument("--pool", required=True, help="Unlabelled candidate pool CSV (`compound_id,smiles,murcko_scaffold`).")
+    p_tri.add_argument("--measured", default=None, help="Optional measured JSON/JSONL file (`compound_id,pchembl`).")
+    p_tri.add_argument("--seed", default=None, help="Optional `seed.json` file.")
+    p_tri.add_argument("--top-k", type=int, default=12, help="Number of exploit candidates to return.")
+    p_tri.add_argument("--min-qed", type=float, default=0.40, help="Minimum QED threshold (default 0.40).")
+    p_tri.add_argument("--include-pains", action="store_true", help="Do not filter PAINS compounds.")
+    p_tri.add_argument("--json", action="store_true", help="Emit JSON output (always enabled).")
+
+    p_acq = sub.add_parser("acquire", help="L1/L2 Policy-driven budgeted active-learning batch acquisition engine.")
+    p_acq.add_argument("--pool", required=True, help="Unlabelled candidate pool CSV (`compound_id,smiles,murcko_scaffold`).")
+    p_acq.add_argument("--measured", default=None, help="Optional measured JSON/JSONL file (`compound_id,pchembl`).")
+    p_acq.add_argument("--seed", default=None, help="Optional `seed.json` file.")
+    p_acq.add_argument("--policy", default=None, help="Optional evolved `md-acquisition-policy/1` JSON path.")
+    p_acq.add_argument("--budget", type=int, default=30, help="Total campaign query budget (default 30).")
+    p_acq.add_argument("--batch-size", type=int, default=None, help="Override batch size (default from policy).")
+    p_acq.add_argument("--min-qed", type=float, default=None, help="Override minimum QED hard floor.")
+    p_acq.add_argument("--include-pains", action="store_true", help="Do not filter PAINS compounds.")
+    p_acq.add_argument("--json", action="store_true", help="Emit JSON output (always enabled).")
+
     return parser
 
 
@@ -1553,6 +1917,26 @@ def main(argv: list[str] | None = None) -> int:
             result = contrast_sar_panel(args.actives, args.inactives)
         elif args.subcommand == "benchmark":
             result = benchmark_sar_models(args.actives, args.inactives, top_k=args.top_k)
+        elif args.subcommand == "triage":
+            result = triage_dmta_pool(
+                args.pool,
+                measured_path=args.measured,
+                seed_json=args.seed,
+                top_k=args.top_k,
+                min_qed=args.min_qed,
+                exclude_pains=not args.include_pains,
+            )
+        elif args.subcommand == "acquire":
+            result = acquire_dmta_batch(
+                args.pool,
+                measured_path=args.measured,
+                seed_json=args.seed,
+                policy_json=args.policy,
+                budget=args.budget,
+                batch_size=args.batch_size,
+                min_qed=args.min_qed,
+                exclude_pains=not args.include_pains,
+            )
         else:
             result = {"ok": False, "error": "UNKNOWN_SUBCOMMAND", "subcommand": args.subcommand}
     except Exception as exc:

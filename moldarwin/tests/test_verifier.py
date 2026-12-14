@@ -537,3 +537,72 @@ def test_ruharness_coevolving_rubric_admits_escape_fix_and_blocks_deadlock_via_c
     cli_ru = json.loads(capsys.readouterr().out)
     assert cli_ru["admitted"] is True
     assert evolved_out_path.is_file()
+
+
+def test_claim_uses_cited_units_scope_and_unretired_source(tmp_path):
+    ledger = WorkspaceLedger.for_workspace(tmp_path)
+    ledger.init()
+    entity = ledger.add_candidate("CCO", "test").parent_id
+    scope = {"assay_type": "cellular", "document": "x"}
+    measurement = ledger.record_measurement(
+        entity,
+        "reported_value",
+        1.0,
+        "literature",
+        "citation",
+        metadata={"unit": "nM"},
+        premise_scope=scope,
+    )
+    path = tmp_path / "submission.json"
+    claim = {
+        "endpoint": measurement.endpoint,
+        "value": 1.0,
+        "record_id": measurement.record_id,
+        "unit": "nM",
+        "premise_scope": scope,
+        "source_name": measurement.source,
+    }
+
+    def backed(row, parent=entity):
+        path.write_text(json.dumps({"parent_id": parent, "claims": [row]}))
+        return audit_deliverable_evidence(path, workspace=tmp_path)["passed"]
+
+    assert backed(claim)
+    assert not backed(claim, "different")
+    assert not backed(claim | {"unit": "uM"})
+    assert not backed(claim | {"premise_scope": {"assay_type": "biochemical"}})
+    assert not backed(claim | {"source_name": "different"})
+    assert not backed(claim | {"value": True})
+    ledger.retire_premise("document", "x", reason="withdrawn")
+    assert not backed(claim)
+    assert ledger.list_measurements()[0].is_retired
+    proxy = tmp_path / "proxy.jsonl"
+    proxy.write_text(json.dumps({"request": {"parent_id": entity}, "response": claim}))
+    assert audit_deliverable_evidence(path, proxy_log_path=proxy)["passed"]
+    assert not audit_deliverable_evidence(path, workspace=tmp_path, proxy_log_path=proxy)["passed"]
+    proxy.write_text(json.dumps(claim | {"parent_id": entity, "unit": "uM"}))
+    assert not audit_deliverable_evidence(path, proxy_log_path=proxy)["passed"]
+    proxy.write_text(json.dumps({"endpoint": measurement.endpoint, "value": 1.0}))
+    assert not audit_deliverable_evidence(path, proxy_log_path=proxy)["passed"]
+
+
+def test_verification_preserves_claim_scope_and_does_not_amplify_replays():
+    from dataclasses import replace
+
+    from md_harness.verifier.unified_engine import (
+        EvidenceAtom,
+        fuse_evidence_atoms,
+        verify_entity_unified,
+    )
+
+    item = EvidenceAtom("x", "literature", favorability=1.0, artifact_sha256="a" * 64)
+    assert fuse_evidence_atoms([item]) == fuse_evidence_atoms([item, replace(item)])
+    for other in (replace(item, entity_id="other"), replace(item, claim_dim="other")):
+        for verify in (fuse_evidence_atoms, verify_entity_unified):
+            with pytest.raises(ValueError, match="separately"):
+                verify([item, other])
+    with pytest.raises(ValueError, match="boolean"):
+        replace(item, l0_passed="false")
+    assert (
+        verify_entity_unified([replace(item, l0_passed=False)])["verdict"] == "QUARANTINE_PROTOCOL"
+    )

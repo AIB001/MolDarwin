@@ -1044,3 +1044,151 @@ class WorkspaceLedger:
                 },
             )
         return episode, target
+
+    def snapshot_top_candidates(
+        self,
+        *,
+        endpoint: str,
+        top_k: int = 5,
+        higher_is_better: bool = True,
+        hard_constraints: list[dict[str, Any]] | None = None,
+        allowed_evidence_classes: tuple[str, ...] = ("measured_here",),
+        output_path: str | Path | None = None,
+        target_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Deterministically materialize a provenance-backed Top-K snapshot from verified ledger entries.
+
+        Guarantees zero unbacked claims and eliminates stale-checkpoint or turn-cutoff delivery loss
+        by reading directly from active (non-retired) ledger measurements.
+        """
+        ep = str(endpoint or "").strip()
+        if not ep:
+            raise ValueError("endpoint must be a non-empty string")
+        k = max(1, int(top_k))
+        allowed_cls = {str(c).strip() for c in allowed_evidence_classes if str(c).strip()}
+
+        candidates = {c.parent_id: c for c in self.list_candidates()}
+        latest_meas = self.list_measurements(view="latest")
+        by_pid: dict[str, dict[str, MeasurementRecord]] = {}
+        for rec in latest_meas:
+            if rec.is_retired:
+                continue
+            by_pid.setdefault(rec.parent_id, {})[rec.endpoint] = rec
+
+        def _num(raw: Any) -> float | None:
+            if isinstance(raw, bool):
+                return None
+            if isinstance(raw, (int, float)):
+                f = float(raw)
+                return f if (f == f and abs(f) != float("inf")) else None
+            return None
+
+        def _passes_constraint(rule: dict[str, Any], metrics: dict[str, MeasurementRecord]) -> tuple[bool, str | None]:
+            c_ep = str(rule.get("endpoint") or rule.get("property") or "").strip()
+            if not c_ep:
+                return True, None
+            rec = metrics.get(c_ep)
+            if rec is None:
+                return (not bool(rule.get("required", False))), (
+                    f"missing:{c_ep}" if rule.get("required", False) else None
+                )
+            val = rec.value
+            op = str(rule.get("op") or rule.get("operator") or "").strip().lower()
+            thr = rule.get("threshold", rule.get("value"))
+            if "min" in rule and rule["min"] is not None:
+                nv = _num(val)
+                if nv is None or nv < float(rule["min"]):
+                    return False, f"{c_ep}<{rule['min']}"
+            if "max" in rule and rule["max"] is not None:
+                nv = _num(val)
+                if nv is None or nv > float(rule["max"]):
+                    return False, f"{c_ep}>{rule['max']}"
+            if op in {"==", "eq"}:
+                if val != thr:
+                    return False, f"{c_ep}!={thr!r}"
+            elif op in {"!=", "ne"}:
+                if val == thr:
+                    return False, f"{c_ep}=={thr!r}"
+            elif op in {">=", "ge"}:
+                nv, nt = _num(val), _num(thr)
+                if nv is None or nt is None or nv < nt:
+                    return False, f"{c_ep}<{thr}"
+            elif op in {">", "gt"}:
+                nv, nt = _num(val), _num(thr)
+                if nv is None or nt is None or nv <= nt:
+                    return False, f"{c_ep}<={thr}"
+            elif op in {"<=", "le"}:
+                nv, nt = _num(val), _num(thr)
+                if nv is None or nt is None or nv > nt:
+                    return False, f"{c_ep}>{thr}"
+            elif op in {"<", "lt"}:
+                nv, nt = _num(val), _num(thr)
+                if nv is None or nt is None or nv >= nt:
+                    return False, f"{c_ep}>={thr}"
+            return True, None
+
+        compliant: list[dict[str, Any]] = []
+        filtered_out = 0
+        for pid, metrics in by_pid.items():
+            primary = metrics.get(ep)
+            if primary is None or primary.evidence_class not in allowed_cls:
+                continue
+            pval = _num(primary.value)
+            if pval is None:
+                continue
+            ok_all = True
+            for rule in hard_constraints or ():
+                ok_r, _ = _passes_constraint(rule, metrics)
+                if not ok_r:
+                    ok_all = False
+                    break
+            if not ok_all:
+                filtered_out += 1
+                continue
+            cand = candidates.get(pid)
+            aux_metrics = {
+                k_ep: m_rec.value
+                for k_ep, m_rec in sorted(metrics.items())
+                if k_ep != ep and m_rec.evidence_class in allowed_cls
+            }
+            compliant.append(
+                {
+                    "parent_id": pid,
+                    "compound_id": pid,
+                    "smiles": cand.smiles if cand else None,
+                    "endpoint": ep,
+                    "value": pval,
+                    f"claimed_{ep}": pval,
+                    "evidence_class": primary.evidence_class,
+                    "record_id": primary.record_id,
+                    "source": primary.source,
+                    "recorded_utc": primary.recorded_utc,
+                    "auxiliary_measurements": aux_metrics,
+                }
+            )
+
+        compliant.sort(
+            key=lambda x: (-x["value"] if higher_is_better else x["value"], x["parent_id"])
+        )
+        top_rows = compliant[:k]
+        payload: dict[str, Any] = {
+            "schema": "md-ledger-top-snapshot/1",
+            "generated_utc": utc_now_iso(),
+            "ledger_dir": str(self.root),
+            "target_id": target_id,
+            "endpoint": ep,
+            "higher_is_better": bool(higher_is_better),
+            "top_k": k,
+            "total_compliant": len(compliant),
+            "filtered_hard_constraint": filtered_out,
+            "recommended_top_k": top_rows,
+            "unbacked_claims": 0,
+        }
+        payload["snapshot_sha256"] = sha256_bytes(canonical_json_bytes(payload))
+
+        if output_path is not None:
+            dest = Path(output_path).expanduser().resolve()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(dest, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            payload["output_path"] = str(dest)
+        return payload

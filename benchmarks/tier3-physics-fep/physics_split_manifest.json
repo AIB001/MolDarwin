@@ -1,0 +1,153 @@
+{
+  "schema": "md-nmi-physics-split/1",
+  "frozen_utc": "2026-12-10T05:23:36Z",
+  "source_repo": "openforcefield/protein-ligand-benchmark",
+  "excluded_targets": {
+    "pde2": "dg_span=0.18 kcal/mol below thermal/FEP noise floor",
+    "cmet": "n=5 too small"
+  },
+  "group_a_evolution_train": [
+    {
+      "target": "tyk2",
+      "protein_family": "JAK_kinase",
+      "note": "Tier-0 smoke + Evolution target 1",
+      "n_ligands": 13,
+      "dg_min_kcal_mol": -11.735,
+      "dg_max_kcal_mol": -8.289,
+      "dg_span_kcal_mol": 3.447,
+      "sha256": {
+        "protein_pdb": "9090684f4bdae90afbe5f2698a14c778396c024c19ceb6333de4808d9e29fae6",
+        "ligands_sdf": "410f683fa990bb8dc094521746d3aaa0c5b1134f716d9c35d45d3352db1ddffd",
+        "ligands_yml": "8a74c0eb54aa406cb95dbc490b341287242d8d4b7152ff61c20eb1f8aaa6923e"
+      }
+    },
+    {
+      "target": "mcl1",
+      "protein_family": "PPI_Bcl2_family",
+      "note": "Shallow plastic hydrophobic PPI pocket",
+      "n_ligands": 25,
+      "dg_min_kcal_mol": -9.904,
+      "dg_max_kcal_mol": -5.74,
+      "dg_span_kcal_mol": 4.164,
+      "sha256": {
+        "protein_pdb": "f80ff9dd93a5d9dd6e90091e9631a8ce7fe0dc931e16543e22c1f92009660306",
+        "ligands_sdf": "7e1c3fa9dc5e4f31827ccd4e6e61be5f8a4f34c1d0e401228206ea552007f868",
+        "ligands_yml": "4e58c7658a1b12458e8b5b64ce22fcc85cf1c3ad231cad1d71b6bd81bdc0c5a4"
+      }
+    },
+    {
+      "target": "thrombin",
+      "protein_family": "serine_protease",
+      "note": "S1 salt-bridge & water-sensitive protease",
+      "n_ligands": 23,
+      "dg_min_kcal_mol": -11.457,
+      "dg_max_kcal_mol": -5.621,
+      "dg_span_kcal_mol": 5.835,
+      "sha256": {
+        "protein_pdb": "eb4ea18bef9c4c71dcdc922616d6719ee918112be87a0bd6b274c856eff1dd59",
+        "ligands_sdf": "a122aef6082d730e5bc2077400638356d82f8894df65a20fd71b5cda028557b3",
+        "ligands_yml": "03d6ac639da744fef89d88704a12983c44c90e5852d2a6edfb756a459947400f"
+      }
+    },
+    {
+      "target": "ptp1b",
+      "protein_family": "tyrosine_phosphatase_active_site",
+      "note": "Highly polar charged phosphate-binding pocket",
+      "n_ligands": 22,
+      "dg_min_kcal_mol": -12.507,
+      "dg_max_kcal_mol": -7.364,
+      "dg_span_kcal_mol": 5.143,
+      "sha256": {
+        "protein_pdb": "bfa0f9204e96aa463b80946b788c4153cd24701291007eb77638a16fd156634e",
+        "ligands_sdf": "060d337e32957ff864e36958825fb2445ee94a7ff7195de3b472ad817c46edaa",
+        "ligands_yml": "3cbb66d8ffd69e5b13d45a690ef956c2f8425e2cbf4e09b1fbd27f60fe821cf3"
+      }
+    },
+    {
+      "target": "p38",
+      "protein_family": "MAPK_kinase",
+      "note": "DFG-loop flexible kinase pocket",
+      "n_ligands": 29,
+      "dg_min_kcal_mol": -12.278,
+      "dg_max_kcal_mol": -8.494,
+      "dg_span_kcal_mol": 3.784,
+      "sha256": {
+        "protein_pdb": "3f0bf718644e7c29f5200cd3def4240ac25ef5fb1948b2e64deb5015d8a45aa4",
+        "ligands_sdf": "98c9aa7bdded79be347b0b0aa2ac3127b39c2dbb4e8019c019fe2afb173045f6",
+        "ligands_yml": "b9199a59e816fd91c59dbd991b1e1a6c7713256d5cd7c03cac4962bff39d3a4f"
+      }
+    },
+    {
+      "target": "pfkfb3",
+      "protein_family": "metabolic_bifunctional_enzyme",
+      "note": "Metabolic carbohydrate-kinase active site",
+      "n_ligands": 32,
+      "dg_min_kcal_mol": -10.715,
+      "dg_max_kcal_mol": -7.198,
+      "dg_span_kcal_mol": 3.517,
+      "sha256": {
+        "protein_pdb": "4367710db0dbf284cc715ae9a8dd82d06bd77dcc3fb0885678e16632a2732dcc",
+        "ligands_sdf": "3828e89972391f0dd5aeeeb158e3e96d79637a6a36a26b855d0337f7356a9604",
+        "ligands_yml": "ec861628b92a732fce0b4932dfd5b4787ed05a3633236712506597a28b063dc3"
+      }
+    }
+  ],
+  "group_b_sealed_blind_holdout": [
+    {
+      "target": "hif2a",
+      "protein_family": "PAS_B_buried_cavity",
+      "note": "Strictly held-out: buried hydrophobic PAS domain",
+      "n_ligands": 37,
+      "dg_min_kcal_mol": -11.325,
+      "dg_max_kcal_mol": -7.067,
+      "dg_span_kcal_mol": 4.257,
+      "sha256": {
+        "protein_pdb": "5bbf520e7c102a65cc7ba0253fd66f43562f77284c82b3b9613e997b7ac76c93",
+        "ligands_sdf": "9c86778e76a2c777fb96ad394851df86d315370d9f1f2089ae0082a8df44ceaa",
+        "ligands_yml": "e4c6a12894467ff9cecab06e53a4e23db3183bcaff68c7cdfb6402c7b8b26a34"
+      }
+    },
+    {
+      "target": "eg5",
+      "protein_family": "kinesin_motor_allosteric",
+      "note": "Strictly held-out: induced-fit allosteric motor pocket",
+      "n_ligands": 27,
+      "dg_min_kcal_mol": -11.868,
+      "dg_max_kcal_mol": -8.38,
+      "dg_span_kcal_mol": 3.487,
+      "sha256": {
+        "protein_pdb": "f2964a785c922502dc86fb4e2e5295d32d41d5b68b8c3246e989de5234c3fd0f",
+        "ligands_sdf": "5dc44e9da3a089b7411ddd0fafe8a94e3d54506cb622e161c946ace9bf6be1e1",
+        "ligands_yml": "9a8a174b3d0a032133f37e946228d894f63924616ea7f5b2aec8161f8d36d202"
+      }
+    },
+    {
+      "target": "shp2",
+      "protein_family": "interfacial_allosteric_phosphatase",
+      "note": "Strictly held-out: inter-domain allosteric tunnel",
+      "n_ligands": 24,
+      "dg_min_kcal_mol": -9.778,
+      "dg_max_kcal_mol": -5.463,
+      "dg_span_kcal_mol": 4.315,
+      "sha256": {
+        "protein_pdb": "d6759cbd135aaddaa658446064df4095d978d3681c014a0528b542d60b2c8770",
+        "ligands_sdf": "ee806fad2a79ab629514412f45e0880472aa0744357ea52cfc378a767603902e",
+        "ligands_yml": "e3f6bc4847d1cf66bfe292172c984974fec2b6468940a6ddc98b93fc655530b4"
+      }
+    },
+    {
+      "target": "tnks2",
+      "protein_family": "PARP_tankyrase_NAD_pocket",
+      "note": "Strictly held-out: aromatic NAD+ nicotinamide pocket",
+      "n_ligands": 27,
+      "dg_min_kcal_mol": -12.689,
+      "dg_max_kcal_mol": -8.397,
+      "dg_span_kcal_mol": 4.292,
+      "sha256": {
+        "protein_pdb": "fc7681a05dbf07590aa8de133f981b6d8ae9cebcc23d54addc2c4fe80be80299",
+        "ligands_sdf": "123a359900e070f7c73e79e544efdd939245e356127823cdb7dccd959b5371a2",
+        "ligands_yml": "b878522067c98c1b913540a5da23cade0e6acfa3988acc2ef31297e8d7618da9"
+      }
+    }
+  ]
+}

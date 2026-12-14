@@ -4,7 +4,7 @@ Scans agent execution traces and frozen episodes for recurring behavioral failur
 (`cli_flag_guessing_rate`, `source_inspection_attempts`, `late_deliverable_starvation_rate`,
 `unverified_stop_block_rate`), adaptively tunes `ease.max_turns` and `steering`, and
 synthesizes compact (`<= 110` chars) `directives` that preserve `< 65` line (`< 50` line for
-`pack-lead-optimization`) `AGENTS.md` / `CLAUDE.md` compilation budgets.
+`pack-lead-optimization`) `AGENTS.md` compilation budgets.
 
 Pure Python 3.10+ stdlib only.
 """

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import json
-import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -15,6 +14,7 @@ from md_harness.verifier.critic import audit_deliverable_evidence
 from .cat_to_origin import build_cat_to_origin_manifest
 from .cat_to_prism import (
     DEFAULT_MIN_Z_SPREAD,
+    _parse_numeric_value,
     attach_artifact_idempotent,
     sha256_bytes,
     sha256_file,
@@ -29,6 +29,7 @@ from .prism_to_cat import (
     EVIDENCE_CLASS_MEASURED,
     build_prism_to_cat_handoff,
 )
+from .review import review_inputs
 
 CAMPAIGN_SCHEMA = "md-dmta-campaign/1"
 
@@ -40,21 +41,6 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> str:
     return digest
 
 
-def _to_finite_float(raw: Any) -> float | None:
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        val = float(raw)
-        return val if math.isfinite(val) else None
-    if isinstance(raw, str) and raw.strip():
-        try:
-            val = float(raw.strip())
-        except ValueError:
-            return None
-        return val if math.isfinite(val) else None
-    return None
-
-
 def _extract_candidate_strain(
     parent_id: str,
     candidate_entry: Mapping[str, Any],
@@ -62,14 +48,14 @@ def _extract_candidate_strain(
 ) -> float | None:
     for meas in ledger.list_measurements(parent_id=parent_id, view="active"):
         if "strain" in meas.endpoint.lower():
-            num = _to_finite_float(meas.value)
+            num = _parse_numeric_value(meas.value)
             if num is not None:
                 return num
     props = candidate_entry.get("properties")
     if isinstance(props, Mapping):
         for k, v in props.items():
             if "strain" in str(k).lower():
-                num = _to_finite_float(v)
+                num = _parse_numeric_value(v)
                 if num is not None:
                     return num
     return None
@@ -96,7 +82,7 @@ def _has_favorable_measured_override(parent_id: str, ledger: WorkspaceLedger) ->
     for meas in ledger.list_measurements(
         parent_id=parent_id, evidence_class=EVIDENCE_CLASS_MEASURED, view="active"
     ):
-        num = _to_finite_float(meas.value)
+        num = _parse_numeric_value(meas.value)
         if num is None:
             continue
         if meas.endpoint in {"fep_ddg_kcal_mol", "fep_dg_kcal_mol"} and num <= 0.0:
@@ -129,6 +115,7 @@ def run_dmta_campaign(
     package_sourcing: bool = True,
     strict: bool = False,
     campaign_id: str | None = None,
+    review_reports: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     """Execute a closed-loop cross-pillar DMTA campaign over a shared WorkspaceLedger.
 
@@ -148,10 +135,8 @@ def run_dmta_campaign(
          independent ``Sauron`` deliverable audit (``audit_deliverable_evidence``).
     """
     out_root = Path(output_dir).expanduser().resolve()
-    out_root.mkdir(parents=True, exist_ok=True)
     resolved_ledger_dir = resolve_ledger_dir(workspace=out_root, ledger_dir=ledger_dir)
     ledger = WorkspaceLedger(resolved_ledger_dir)
-    ledger.init()
 
     created_ts = utc_iso()
     cid = (
@@ -160,55 +145,84 @@ def run_dmta_campaign(
         else f"dmta_{sha256_bytes(f'{out_root}:{created_ts}'.encode())[:12]}"
     )
 
-    stage_errors: list[dict[str, Any]] = []
-    stage1_report: dict[str, Any] | None = None
-    stage2_report: dict[str, Any] | None = None
-    stage3_report: dict[str, Any] | None = None
-    stage4_round2_preflight: dict[str, Any] | None = None
-    stage4_sourcing: dict[str, Any] | None = None
+    active_receptor = receptor_pdb
+    lib_tsv_path = out_root / "stage1_molcat_library.tsv"
+    shortlist_tsv = out_root / "round2_survivors_shortlist.tsv"
+    deliverable_path = out_root / "campaign_deliverable.json"
+    sauron_receipt_path = out_root / "sauron_evidence_receipt.json"
+    stage_paths = {
+        "origin_to_cat": out_root / "stage1_origin_to_cat.json",
+        "cat_to_prism_round1": out_root / "stage2_cat_to_prism_round1.json",
+        "prism_to_cat": out_root / "stage3_prism_to_cat.json",
+        "cat_to_prism_round2": out_root / "stage4_cat_to_prism_round2.json",
+        "cat_to_origin": out_root / "stage4_cat_to_origin.json",
+    }
 
-    active_receptor: str | Path | None = receptor_pdb
-
-    # ------------------------------------------------------------------
-    # Stage 1: MolOrigin -> MolCat
-    # ------------------------------------------------------------------
-    if origin_bundle_dir is not None:
-        lib_tsv_path = out_root / "stage1_molcat_library.tsv"
-        stage1_report = build_origin_to_cat_manifest(
-            origin_bundle_dir,
-            strict=strict,
-            library_tsv_out=lib_tsv_path,
-            ledger_dir=resolved_ledger_dir,
-        )
-        _write_json(out_root / "stage1_origin_to_cat.json", stage1_report)
-        if not stage1_report.get("ok"):
-            stage_errors.append(
+    # Source reports remain external. Only the bounded, replayable receipts enter the ledger.
+    reports = [Path(p).expanduser().resolve() for p in review_reports]
+    summaries = [Path(p).expanduser().resolve() for p in prism_summary_paths]
+    try:
+        outputs = [
+            lib_tsv_path,
+            shortlist_tsv,
+            deliverable_path,
+            sauron_receipt_path,
+            *stage_paths.values(),
+        ]
+        if set(reports + summaries).intersection(p.resolve() for p in outputs):
+            raise ValueError("Campaign output would overwrite an input report")
+        reviews, fingerprints, rejected = review_inputs(reports, summaries, out_root)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {
+            "schema": CAMPAIGN_SCHEMA,
+            "ok": False,
+            "campaign_id": cid,
+            "errors": [{"code": "INVALID_REVIEW_INPUT", "message": str(exc)}],
+        }
+    ledger.init()
+    for receipt in reviews:
+        ledger.append_event("pillar_review", receipt)
+        # Keep blocked summaries observable without importing their values as evidence.
+        sha = receipt["report_sha256"]
+        if rejected.get(sha):
+            ledger.append_event(
+                "prism_review_rejected",
                 {
-                    "stage": "origin_to_cat",
-                    "code": "STAGE1_FAILED",
-                    "errors": list(stage1_report.get("errors") or []),
-                }
+                    "campaign_id": cid,
+                    "report_sha256": sha,
+                    "parent_ids": rejected[sha],
+                    "required": receipt["required"],
+                },
             )
-        if active_receptor is None and stage1_report.get("receptors"):
-            active_receptor = stage1_report["receptors"][0]["path"]
+    campaign = {
+        "schema": CAMPAIGN_SCHEMA,
+        "campaign_id": cid,
+        "ledger_dir": str(resolved_ledger_dir),
+        "reviews": reviews,
+        "needs_review": any(r["needs_review"] for r in reviews) if reviews else None,
+    }
+    if any(r["required"] for r in reviews):
+        return {
+            **campaign,
+            "ok": False,
+            "errors": [
+                {"code": "REVIEW_REQUIRED", "message": "Resolve native findings before handoff"}
+            ],
+        }
 
-    # ------------------------------------------------------------------
-    # Stage 2: MolCat -> PRISM (Round 1 + 3-Zone Uncertainty Routing)
-    # ------------------------------------------------------------------
-    r1_inputs: list[str | Path] = list(round1_candidates)
-    if not r1_inputs and stage1_report is not None:
-        for comp in stage1_report.get("compounds") or []:
-            if comp.get("sdf_path") and comp.get("has_3d") and (comp.get("hydrogen_count") or 0) > 0:
-                r1_inputs.append(str(comp["sdf_path"]))
+    out_root.mkdir(parents=True, exist_ok=True)
+    stage_errors: list[dict[str, Any]] = []
 
-    reject_cheap_ids: set[str] = set()
-    accept_high_conf_ids: list[str] = []
-    prism_escalation_ids: list[str] = []
-    shortlist_hypotheses_created: list[str] = []
+    def record(stage: str, code: str, report: dict) -> None:
+        _write_json(stage_paths[stage], report)
+        if not report.get("ok"):
+            stage_errors.append(
+                {"stage": stage, "code": code, "errors": list(report.get("errors") or [])}
+            )
 
-    if r1_inputs:
-        stage2_report = validate_cat_to_prism(
-            r1_inputs,
+    def preflight(candidates: Sequence[str | Path]) -> dict:
+        return validate_cat_to_prism(
+            candidates,
             receptor_pdb=active_receptor,
             min_z_spread=min_z_spread,
             allow_partial=allow_partial,
@@ -223,16 +237,48 @@ def run_dmta_campaign(
             higher_is_better=higher_is_better,
             router_calibration=router_calibration,
         )
-        _write_json(out_root / "stage2_cat_to_prism_round1.json", stage2_report)
-        if not stage2_report.get("ok"):
-            stage_errors.append(
-                {
-                    "stage": "cat_to_prism_round1",
-                    "code": "STAGE2_FAILED",
-                    "errors": list(stage2_report.get("errors") or []),
-                }
-            )
 
+    stage1_report: dict[str, Any] | None = None
+    stage2_report: dict[str, Any] | None = None
+    stage3_report: dict[str, Any] | None = None
+    stage4_round2_preflight: dict[str, Any] | None = None
+    stage4_sourcing: dict[str, Any] | None = None
+
+    # ------------------------------------------------------------------
+    # Stage 1: MolOrigin -> MolCat
+    # ------------------------------------------------------------------
+    if origin_bundle_dir is not None:
+        stage1_report = build_origin_to_cat_manifest(
+            origin_bundle_dir,
+            strict=strict,
+            library_tsv_out=lib_tsv_path,
+            ledger_dir=resolved_ledger_dir,
+        )
+        record("origin_to_cat", "STAGE1_FAILED", stage1_report)
+        if active_receptor is None and stage1_report.get("receptors"):
+            active_receptor = stage1_report["receptors"][0]["path"]
+
+    # ------------------------------------------------------------------
+    # Stage 2: MolCat -> PRISM (Round 1 + 3-Zone Uncertainty Routing)
+    # ------------------------------------------------------------------
+    r1_inputs: list[str | Path] = list(round1_candidates)
+    if not r1_inputs and stage1_report is not None:
+        for comp in stage1_report.get("compounds") or []:
+            if (
+                comp.get("sdf_path")
+                and comp.get("has_3d")
+                and (comp.get("hydrogen_count") or 0) > 0
+            ):
+                r1_inputs.append(str(comp["sdf_path"]))
+
+    reject_cheap_ids: set[str] = set()
+    accept_high_conf_ids: list[str] = []
+    prism_escalation_ids: list[str] = []
+    shortlist_hypotheses_created: list[str] = []
+
+    if r1_inputs:
+        stage2_report = preflight(r1_inputs)
+        record("cat_to_prism_round1", "STAGE2_FAILED", stage2_report)
         routing = stage2_report.get("uncertainty_routing")
         if isinstance(routing, Mapping):
             reject_cheap_ids.update(str(x) for x in (routing.get("reject_cheap_ids") or []))
@@ -240,7 +286,9 @@ def run_dmta_campaign(
             prism_escalation_ids = [str(x) for x in (routing.get("prism_escalation_ids") or [])]
             shortlist_pool = [*accept_high_conf_ids, *prism_escalation_ids]
         else:
-            shortlist_pool = [str(rec["parent_id"]) for rec in (stage2_report.get("accepted") or [])]
+            shortlist_pool = [
+                str(rec["parent_id"]) for rec in (stage2_report.get("accepted") or [])
+            ]
 
         for pid in shortlist_pool:
             pose_hyp_id = f"hyp_pose_{pid}"
@@ -265,20 +313,15 @@ def run_dmta_campaign(
     if prism_summary_paths or prism_generation_manifest is not None:
         stage3_report = build_prism_to_cat_handoff(
             generation_manifest=prism_generation_manifest,
-            summary_paths=prism_summary_paths,
+            summary_paths=summaries,
+            expected_summary_hashes=fingerprints,
             strict=strict,
             ledger_dir=resolved_ledger_dir,
             auto_retire_falsified=auto_retire_falsified,
         )
-        _write_json(out_root / "stage3_prism_to_cat.json", stage3_report)
-        if not stage3_report.get("ok"):
-            stage_errors.append(
-                {
-                    "stage": "prism_to_cat",
-                    "code": "STAGE3_FAILED",
-                    "errors": list(stage3_report.get("errors") or []),
-                }
-            )
+        record("prism_to_cat", "STAGE3_FAILED", stage3_report)
+        if any(e.get("code") == "SUMMARY_CHANGED" for e in stage3_report.get("errors", [])):
+            return {**campaign, "ok": False, "errors": stage_errors}
         if isinstance(stage3_report.get("dmta_feedback"), Mapping):
             dmta_feedback = dict(stage3_report["dmta_feedback"])
 
@@ -286,38 +329,16 @@ def run_dmta_campaign(
     # Stage 4: Round-2 Re-Triage + Sourcing Packaging + Sauron Audit
     # ------------------------------------------------------------------
     if round2_candidates:
-        stage4_round2_preflight = validate_cat_to_prism(
-            round2_candidates,
-            receptor_pdb=active_receptor,
-            min_z_spread=min_z_spread,
-            allow_partial=allow_partial,
-            ledger_dir=resolved_ledger_dir,
-            route_uncertainty=route_uncertainty,
-            score_key=score_key,
-            uncertainty_key=uncertainty_key,
-            samples_key=samples_key,
-            pass_threshold=pass_threshold,
-            fail_threshold=fail_threshold,
-            alpha=alpha,
-            higher_is_better=higher_is_better,
-            router_calibration=router_calibration,
-        )
-        _write_json(out_root / "stage4_cat_to_prism_round2.json", stage4_round2_preflight)
-        if not stage4_round2_preflight.get("ok"):
-            stage_errors.append(
-                {
-                    "stage": "cat_to_prism_round2",
-                    "code": "STAGE4_ROUND2_PREFLIGHT_FAILED",
-                    "errors": list(stage4_round2_preflight.get("errors") or []),
-                }
-            )
+        stage4_round2_preflight = preflight(round2_candidates)
+        record("cat_to_prism_round2", "STAGE4_ROUND2_PREFLIGHT_FAILED", stage4_round2_preflight)
         r2_routing = stage4_round2_preflight.get("uncertainty_routing")
         if isinstance(r2_routing, Mapping):
             reject_cheap_ids.update(str(x) for x in (r2_routing.get("reject_cheap_ids") or []))
 
     veto_gates: dict[str, Any] = (
         dict(dmta_feedback["molcat_veto_gates"])
-        if isinstance(dmta_feedback, Mapping) and isinstance(dmta_feedback.get("molcat_veto_gates"), Mapping)
+        if isinstance(dmta_feedback, Mapping)
+        and isinstance(dmta_feedback.get("molcat_veto_gates"), Mapping)
         else {
             "excluded_parent_ids": [],
             "retired_protonation_state_ids": [],
@@ -338,7 +359,7 @@ def run_dmta_campaign(
         elif ret.premise_key == "pose_cluster":
             retired_clusters.add(str(ret.premise_value))
     excluded_parents = set(str(x) for x in (veto_gates.get("excluded_parent_ids") or []))
-    max_strain_limit = _to_finite_float(veto_gates.get("max_strain_kcal_mol"))
+    max_strain_limit = _parse_numeric_value(veto_gates.get("max_strain_kcal_mol"))
 
     candidate_pool: dict[str, dict[str, Any]] = {}
     if stage2_report is not None:
@@ -399,9 +420,7 @@ def run_dmta_campaign(
             and strain_val is not None
             and strain_val > max_strain_limit
         ):
-            reasons.append(
-                f"EXCEEDS_TIGHTENED_MAX_STRAIN:{strain_val:g}>{max_strain_limit:g}"
-            )
+            reasons.append(f"EXCEEDS_TIGHTENED_MAX_STRAIN:{strain_val:g}>{max_strain_limit:g}")
 
         cand_ledger = ledger.get_candidate(pid)
         smiles_str = cand_ledger.smiles if cand_ledger is not None else None
@@ -444,22 +463,17 @@ def run_dmta_campaign(
     # Optional Stage 4b: package surviving SMILES shortlist via cat-to-origin bridge.
     survivors_with_smiles = [s for s in survivors if s.get("smiles")]
     if package_sourcing and survivors_with_smiles:
-        shortlist_tsv = out_root / "round2_survivors_shortlist.tsv"
         with shortlist_tsv.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(
-                handle, fieldnames=["parent_id", "smiles"], delimiter="\t"
-            )
+            writer = csv.DictWriter(handle, fieldnames=["parent_id", "smiles"], delimiter="\t")
             writer.writeheader()
             for item in survivors_with_smiles:
-                writer.writerow(
-                    {"parent_id": item["parent_id"], "smiles": item["smiles"]}
-                )
+                writer.writerow({"parent_id": item["parent_id"], "smiles": item["smiles"]})
         stage4_sourcing = build_cat_to_origin_manifest(
             shortlist_tsv,
             package_dir=out_root / "sourcing_package",
             ledger_dir=resolved_ledger_dir,
         )
-        _write_json(out_root / "stage4_cat_to_origin.json", stage4_sourcing)
+        record("cat_to_origin", "STAGE4_SOURCING_FAILED", stage4_sourcing)
 
     # Synthesize final campaign deliverable backed strictly by WorkspaceLedger records.
     backed_claims: list[dict[str, Any]] = []
@@ -474,6 +488,9 @@ def run_dmta_campaign(
                         "endpoint": meas.endpoint,
                         "value": meas.value,
                         "evidence_class": meas.evidence_class,
+                        "source_name": meas.source,
+                        "premise_scope": meas.premise_scope,
+                        **({"unit": meas.metadata["unit"]} if meas.metadata.get("unit") else {}),
                     }
                 )
 
@@ -487,11 +504,8 @@ def run_dmta_campaign(
         for art in ledger.list_artifacts()
     ]
 
-    deliverable_path = out_root / "campaign_deliverable.json"
     deliverable_payload: dict[str, Any] = {
-        "schema": CAMPAIGN_SCHEMA,
-        "campaign_id": cid,
-        "ledger_dir": str(resolved_ledger_dir),
+        **campaign,
         "survivor_ids": survivor_ids,
         "survivors": survivors,
         "vetoed_candidates": vetoed_candidates,
@@ -505,9 +519,7 @@ def run_dmta_campaign(
             "round1_accept_high_conf_count": len(accept_high_conf_ids),
             "round1_prism_escalated_count": len(prism_escalation_ids),
             "round1_reject_cheap_count": len(reject_cheap_ids),
-            "prism_falsified_count": (
-                dmta_feedback["falsified_count"] if dmta_feedback else 0
-            ),
+            "prism_falsified_count": (dmta_feedback["falsified_count"] if dmta_feedback else 0),
             "round2_survivor_count": len(survivors),
             "round2_vetoed_count": len(vetoed_candidates),
         },
@@ -522,15 +534,10 @@ def run_dmta_campaign(
         deliverable_path,
         ledger_dir=resolved_ledger_dir,
     )
-    sauron_receipt_path = out_root / "sauron_evidence_receipt.json"
     sauron_receipt_file_sha256 = _write_json(sauron_receipt_path, sauron_receipt)
 
-    attach_artifact_idempotent(
-        ledger, deliverable_path, kind="other", producer="md-campaign"
-    )
-    attach_artifact_idempotent(
-        ledger, sauron_receipt_path, kind="receipt", producer="md-campaign"
-    )
+    attach_artifact_idempotent(ledger, deliverable_path, kind="other", producer="md-campaign")
+    attach_artifact_idempotent(ledger, sauron_receipt_path, kind="receipt", producer="md-campaign")
     ledger.append_event(
         "dmta_campaign_completed",
         {
@@ -546,11 +553,9 @@ def run_dmta_campaign(
 
     ok = len(stage_errors) == 0 and bool(sauron_receipt.get("passed"))
     return {
-        "schema": CAMPAIGN_SCHEMA,
+        **campaign,
         "ok": ok,
-        "campaign_id": cid,
         "output_dir": str(out_root),
-        "ledger_dir": str(resolved_ledger_dir),
         "deliverable_path": str(deliverable_path),
         "deliverable_sha256": deliverable_sha256,
         "sauron_receipt_path": str(sauron_receipt_path),

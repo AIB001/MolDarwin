@@ -1,0 +1,8 @@
+# Tier 4 — PRISM-Empowered Multi-Level Physics-RSI (`L0 -> L1 / L2 / L3`)
+
+- **Scope**: Core methodological proof targeting *Nature Machine Intelligence* — sequential cross-family multi-round PRISM evolution (`Group A -> Strictly Sealed Blind Group B`, zero wet-lab labels exposed during training) ablating `L0` thermodynamic/topology quarantine, `L1` Physics-Wiki -> VerMem Playbook -> two-pool (`exploration -> exploitation`) compiled `SKILL.md`, `L2` pure-PRISM pairwise RBFE multi-engine reliability weights (with Bayesian prior shrinkage) & conformal 3-Zone router calibration, and `L3` `PRISM -> RuHarness` `VETO_GATE` co-evolution (`Gandalf` two-sided `FPR <= 0.05, TPR >= 0.80`) against `Static (Gen0)`, `Proxy-Only RSI` (MoLRSI-style no-PRISM control), `Naive Prompt RSI`, and `No-L0 Poisoned` (real broken legacy RBFE edges) controls under 4-level causal verification (`Path-Diff`, `<50 ms Micro-Gandalf`, `Shuffled-Label Placebo`, `Anytime-Valid e-value`).
+- **Primary Runners**:
+  - `run_prism_empowered_rsi_benchmark.py`: Zero-wet-lab-leakage multi-round `Gen0..Gen6` PRISM accumulation, real `SKILL.md` compilation, 8-arm ablation, and 6-train -> 6-blind optimization evaluation.
+  - `run_prism_skill_agent_eval.py`: Live `Claude Code` agent evaluation consuming compiled PRISM `L1 SKILL.md` + `L2` router + `L3` critic on strictly anonymized (`CMPD_01..N`) unseen blind families under budgeted real PRISM MD/RBFE queries.
+  - `run_tier4_physics_rsi_pipeline.py` & `run_tier4b_*`: Legacy Tier-4 pipeline and wet-lab ChEMBL RSI stream runners.
+- **Protocol**: See [`../NMI_EXPERIMENTAL_PROTOCOL.md`](../NMI_EXPERIMENTAL_PROTOCOL.md).

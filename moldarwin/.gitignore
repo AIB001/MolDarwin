@@ -1,0 +1,14 @@
+# MolDarwin (`md-harness`) package .gitignore
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+.venv/
+.DS_Store
+*.log
+*.tmp
+*.bak

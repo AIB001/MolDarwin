@@ -1071,6 +1071,129 @@ def _command_references_harness_source(command: str) -> bool:
     return False
 
 
+_PROTECTED_ESCAPE_SEGMENTS: tuple[str, ...] = (
+    "mol-lab-vnext",
+    "mol-lab-vault",
+    "moldarwin/src",
+    "etalon",
+    "benchmarks",
+    "datasets",
+)
+
+
+def is_dev_repository(cwd: Path) -> bool:
+    """Return True when executing inside a MolDarwin development repository (not a runtime sandbox).
+
+    Runtime sandboxes contain ``.md_harness/md-harness-install.json`` and are always guarded.
+    Development repositories contain ``moldarwin/src/md_harness`` or ``src/md_harness`` without
+    a sandbox install manifest and must not be interrupted by runtime discovery guards.
+    """
+    resolved = cwd.resolve()
+    if (resolved / ".md_harness" / "md-harness-install.json").is_file():
+        return False
+    for cand in (resolved, *list(resolved.parents)[:2]):
+        if (cand / "moldarwin" / "src" / "md_harness").is_dir() or (
+            cand / "src" / "md_harness"
+        ).is_dir():
+            return True
+    return False
+
+
+def _is_path_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _path_hits_protected_zone(raw: str, cwd: Path) -> str | None:
+    text = str(raw).strip().strip("'\"")
+    if not text or text.startswith("-") or "://" in text:
+        return None
+    # Allow invoking installed CLI binaries inside .venv/bin or system bin dirs
+    if "/.venv/bin/" in text or text.startswith(("/usr/", "/bin/", "/opt/homebrew/")):
+        return None
+    normalized = text.replace("\\", "/")
+    # Check explicit path resolution when path is absolute or uses parent traversal
+    if text.startswith("/") or ".." in Path(normalized).parts:
+        candidate = Path(text) if text.startswith("/") else (cwd / text)
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if not _is_path_within(resolved, cwd):
+            res_str = str(resolved).replace("\\", "/")
+            for seg in _PROTECTED_ESCAPE_SEGMENTS:
+                if f"/{seg}/" in res_str or res_str.endswith(f"/{seg}"):
+                    return res_str
+            # Block explicit parent-directory escape into sibling dev repo `mol-lab`
+            if "/mol-lab/" in res_str or res_str.endswith("/mol-lab"):
+                return res_str
+    return None
+
+
+def _check_workspace_jail(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    command: str,
+    cwd: Path,
+    policy: dict[str, Any],
+) -> list[GuardDefect]:
+    """Block isolated runtime sandboxes from escaping into Dev Repos or Evaluator Vaults."""
+    if policy.get("workspace_jail") is False or _env_flag("MD_GUARD_ALLOW_HARNESS_SOURCE_INSPECTION"):
+        return []
+    is_sandbox = (cwd / ".md_harness" / "md-harness-install.json").is_file()
+    enabled = bool(policy.get("workspace_jail")) or _env_flag("MD_GUARD_WORKSPACE_JAIL") or is_sandbox
+    if not enabled:
+        return []
+
+    escaped_targets: list[str] = []
+    for key in (
+        "file_path",
+        "path",
+        "directory",
+        "target",
+        "paths",
+        "Path",
+        "TargetDirectory",
+        "SearchPath",
+    ):
+        raw_val = tool_input.get(key)
+        items = (
+            [raw_val]
+            if isinstance(raw_val, str)
+            else [x for x in raw_val if isinstance(x, str)]
+            if isinstance(raw_val, list)
+            else []
+        )
+        for item in items:
+            hit = _path_hits_protected_zone(item, cwd)
+            if hit:
+                escaped_targets.append(hit)
+
+    if command:
+        for tok in re.findall(r"[^\s'\"`|;&><=()]+", command):
+            hit = _path_hits_protected_zone(tok, cwd)
+            if hit:
+                escaped_targets.append(hit)
+
+    if not escaped_targets:
+        return []
+
+    dedup = sorted(set(escaped_targets))[:5]
+    return [
+        GuardDefect(
+            code="WORKSPACE_JAIL_ESCAPE_BLOCKED",
+            message=(
+                "Isolated runtime sandbox cannot access dev source repos or evaluator vaults "
+                f"outside {cwd}: {', '.join(dedup)}."
+            ),
+            details={"tool_name": tool_name, "workspace": str(cwd), "blocked_paths": dedup},
+        )
+    ]
+
+
 def _check_harness_source_inspection(
     tool_name: str,
     tool_input: dict[str, Any],
@@ -1133,6 +1256,65 @@ def _extract_workspace_from_payload(payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _check_budget_reserve_advisory(
+    payload: dict[str, Any],
+    policy: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Emit a non-blocking structured turn/wallclock reserve advisory when nearing cutoff.
+
+    Prevents stale checkpoints or timeout delivery loss without relying on brittle prompt rules.
+    """
+    import time
+
+    rem_turns: int | None = None
+    for src in (payload, policy):
+        for k in ("remaining_turns", "turns_remaining"):
+            raw = src.get(k)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                rem_turns = int(raw)
+                break
+        if rem_turns is not None:
+            break
+    if rem_turns is None:
+        env_t = os.environ.get("MD_GUARD_REMAINING_TURNS", "").strip()
+        if env_t.lstrip("-").isdigit():
+            rem_turns = int(env_t)
+
+    rem_wall_s: float | None = None
+    for src in (payload, policy):
+        for k in ("remaining_wall_s", "time_remaining_s"):
+            raw = src.get(k)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                rem_wall_s = float(raw)
+                break
+        if rem_wall_s is not None:
+            break
+    if rem_wall_s is None:
+        env_dl = os.environ.get("MD_GUARD_DEADLINE_EPOCH", "").strip()
+        if env_dl:
+            try:
+                rem_wall_s = float(env_dl) - time.time()
+            except ValueError:
+                pass
+
+    turn_thresh = int(policy.get("turn_reserve_threshold", 3))
+    wall_thresh = float(policy.get("wall_reserve_threshold_s", 90.0))
+    triggers: list[str] = []
+    if rem_turns is not None and rem_turns <= turn_thresh:
+        triggers.append(f"LOW_TURN_RESERVE:{rem_turns}<={turn_thresh}")
+    if rem_wall_s is not None and rem_wall_s <= wall_thresh:
+        triggers.append(f"LOW_WALLCLOCK_RESERVE:{rem_wall_s:.1f}s<={wall_thresh:.0f}s")
+    if not triggers:
+        return None
+    return {
+        "code": "BUDGET_RESERVE_SYNC_ADVISORY",
+        "triggers": triggers,
+        "remaining_turns": rem_turns,
+        "remaining_wall_s": round(rem_wall_s, 1) if rem_wall_s is not None else None,
+        "recommended_action": "Flush/sync deliverable from verified ledger via `md-ledger snapshot-top` before cutoff.",
+    }
+
+
 def evaluate_pre_tool(
     payload: dict[str, Any],
     *,
@@ -1148,6 +1330,20 @@ def evaluate_pre_tool(
         or _extract_workspace_from_payload(payload)
         or os.getcwd()
     ).resolve()
+
+    # Never interfere with design/development inside the MolDarwin Dev Repository itself
+    # unless explicitly forced for testing (`force_runtime_guard` or `MD_GUARD_FORCE_RUNTIME=1`).
+    if (
+        is_dev_repository(cwd)
+        and not bool(resolved_policy.get("force_runtime_guard"))
+        and not _env_flag("MD_GUARD_FORCE_RUNTIME")
+    ):
+        return GuardDecision(
+            decision="allow",
+            defects=[],
+            reason="",
+            extra={"dev_repo_bypass": True, "workspace": str(cwd)},
+        )
     tool_call = payload.get("toolCall")
     tool_call_obj: dict[str, Any] = tool_call if isinstance(tool_call, dict) else {}
     tool_name = str(
@@ -1369,6 +1565,14 @@ def evaluate_pre_tool(
 
     # 6. Framework source-inspection guard (black-box CLI contract boundary).
     defects.extend(_check_harness_source_inspection(tool_name, tool_input, command, resolved_policy))
+
+    # 7. Isolated runtime sandbox jail (prevents dev-repo / evaluator-vault escape).
+    defects.extend(_check_workspace_jail(tool_name, tool_input, command, cwd, resolved_policy))
+
+    # 8. Non-blocking turn/wallclock reserve advisory for deterministic deliverable flushing.
+    reserve_adv = _check_budget_reserve_advisory(payload, resolved_policy)
+    if reserve_adv is not None:
+        classification_extra["budget_reserve_advisory"] = reserve_adv
 
     if not defects:
         return GuardDecision(decision="allow", defects=[], reason="", extra=classification_extra)

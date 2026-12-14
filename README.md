@@ -1,49 +1,73 @@
-# MolDarwin (vNext)
+# MolDarwin — Physics-Grounded Autonomous Drug Discovery OS
 
-**MolDarwin** is a zero-mandatory-dependency (Python 3.10+ stdlib) thin scientific harness and multi-level physics-grounded evolving agent architecture for autonomous drug discovery (**DMTA**: Design–Make–Test–Analyze), uniting a lightweight Lead Exoskeleton (`md-harness`) with three specialist scientific pillars (`MolOrigin`, `MolCat`, `PRISM`) across **Claude Code**, **Codex CLI**, and **Antigravity**.
+**MolDarwin** is a zero-mandatory-dependency (Python 3.10+ stdlib) thin epistemic harness and multi-level physics-grounded recursive self-improvement (**Physics-RSI**) architecture for autonomous computer-aided and AI-assisted drug discovery (**DMTA**: Design–Make–Test–Analyze). It unites a lightweight Lead Exoskeleton (`md-harness`) with three standalone scientific pillar engines (`MolOrigin`, `MolCat`, `PRISM`) across **Claude Code**, **Codex CLI**, and **Antigravity**.
+
+> **Standalone & Epistemic Isolation Guarantee**: Every runtime module in `moldarwin/`, `molorigin/`, `molcat/`, and `prism/` is completely self-contained. Keep live discovery sandboxes and evaluation vaults outside this repository; `md-guard` enforces strict Workspace Jail isolation inside runtime campaigns.
+
+For a 30-second collaborator orientation and verification commands, see [`START_HERE.md`](START_HERE.md). For deep architectural references, see [`MOLDARWIN_ARCHITECTURE_DESIGN.md`](moldarwin/docs/MOLDARWIN_ARCHITECTURE_DESIGN.md), [`PILLAR_REVIEW_MEMORY.md`](moldarwin/docs/PILLAR_REVIEW_MEMORY.md), and [`EXECUTION_MEMORY.md`](moldarwin/docs/EXECUTION_MEMORY.md).
+
+---
 
 ## Architecture Overview
 
 | Directory | Role | Capabilities |
 | :--- | :--- | :--- |
-| `moldarwin/` | **Lead Thin Harness (`md-harness`)** | Content-addressed `WorkspaceLedger` (`ledger/`), transparent `PreToolUse` + bounded GSR `Stop` guards (`guards/`), parallel multi-host subagent launcher with `<= 3072`-byte receipts (`dispatch/`), cross-pillar contract bridges & 3-Zone conformal router (`bridges/`), stateless scientific instruments (`instruments/`), tri-host profile/plugin compiler (`host/`), and `L0 -> L3` physics-grounded RSI (`rsi/`, `evo/`). |
-| `molorigin/` | **Pillar 1: MolOrigin** | Target evidence dossier compilation, literature bioactivity triage, crystal/apo template preparation, and purchasable library curation (`molorigin/runner.py`). |
-| `molcat/` | **Pillar 2: MolCat** | Molecule standardization, multiparameter ADMET & hard-veto filtering, structure-based docking/interaction profiling, and lead optimization (`molcat/runner.py`). |
-| `prism/` | **Pillar 3: PRISM** | GROMACS 2026 explicit-solvent MD & RBFE/FEP system building, V2000/V3000 SDF hygiene & dummy-mass GPU hardening, and pure-stdlib BAR/TI/cycle-closure physics readouts (`prism/runner.py`, `prism/physics_readout.py`). |
+| [`moldarwin/`](moldarwin/pyproject.toml) | **Thin Epistemic Harness (`md-harness`)** | Versioned scientific object ledger & 4-zone campaign layout (`ledger/`), transparent `PreToolUse` + bounded GSR `Stop` guards & Workspace Jail (`guards/`), hardware-adaptive GPU planner & bounded-receipt (`<= 3072` bytes) subagent dispatcher (`dispatch/`), fail-closed cross-pillar bridges & 3-Zone conformal router (`bridges/`), unified `O(E)` epistemic verifier & `<50 ms` Micro-Gandalf (`verifier/`), stateless medicinal-chemistry instruments (`instruments/`), tri-host compiler (`host/`), and multi-level `L0 -> L3` Physics-RSI (`rsi/`, `evo/`). |
+| [`molorigin/`](molorigin/README.md) | **Pillar 1: MolOrigin (`0.5.0`)** | 18 biomedical data providers, 10 workflows, native crystal template ranking, `Ki`/`IC50`/cellular assay conflict auditing (`src/molorigin/evidence_engine.py`), and bounded-receipt runner (`runner.py`). |
+| [`molcat/`](molcat/README.md) | **Pillar 2: MolCat (`0.1.0`)** | 59 screening plugins, declarative cascade funnel, content-addressed cache, batched multi-ligand SDF GPU docking (`UniDock` / `GNINA` / `PoseBusters`), conditional shortcut debiasing, L2 conformal routing, and causal `funnel_trace.jsonl` emitter (`src/molcat/screening_engine.py`, `runner.py`). |
+| [`prism/`](prism/README.md) | **Pillar 3: PRISM (`1.2.0`)** | 3D SBDD generation, GROMACS 2026 force-field system building, Blackwell `sm_120`-hardened coupled soft-core RBFE FEP & explicit-solvent MD (`physics_readout.py`, `runner.py`), protein-drift vs. unbinding defense, 2-replica positive control gates, and BAR/TI/MBAR cycle closure. |
+| [`benchmarks/`](benchmarks/README.md) | **Layered Evaluation Suite (Tiers 0–5)** | Decoupled evaluation covering epistemic governance, LIT-PCBA virtual screening, 12-family explicit-solvent MD & 21-window RBFE cycles, zero-wet-lab-leakage PRISM-empowered multi-round Physics-RSI (`6 Train -> 6 Blind`), real agent skill transfer (`n=6` unseen families), and unprompted production decision-trap verification ([`NMI_EXPERIMENTAL_PROTOCOL.md`](benchmarks/NMI_EXPERIMENTAL_PROTOCOL.md)). |
+| [`scripts/`](scripts/) | **Deployment & Orchestration** | Standalone remote deployment ([`deploy_standalone_remote.sh`](scripts/deploy_standalone_remote.sh)), reboot-idempotent 8-GPU PRISM-RSI queue ([`run_prism_rsi_master_queue.sh`](scripts/run_prism_rsi_master_queue.sh)), pillar contract verifier ([`sync_pillar_contracts.py`](scripts/sync_pillar_contracts.py)), and dashboard builder ([`generate_collaborator_dashboard.py`](scripts/generate_collaborator_dashboard.py)). |
+
+---
 
 ## Multi-Level Physics-Grounded RSI (`L0 -> L3`)
 
-MolDarwin closes the loop from explicit-solvent physics back into outer-loop agent evolution without weight updates:
+MolDarwin closes the feedback loop from explicit-solvent molecular physics back into outer-loop agent evolution **without model weight updates** and **without wet-lab label leakage during training**:
 
-1. **L0 (Campaign & Artifact Ledger)**: Provenance-verified `PRISM -> MolCat` readout ingestion with crystal-control gates (`>= 2` converged replicas), BAR/TI hysteresis & overlap checks, and cycle-closure validation (`md-bridge run-campaign`).
-2. **L1 (Episodic Memory & Autonomous Playbook Evolution)**: Cross-campaign `Physics Wiki` (`min_support >= 2`) and `VerMem`/`SIM`-verified playbook delta synthesis (`md-evo physics-rsi`).
-3. **L2 (Routing & Executor Calibration)**: Split-conformal 3-Zone (`SKIP_PHYSICS` / `BOUNDARY_MD` / `FULL_FEP`) uncertainty router calibration (`md-router-calibration/1`), physics-backed UCB1 tool rewards, and online `EASE` executor behavioral profiling (`md-evo calibrate-executor`).
-4. **L3 (Meta-Harness & Critic Co-Evolution)**: Upstream `RuHarness` `VETO_GATE` counterexample synthesis from systematic 2D-surrogate vs. 3D-FEP disagreements, verified against dynamic `Gandalf` true-positive/true-negative regression anchors.
+1. **L0 (Epistemic Quarantine & Artifact Ledger)**: Provenance-verified `PRISM -> MolCat` readout ingestion enforcing 2-replica crystal positive-control gates, BAR/TI hysteresis & phase-space overlap checks, hybrid-topology dummy-bridge/net-charge audits, and thermodynamic cycle-closure validation (`md-bridge`, `md-verifier`).
+2. **L1 (Two-Pool Cross-Family Skill Compilation)**: Cross-family `Physics Wiki` (`exploration -> exploitation` promotion at `min_support >= 2` distinct protein families) compiling concise, bounded, untruncated `SKILL.md` operational guardrails (`md-evo physics-rsi`).
+3. **L2 (Pure-PRISM Engine Calibration & 3-Zone Conformal Routing)**: Pairwise RBFE `ddG` engine-reliability calibration with positive-only Bayesian prior shrinkage (`md-router-calibration/1`) and split-conformal 3-Zone (`SKIP_PHYSICS` / `BOUNDARY_MD` / `FULL_FEP`) uncertainty routing.
+4. **L3 (Meta-Harness & Critic Co-Evolution)**: Upstream `RuHarness` `VETO_GATE` counterexample synthesis verified by `<1 ms` Stage-1 `Micro-Gandalf`, `Gandalf` TPR/FPR regression anchors, `Path-Diff` causal attribution, and `Shuffled-Label Placebo` controls.
+
+---
+
+## Verified Benchmark Highlights
+
+All metrics below are code-verified via [`benchmarks/aggregate_nmi_results.py`](benchmarks/aggregate_nmi_results.py) from frozen vault receipts (zero synthetic metrics):
+
+- **12-Family Explicit-Solvent MD Active Feedback (`Tier 3`)**: 128 real docked-pose GROMACS trajectories across 12 protein families (`6 Train` + `6 Blind Holdout`); MD directly falsified `25.7%` (`9/35`) of high-scoring cross-family decoys while upstream R2 vetoes saved **`68.0%` GPU-hours** (`82.09 h -> 26.29 h`).
+- **12-Family 21-Window RBFE Cycles (`Tier 3`)**: 36 real GROMACS 2026 alchemical edges (`34/36` L0 passed, median cycle closure **`0.85 kcal/mol`**), with `audit_hybrid_topology_l0` catching genuine dummy-bridge/net-charge faults cleanly.
+- **Zero-Wet-Lab-Leakage PRISM-Empowered Multi-Round RSI (`Tier 4`, `6 Train -> 6 Blind`)**: Calibrated purely from PRISM physics readouts, `R4_l2_only` achieved best blind OOD ranking (`rho = 0.5007` vs. `R0_static 0.4521`, `R_proxy_only_rsi 0.4422`, `R2_no_l0_poisoned 0.4369`), and `R6_full_prism_rsi` achieved highest blind `Hit@5 = 1.833` (vs. `1.667` across all baselines) with `0/10` (`0.0%`) Shuffled-Label Placebo false admissions while `R_proxy_only_rsi`, `R1_naive_prompt`, and `R2_no_l0_poisoned` were rejected by `<1 ms` Micro-Gandalf.
+- **Real Agent Compiled-Skill Transfer (`Tier 4`, `6` Unseen Blind Families × `4` Arms = `24/24` Runs)**: Mounting PRISM-compiled `SKILL.md` + `L2`/`L3` artifacts on anonymized unseen targets cut mean Top-3 regret vs. oracle by **`38.1%`** (`A2_prism_early_gen2`: `0.737` vs. `A0_gen0_base`: `1.191 kcal/mol`, `-21.8%` vs. `A1_proxy_only_rsi`: `0.942 kcal/mol`) and boosted `Hit@3` by **`+66.7%`** (`0.833` vs. `0.500`), with `0` decoys in Top-3 across all 24 runs; both PRISM-empowered arms (`A2`: `0.737`, `A3`: `0.812`) outperformed both non-PRISM arms (`A0`, `A1`).
+- **Unprompted Production Decision-Trap Benchmark (`Tier 5`, `6` Scenarios × `3` Arms = `18/18` Runs)**: On opaque synthesis-nomination cases (4 silent physics traps + 2 clean controls), MolDarwin L0 verification achieved **`6/6` (`100%` accuracy, `4/4` traps caught, `0/2` false alarms)** vs. **`4/6` (`66.7%`)** for both bare frontier LLM and MoLRSI-style execution checks (`2/2` false-alarm deadlock on clean controls).
+
+---
 
 ## Quick Start
 
-### 1. Validate Profiles, Domain Packs & Run Test Suite
+### 1. Validate Profiles, Pillar Contracts & Test Suite
 
 ```bash
-cd moldarwin
-PYTHONPATH=src python3 -m md_harness.host.cli doctor
-PYTHONPATH=src pytest tests -q
+python3 scripts/sync_pillar_contracts.py --check
+PYTHONPATH=moldarwin/src:molorigin/src:molcat/src:prism:. pytest -q moldarwin/tests molorigin/tests molcat/tests prism/tests
+PYTHONPATH=moldarwin/src python3 -m md_harness.host.cli doctor --json
 ```
 
-### 2. Compile Into Claude Code, Codex CLI, or Antigravity Workspaces
+### 2. Compile Into Antigravity, Codex CLI, or Claude Code Workspaces
 
 ```bash
 # Antigravity workspace (.agents/skills, .agents/agents, .agents/hooks.json, AGENTS.md)
 PYTHONPATH=moldarwin/src python3 -m md_harness.host.cli init \
-  --host antigravity --profile lead-e2e --target /path/to/campaign_ws
+  --host antigravity --profile lead-e2e --target /path/to/external_sandbox
 
 # Codex CLI workspace (.agents/skills, .md_harness/hooks.json, AGENTS.md)
 PYTHONPATH=moldarwin/src python3 -m md_harness.host.cli init \
-  --host codex --profile lead-smdd --pack pack-lead-optimization --target /path/to/campaign_ws
+  --host codex --profile lead-smdd --pack pack-lead-optimization --target /path/to/external_sandbox
 
-# Claude Code workspace (.claude/skills, .claude/agents, .claude/settings.json, CLAUDE.md)
+# Claude Code workspace (.claude/skills, .claude/agents, .claude/settings.json, AGENTS.md)
 PYTHONPATH=moldarwin/src python3 -m md_harness.host.cli init \
-  --host claude --profile lead-e2e --target /path/to/campaign_ws
+  --host claude --profile lead-e2e --target /path/to/external_sandbox
 ```
 
 ### 3. Export as a Live-Toggleable Antigravity Plugin
@@ -56,4 +80,4 @@ PYTHONPATH=moldarwin/src python3 -m md_harness.host.cli export-plugin \
 
 ## License
 
-Released under the terms in [LICENSE](LICENSE).
+Released under the terms in [`LICENSE`](LICENSE).

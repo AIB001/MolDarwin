@@ -1,0 +1,310 @@
+{
+  "schema": "md-nmi-chembl-dmta-manifest/1",
+  "frozen_utc": "2026-12-10T05:50:53Z",
+  "source": "Papyrus++ 05.5 (Zenodo 7019874)",
+  "total_targets": 20,
+  "train_count": 12,
+  "blind_count": 8,
+  "targets": [
+    {
+      "target_id": "P11309_WT",
+      "hgnc_symbol": "PIM1",
+      "bucket": "kinase",
+      "split": "evolution_train",
+      "n_compounds": 800,
+      "n_scaffolds": 555,
+      "pchembl_range": [
+        4.0,
+        11.155
+      ],
+      "top5_hit_threshold": 8.74,
+      "file": "P11309_WT.json",
+      "sha256": "00a0a46174da3529b6c9ee840710843e9f3068b59222f9a55b1ab001d8a335ef"
+    },
+    {
+      "target_id": "P06239_WT",
+      "hgnc_symbol": "LCK",
+      "bucket": "kinase",
+      "split": "evolution_train",
+      "n_compounds": 800,
+      "n_scaffolds": 563,
+      "pchembl_range": [
+        3.602,
+        9.7
+      ],
+      "top5_hit_threshold": 8.7,
+      "file": "P06239_WT.json",
+      "sha256": "47844e285da4ab2839b571167e26e52cbffc1f54666ce542c587e0ef651c83d8"
+    },
+    {
+      "target_id": "P68400_WT",
+      "hgnc_symbol": "CSNK2A1;CK2a1",
+      "bucket": "kinase",
+      "split": "evolution_train",
+      "n_compounds": 800,
+      "n_scaffolds": 510,
+      "pchembl_range": [
+        3.52,
+        9.89
+      ],
+      "top5_hit_threshold": 8.523,
+      "file": "P68400_WT.json",
+      "sha256": "1561b9cf8dd4f4f763779c2b332cb0d5ddb7de7aab06ac66e8056bf888a8bec4"
+    },
+    {
+      "target_id": "O14965_WT",
+      "hgnc_symbol": "AURKA;AurA",
+      "bucket": "kinase",
+      "split": "sealed_blind_holdout",
+      "n_compounds": 800,
+      "n_scaffolds": 527,
+      "pchembl_range": [
+        3.73,
+        10.31
+      ],
+      "top5_hit_threshold": 9.41,
+      "file": "O14965_WT.json",
+      "sha256": "29aed925b1b909035003f7df51eb26f13c16d5c59729a2e03ad49ffea539b924"
+    },
+    {
+      "target_id": "P00734_WT",
+      "hgnc_symbol": "F2",
+      "bucket": "protease",
+      "split": "evolution_train",
+      "n_compounds": 800,
+      "n_scaffolds": 517,
+      "pchembl_range": [
+        4.0,
+        11.0
+      ],
+      "top5_hit_threshold": 8.96,
+      "file": "P00734_WT.json",
+      "sha256": "090ebdb368e5134fa53a26d9e80a85be635ff598eae5e12fbd327f49b1e7ee84"
+    },
+    {
+      "target_id": "P42574_WT",
+      "hgnc_symbol": "CASP3",
+      "bucket": "protease",
+      "split": "evolution_train",
+      "n_compounds": 800,
+      "n_scaffolds": 352,
+      "pchembl_range": [
+        3.92,
+        11.301
+      ],
+      "top5_hit_threshold": 9.72,
+      "file": "P42574_WT.json",
+      "sha256": "8cee4e55a370fefea39b8426a322bd34bb77d5ae92f947bfa353fa5597943338"
+    },
+    {
+      "target_id": "P43235_WT",
+      "hgnc_symbol": "CTSK",
+      "bucket": "protease",
+      "split": "evolution_train",
+      "n_compounds": 800,
+      "n_scaffolds": 451,
+      "pchembl_range": [
+        4.02,
+        11.523
+      ],
+      "top5_hit_threshold": 9.481,
+      "file": "P43235_WT.json",
+      "sha256": "b93659e15a203dea02582c7e0a179e2f4a412eee5e8b21930358725c076106f2"
+    },
+    {
+      "target_id": "P00742_WT",
+      "hgnc_symbol": "F10",
+      "bucket": "protease",
+      "split": "sealed_blind_holdout",
+      "n_compounds": 800,
+      "n_scaffolds": 490,
+      "pchembl_range": [
+        4.0,
+        11.222
+      ],
+      "top5_hit_threshold": 9.852,
+      "file": "P00742_WT.json",
+      "sha256": "04a7a9bf2403df6c109a57bce8eae50450b523ee5999b97d28ac1f9e265ff6ce"
+    },
+    {
+      "target_id": "Q14833_WT",
+      "hgnc_symbol": "GRM4",
+      "bucket": "gpcr",
+      "split": "evolution_train",
+      "n_compounds": 502,
+      "n_scaffolds": 218,
+      "pchembl_range": [
+        4.23,
+        11.73
+      ],
+      "top5_hit_threshold": 7.86,
+      "file": "Q14833_WT.json",
+      "sha256": "66782a111ad2043753a917d743b88be515dfd78885c21f7940b9c7bd3e9230b8"
+    },
+    {
+      "target_id": "P51681_WT",
+      "hgnc_symbol": "CCR5",
+      "bucket": "gpcr",
+      "split": "evolution_train",
+      "n_compounds": 800,
+      "n_scaffolds": 410,
+      "pchembl_range": [
+        4.04,
+        10.3005
+      ],
+      "top5_hit_threshold": 9.1713,
+      "file": "P51681_WT.json",
+      "sha256": "ca12c4679dea5e769ea16b775f31412038f31866e2194e7d65177e8fc32d828c"
+    },
+    {
+      "target_id": "P41145_WT",
+      "hgnc_symbol": "OPRK1",
+      "bucket": "gpcr",
+      "split": "sealed_blind_holdout",
+      "n_compounds": 800,
+      "n_scaffolds": 490,
+      "pchembl_range": [
+        4.09,
+        10.72
+      ],
+      "top5_hit_threshold": 9.57,
+      "file": "P41145_WT.json",
+      "sha256": "9da6bb7f86c5d1f81b44511eb6fca26bc77bb750d375f025edd61299f4bebba3"
+    },
+    {
+      "target_id": "Q16602_WT",
+      "hgnc_symbol": "CALCRL",
+      "bucket": "gpcr",
+      "split": "sealed_blind_holdout",
+      "n_compounds": 574,
+      "n_scaffolds": 309,
+      "pchembl_range": [
+        4.02,
+        11.301
+      ],
+      "top5_hit_threshold": 10.3195,
+      "file": "Q16602_WT.json",
+      "sha256": "d4076ddedc2768d63fc9e7a41c4aa69b223497b00782a379f7db06cf0199146f"
+    },
+    {
+      "target_id": "P37231_WT",
+      "hgnc_symbol": "PPARG",
+      "bucket": "nuclear_receptor",
+      "split": "evolution_train",
+      "n_compounds": 800,
+      "n_scaffolds": 426,
+      "pchembl_range": [
+        4.0,
+        10.22
+      ],
+      "top5_hit_threshold": 8.4,
+      "file": "P37231_WT.json",
+      "sha256": "21258b84f93957c45649d1f1245ea737afccc42610f1bbc8140ace0e7b822cf1"
+    },
+    {
+      "target_id": "P11473_WT",
+      "hgnc_symbol": "VDR",
+      "bucket": "nuclear_receptor",
+      "split": "evolution_train",
+      "n_compounds": 605,
+      "n_scaffolds": 317,
+      "pchembl_range": [
+        4.0,
+        11.523
+      ],
+      "top5_hit_threshold": 8.72,
+      "file": "P11473_WT.json",
+      "sha256": "1f19dc014908bdaf2d68c34cab990d25a2ab5d42827d5926f57d4f51889642a9"
+    },
+    {
+      "target_id": "P06401_WT",
+      "hgnc_symbol": "PGR",
+      "bucket": "nuclear_receptor",
+      "split": "sealed_blind_holdout",
+      "n_compounds": 800,
+      "n_scaffolds": 280,
+      "pchembl_range": [
+        4.08,
+        10.7
+      ],
+      "top5_hit_threshold": 9.31,
+      "file": "P06401_WT.json",
+      "sha256": "2a0ea16d4589a64de2c360f3793525dc8331f100008192c7c0254f5269bd8371"
+    },
+    {
+      "target_id": "Q07869_WT",
+      "hgnc_symbol": "PPARA",
+      "bucket": "nuclear_receptor",
+      "split": "sealed_blind_holdout",
+      "n_compounds": 800,
+      "n_scaffolds": 425,
+      "pchembl_range": [
+        4.05,
+        10.0
+      ],
+      "top5_hit_threshold": 8.1,
+      "file": "Q07869_WT.json",
+      "sha256": "9cb8f05d74abc797baf6bc4b16931b1b17fec487f32216d8b56c7eb8705ee931"
+    },
+    {
+      "target_id": "Q9Y233_WT",
+      "hgnc_symbol": "PDE10A",
+      "bucket": "enzyme_other",
+      "split": "evolution_train",
+      "n_compounds": 800,
+      "n_scaffolds": 472,
+      "pchembl_range": [
+        3.68,
+        10.97
+      ],
+      "top5_hit_threshold": 9.58,
+      "file": "Q9Y233_WT.json",
+      "sha256": "d2f779480e0d20deebda56939092b2f86cec417e4e0f7c01e1a7d9b6161a1266"
+    },
+    {
+      "target_id": "O76074_WT",
+      "hgnc_symbol": "PDE5A",
+      "bucket": "enzyme_other",
+      "split": "evolution_train",
+      "n_compounds": 773,
+      "n_scaffolds": 388,
+      "pchembl_range": [
+        4.0,
+        11.155
+      ],
+      "top5_hit_threshold": 9.52,
+      "file": "O76074_WT.json",
+      "sha256": "fb54f8bb9b8c75df06bc4513a760987ebf5b8a03a5a0cfa37b72ce3eb4ed73bc"
+    },
+    {
+      "target_id": "Q8NER1_WT",
+      "hgnc_symbol": "TRPV1",
+      "bucket": "enzyme_other",
+      "split": "sealed_blind_holdout",
+      "n_compounds": 800,
+      "n_scaffolds": 345,
+      "pchembl_range": [
+        3.588,
+        10.0
+      ],
+      "top5_hit_threshold": 9.05,
+      "file": "Q8NER1_WT.json",
+      "sha256": "56cb9e0d8823df4c4bd90aacd21789df45551dd3f30718135cd43876c732363a"
+    },
+    {
+      "target_id": "Q07343_WT",
+      "hgnc_symbol": "PDE4B",
+      "bucket": "enzyme_other",
+      "split": "sealed_blind_holdout",
+      "n_compounds": 800,
+      "n_scaffolds": 379,
+      "pchembl_range": [
+        4.0,
+        11.0
+      ],
+      "top5_hit_threshold": 10.07,
+      "file": "Q07343_WT.json",
+      "sha256": "cdb6d9ddbf6ec2bc5318f8bc1897e4c05f9015fb50f4db3c95392b9c1a4a13be"
+    }
+  ]
+}

@@ -1474,6 +1474,20 @@ def route_candidates_by_uncertainty(
         if calibration_active and isinstance(router_calibration, Mapping)
         else 0.0
     )
+    engine_weights: dict[str, float] = (
+        {
+            str(k): float(v)
+            for k, v in (router_calibration.get("engine_weights") or {}).items()
+            if _finite_float(v) is not None and float(v) > 0.0
+        }
+        if calibration_active and isinstance(router_calibration, Mapping)
+        else {}
+    )
+    engine_kcal_scales = {
+        "gnina_cnn_affinity": -1.364,
+        "unidock_score": 1.0,
+        "gnina_vina_score": 1.0,
+    }
 
     zones: dict[str, list[dict[str, Any]]] = {zone: [] for zone in UNCERTAINTY_ZONES}
     for index, candidate in enumerate(candidates or []):
@@ -1492,6 +1506,17 @@ def route_candidates_by_uncertainty(
 
         candidate_id = _router_candidate_id(candidate, index)
         score = _finite_float(candidate.get(score_key))
+        # Apply learned L2 engine-reliability weights when candidate provides per-engine scores
+        if engine_weights and not higher_is_better:
+            weighted_sum = 0.0
+            w_used = 0.0
+            for ek, ew in engine_weights.items():
+                ev = _finite_float(candidate.get(ek))
+                if ev is not None:
+                    weighted_sum += ew * (ev * engine_kcal_scales.get(ek, 1.0))
+                    w_used += ew
+            if w_used > 0.0:
+                score = weighted_sum / w_used
         samples = candidate.get(samples_key)
         if samples is None and samples_key != "samples":
             samples = candidate.get("samples")

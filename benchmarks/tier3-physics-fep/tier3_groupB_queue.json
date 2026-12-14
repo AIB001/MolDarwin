@@ -1,0 +1,51 @@
+{
+  "schema": "md-gpu-queue/1",
+  "description": "Tier-3 Group B Strictly Sealed Blind OOD Targets (hif2a, eg5, shp2, tnks2) + Auto Tier-4 7-Arm Blind OOD Evaluation",
+  "jobs": [
+    {
+      "job_id": "t3_groupB_hif2a",
+      "tier": "tier3_blind",
+      "target": "hif2a",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "depends_on": [],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_active_dmta.py --target hif2a --out-dir /data3/zx/mol-lab-vnext/runs/tier3_groupB_blind_v1/hif2a --gpu {gpu} --md-ns 5.0 --max-md-ligands 10"
+    },
+    {
+      "job_id": "t3_groupB_eg5",
+      "tier": "tier3_blind",
+      "target": "eg5",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "depends_on": [],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_active_dmta.py --target eg5 --out-dir /data3/zx/mol-lab-vnext/runs/tier3_groupB_blind_v1/eg5 --gpu {gpu} --md-ns 5.0 --max-md-ligands 10"
+    },
+    {
+      "job_id": "t3_groupB_shp2",
+      "tier": "tier3_blind",
+      "target": "shp2",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "depends_on": [],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_active_dmta.py --target shp2 --out-dir /data3/zx/mol-lab-vnext/runs/tier3_groupB_blind_v1/shp2 --gpu {gpu} --md-ns 5.0 --max-md-ligands 10"
+    },
+    {
+      "job_id": "t3_groupB_tnks2",
+      "tier": "tier3_blind",
+      "target": "tnks2",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "depends_on": [],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_active_dmta.py --target tnks2 --out-dir /data3/zx/mol-lab-vnext/runs/tier3_groupB_blind_v1/tnks2 --gpu {gpu} --md-ns 5.0 --max-md-ligands 10"
+    },
+    {
+      "job_id": "t4_physics_rsi_7arm_blind_eval",
+      "tier": "tier4_blind",
+      "target": "groupA_to_groupB_7arm",
+      "gpus_needed": 0,
+      "min_free_mib": 0,
+      "depends_on": ["t3_groupB_hif2a", "t3_groupB_eg5", "t3_groupB_shp2", "t3_groupB_tnks2"],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier4-physics-rsi/run_tier4_physics_rsi_pipeline.py --tier3-runs-dir /data3/zx/mol-lab-vnext/runs/tier3_groupA_v1 --blind-group-b-dir /data3/zx/mol-lab-vnext/runs/tier3_groupB_blind_v1 --out-dir /data3/zx/mol-lab-vnext/runs/tier4_physics_rsi_7arm_v1"
+    }
+  ]
+}

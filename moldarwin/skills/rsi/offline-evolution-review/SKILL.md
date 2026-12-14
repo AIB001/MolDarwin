@@ -26,3 +26,13 @@ Classify every proposal into one track while enforcing strict anti-bloat discipl
 - **Forbid cumulative failed-only merges**: never claim promotion by merging failed-only reruns onto previously passed dev episodes (`pass@k` survivorship inflation).
 - Verify tests/linters (`pytest`, `ruff`, hygiene checks), then run **single-shot fresh paired evaluation** on blind held-out tasks (`md-rsi check-ratchet`) checking both pass-rate gain (`gain > loss`) and wall-time/cost ratio (`--max-cost-ratio`).
 - Enforce fail-closed verdicts (`reject` on regression, unvalidated claims, or cost blowup; `defer` on neutral/underpowered; `admit` only on verified blind net gain or lossless cost win) and log every verdict with `md-rsi record-decision`.
+
+## Native review memory
+
+Use `md-rsi transfer` only in the offline reviewer environment. Start with independently adjudicated development reports. The `accumulate` action saves counts only. Validate a `propose` event once on fresh reviews. Publish only admitted skill identifiers through the host compiler. Use the exact `pillar_review` event payload and a new adjudication for feedback. A report-review improvement is evidence about review accuracy alone. Do not substitute it for an outcome evaluation.
+
+## Execution memory
+
+Use `md-rsi execution propose` on independently judged, paired episode exports with execution traces. Preserve the original tool bindings and input traits. Validate the frozen sequence on fresh pairs with `md-rsi execution validate`. Check task gains, losses, time ratio, false blocks and false passes separately. Install admitted procedures through the existing transfer bank. Use `md-rsi execution feedback` to attribute regressions against the parent. Keep the evaluation labels, task IDs and raw commands offline.
+
+For local table transformations, use `md-rsi tool propose` on paired input and output artifacts. Validate exact outputs on separate tasks before installation. Submit receipts and corrections through `md-rsi tool feedback`. To evaluate a `route-` decision, pair complete sequence traces and judge the terminal delivery. Keep the rest of the plan fixed. Use `md-rsi execution history` to inspect retained contexts after a rollback.

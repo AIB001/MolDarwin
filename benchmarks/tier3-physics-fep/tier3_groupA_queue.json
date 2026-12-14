@@ -1,0 +1,70 @@
+{
+  "schema": "md-nmi-gpu-queue/1",
+  "campaign": "tier3_groupA_and_tier4_evolution",
+  "description": "Tier-3 Multi-Fidelity Active DMTA across all 6 frozen Group A protein families (tyk2, mcl1, thrombin, ptp1b, p38, pfkfb3), automatically followed by Tier-4 Multi-Level Physics-RSI (L0->L1/L2/L3) sequential checkpoint synthesis.",
+  "jobs": [
+    {
+      "job_id": "t3_groupA_tyk2",
+      "tier": "tier3",
+      "target": "tyk2",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_active_dmta.py --target tyk2 --out-dir /data3/zx/mol-lab-vnext/runs/tier3_groupA_v1/tyk2 --gpu {gpu} --md-ns 5.0 --max-md-ligands 10"
+    },
+    {
+      "job_id": "t3_groupA_mcl1",
+      "tier": "tier3",
+      "target": "mcl1",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_active_dmta.py --target mcl1 --out-dir /data3/zx/mol-lab-vnext/runs/tier3_groupA_v1/mcl1 --gpu {gpu} --md-ns 5.0 --max-md-ligands 10"
+    },
+    {
+      "job_id": "t3_groupA_thrombin",
+      "tier": "tier3",
+      "target": "thrombin",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_active_dmta.py --target thrombin --out-dir /data3/zx/mol-lab-vnext/runs/tier3_groupA_v1/thrombin --gpu {gpu} --md-ns 5.0 --max-md-ligands 10"
+    },
+    {
+      "job_id": "t3_groupA_ptp1b",
+      "tier": "tier3",
+      "target": "ptp1b",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_active_dmta.py --target ptp1b --out-dir /data3/zx/mol-lab-vnext/runs/tier3_groupA_v1/ptp1b --gpu {gpu} --md-ns 5.0 --max-md-ligands 10"
+    },
+    {
+      "job_id": "t3_groupA_p38",
+      "tier": "tier3",
+      "target": "p38",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_active_dmta.py --target p38 --out-dir /data3/zx/mol-lab-vnext/runs/tier3_groupA_v1/p38 --gpu {gpu} --md-ns 5.0 --max-md-ligands 10"
+    },
+    {
+      "job_id": "t3_groupA_pfkfb3",
+      "tier": "tier3",
+      "target": "pfkfb3",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_active_dmta.py --target pfkfb3 --out-dir /data3/zx/mol-lab-vnext/runs/tier3_groupA_v1/pfkfb3 --gpu {gpu} --md-ns 5.0 --max-md-ligands 10"
+    },
+    {
+      "job_id": "t4_physics_rsi_groupA_evolution",
+      "tier": "tier4",
+      "target": "groupA_sequential_L0_L3",
+      "gpus_needed": 0,
+      "depends_on": [
+        "t3_groupA_tyk2",
+        "t3_groupA_mcl1",
+        "t3_groupA_thrombin",
+        "t3_groupA_ptp1b",
+        "t3_groupA_p38",
+        "t3_groupA_pfkfb3"
+      ],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier4-physics-rsi/run_tier4_physics_rsi_pipeline.py --tier3-runs-dir /data3/zx/mol-lab-vnext/runs/tier3_groupA_v1 --out-dir /data3/zx/mol-lab-vnext/runs/tier4_physics_rsi_v1"
+    }
+  ]
+}

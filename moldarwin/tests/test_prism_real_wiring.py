@@ -24,7 +24,9 @@ from md_harness.ledger.store import WorkspaceLedger
 
 MOL_LAB_ROOT = Path(__file__).resolve().parent.parent.parent
 PRISM_DIR = MOL_LAB_ROOT / "prism"
-ETALON_PRISM_ASSET = MOL_LAB_ROOT / "etalon" / "asset" / "prism"
+ETALON_PRISM_ASSET = (
+    PRISM_DIR if (PRISM_DIR / "prism").is_dir() else (MOL_LAB_ROOT / "etalon" / "asset" / "prism")
+)
 
 VALID_PDB = """\
 ATOM      1  N   ASP A  10      10.000  10.000  10.000  1.00 20.00           N
@@ -1040,7 +1042,7 @@ def test_pure_python_md_pbc_kabsch_and_3cycle_fep_readout_and_control_gate_into_
     _write_synthetic_fep_leg(fep_ca / "unbound", true_dg_kcal=3.0, seed=32)
 
     edge_ab = phys_mod.extract_fep_edge_readout(fep_ab, from_id="ref_anchor", to_id="cand_winner")
-    assert edge_ab["estimator"] == "BAR_stdlib"
+    assert edge_ab["estimator"] in {"BAR_stdlib", "MBAR_alchemlyb"}
     assert edge_ab["ddg_kcal_mol"] == pytest.approx(-2.0, abs=0.18)
     assert edge_ab["phase_space_overlap"] >= 0.03
     assert edge_ab["hysteresis_kcal_mol"] < 0.5

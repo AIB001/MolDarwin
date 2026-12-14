@@ -64,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional EASE executor model profile name (e.g. deepseek-v4.1-flash-1017)",
     )
     p_init.add_argument("--target", type=Path, required=True, help="Target workspace directory")
+    p_init.add_argument("--transfer-bank", type=Path, help="Freeze admitted reviews and execution recipes from an offline bank")
     p_init.add_argument(
         "--codex-home",
         type=Path,
@@ -194,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 profile_name=args.profile,
                 target=args.target,
+                transfer_bank=args.transfer_bank,
                 pack_name=args.pack,
                 executor_model=args.executor_model,
                 codex_home=args.codex_home,

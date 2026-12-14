@@ -1481,6 +1481,7 @@ def screen_analog_funnel(
         "orthogonal_cluster_count": len(ordered_cluster_ids),
         "top_k": limit,
         "shortlist": selected,
+        "top_k_for_oracle": selected,
         "clusters": cluster_summaries,
         "arbiter_counterexamples": {
             "rejected_count": len(rejected),

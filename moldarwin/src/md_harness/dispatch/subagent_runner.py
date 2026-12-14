@@ -315,6 +315,10 @@ class SubagentTask:
     env: dict[str, str] = field(default_factory=dict)
     source_workspace: str | Path | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    workflow: dict[str, Any] | None = None
+    # Assigned only by the sequence runner after independent verification.
+    upstream_artifacts: tuple[str, ...] = ()
+    reject_empty_delivery: bool = False
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SubagentTask:
@@ -345,6 +349,7 @@ class SubagentTask:
             env={str(k): str(v) for k, v in (data.get("env") or {}).items()},
             source_workspace=data.get("source_workspace"),
             metadata=dict(data.get("metadata") or {}),
+            workflow=data.get("workflow"),
         )
 
 
@@ -479,7 +484,26 @@ class SubagentRunner:
         trace_path = run_dir / "trace.json"
         receipt_path = run_dir / "receipt.json"
 
-        workspace_dir.mkdir(parents=True, exist_ok=True)
+        execution = None
+        table = None
+        preparations = []
+        if task.workflow is not None:
+            from md_harness.bridges.review import digest
+            from md_harness.dispatch.recipes import prepare
+
+            if task.host != "script" or run_dir.parent != self.runs_dir:
+                raise ValueError("Recipes require a local script task with an isolated run ID")
+            execution = prepare(task.role, task.workflow, Path.cwd())
+            execution["reject_empty_delivery"] = task.reject_empty_delivery
+            contract = {k: execution[k] for k in ("base_require", "outputs", "native_report")}
+            table = task.workflow.get("prepare_table")
+            execution["invocation"] = digest([
+                task.command, task.extra_args, task.workflow.get("tools", {}),
+                task.env, task.timeout_s, task.gpu_count, task.gpu_pool, contract, table,
+                task.reject_empty_delivery,
+            ])
+
+        workspace_dir.mkdir(parents=True, exist_ok=execution is None)
         codex_home.mkdir(parents=True, exist_ok=True)
         claude_home.mkdir(parents=True, exist_ok=True)
         if task.profile_dir is not None:
@@ -545,6 +569,19 @@ class SubagentRunner:
 
             child_env = os.environ.copy()
             child_env.update(task.env)
+            if execution is not None:
+                child_env.pop("MD_PREPARED_TABLE", None)
+                child_env.pop("MD_TABLE_INPUT", None)
+            if table is not None:
+                from md_harness.dispatch.adaptation import prepare_table
+
+                folder = run_dir / "table"
+                selection = prepare_table(task.role, table, Path.cwd(), folder, task.upstream_artifacts)
+                execution["table"] = selection
+                execution["invocation"] = digest([execution["invocation"], selection])
+                child_env["MD_TABLE_INPUT"] = str(folder / "input.json")
+                if selection["mode"] != "fallback":
+                    child_env["MD_PREPARED_TABLE"] = str(folder / "prepared.json")
             child_env["MOLDARWIN_RUN_ID"] = run_id
             child_env["MOLDARWIN_ROLE"] = task.role
             child_env["MOLDARWIN_RUN_DIR"] = str(run_dir)
@@ -563,38 +600,67 @@ class SubagentRunner:
                 child_env["CUDA_VISIBLE_DEVICES"] = ",".join(leased_gpu_ids)
                 child_env["MOLDARWIN_GPU_IDS"] = ",".join(leased_gpu_ids)
 
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(workspace_dir),
-                env=child_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-            try:
-                stdout, stderr = proc.communicate(timeout=task.timeout_s)
-                exit_code = proc.returncode
-                status = "ok" if exit_code == 0 else "error"
-            except subprocess.TimeoutExpired as exc:
-                _terminate_process_group(proc)
-                raw_out = exc.stdout
-                raw_err = exc.stderr
-                stdout = (
-                    raw_out.decode("utf-8", errors="replace")
-                    if isinstance(raw_out, bytes)
-                    else (raw_out or "")
+            steps = execution["steps"] if execution else []
+            for step in [*steps, None]:
+                argv = task.workflow["tools"][step] if step else cmd
+                remaining = task.timeout_s
+                if steps or table is not None:
+                    remaining -= time.monotonic() - started_mono
+                    if remaining <= 0:
+                        status = "timeout"
+                        warnings.append("wall_time_timeout")
+                        break
+                if step and isinstance(argv, dict):
+                    from md_harness.dispatch.table_tools import run_tool
+
+                    fact = run_tool(task.role, step, argv, Path.cwd(), workspace_dir, task.upstream_artifacts)
+                    preparations.append({"tool": step, "ok": True, "exit_code": 0, "receipt": fact})
+                    continue
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=str(workspace_dir),
+                    env=child_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
                 )
-                stderr = (
-                    raw_err.decode("utf-8", errors="replace")
-                    if isinstance(raw_err, bytes)
-                    else (raw_err or "")
-                )
-                exit_code = -int(signal.SIGKILL)
-                status = "timeout"
-                error_detail = f"Subagent timed out after {task.timeout_s}s"
-                warnings.append("wall_time_timeout")
+                try:
+                    stdout, stderr = proc.communicate(timeout=remaining)
+                    exit_code = proc.returncode
+                    status = "ok" if exit_code == 0 else "error"
+                except subprocess.TimeoutExpired as exc:
+                    _terminate_process_group(proc)
+                    raw_out = exc.stdout
+                    raw_err = exc.stderr
+                    stdout = (
+                        raw_out.decode("utf-8", errors="replace")
+                        if isinstance(raw_out, bytes)
+                        else (raw_out or "")
+                    )
+                    stderr = (
+                        raw_err.decode("utf-8", errors="replace")
+                        if isinstance(raw_err, bytes)
+                        else (raw_err or "")
+                    )
+                    exit_code = -int(signal.SIGKILL)
+                    status = "timeout"
+                    error_detail = f"Subagent timed out after {task.timeout_s}s"
+                    warnings.append("wall_time_timeout")
+                if step is None:
+                    break
+                reply = _try_parse_json_stdout(stdout) or {}
+                success = (status == "ok" and reply.get("ok", True) is True
+                           and reply.get("status", "ok") == "ok")
+                preparations.append({"tool": step, "ok": success, "exit_code": exit_code})
+                stdout = ""
+                if not success:
+                    status = "timeout" if status == "timeout" else "error"
+                    error_detail = f"Preparation failed: {step}"
+                    warnings.append("preparation_failed")
+                    break
+                status, exit_code, stderr = "error", None, ""
         except GpuLeaseError as exc:
             status = "error"
             error_detail = f"{exc.code}: {exc.message}"
@@ -638,11 +704,6 @@ class SubagentRunner:
             "parsed_output": parsed_json,
             "metadata": task.metadata,
         }
-        trace_path.write_text(
-            json.dumps(trace_record, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-
         # Derive concise receipt fields from child structured JSON if provided.
         artifacts: list[Any] = []
         metrics: dict[str, Any] = {
@@ -654,7 +715,8 @@ class SubagentRunner:
 
         summary = ""
         if parsed_json is not None:
-            if parsed_json.get("status") in VALID_STATUSES and status != "timeout":
+            if (isinstance(parsed_json.get("status"), str)
+                    and parsed_json["status"] in VALID_STATUSES and status != "timeout"):
                 child_status = str(parsed_json["status"])
                 if exit_code == 0 or child_status in {"error", "partial", "timeout"}:
                     status = child_status
@@ -667,6 +729,36 @@ class SubagentRunner:
                     metrics[str(k)] = v
             if isinstance(parsed_json.get("warnings"), list):
                 warnings.extend(str(w) for w in parsed_json["warnings"])
+
+        if execution is not None:
+            from md_harness.verifier.execution import check_delivery
+
+            facts, errors, files, review = check_delivery(
+                execution, parsed_json, workspace_dir, Path.cwd(), table
+            )
+            trace_record["delivery"] = contract
+            if table is not None:
+                trace_record["prepare_table"] = table
+                metrics["table_mode"] = execution.get("table", {}).get("mode", "failed")
+            if review is not None:
+                trace_record["review"] = review
+            raw_ok = status == "ok" and exit_code == 0 and not errors
+            missing = sorted(set(execution["require"]) - set(facts))
+            execution.update(run=digest(run_id), raw_ok=raw_ok, seconds=duration_s, facts=facts,
+                             output=digest([stdout,files]), preparations=digest(preparations))
+            execution["sha256"] = digest(execution)
+            trace_record.update(execution=execution, preparations=preparations)
+            if errors or missing:
+                warnings.extend([*errors, *("missing_" + key for key in missing)])
+                if status == "ok":
+                    status = "error"
+            metrics.update(execution_sha256=execution["sha256"], rule=execution["rule"],
+                           steps=execution["steps"], exit_code=exit_code, duration_s=duration_s)
+            trace_record["status"] = status
+        trace_path.write_text(
+            json.dumps(trace_record, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
 
         if not summary:
             if error_detail:
@@ -856,6 +948,17 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--json", action="store_true", dest="json_output")
     run_p.add_argument("cmd", nargs=argparse.REMAINDER, help="Command tokens after '--'")
 
+    sequence = sub.add_parser("sequence", help="Route a bounded sequence using verified stage results")
+    sequence.add_argument("--spec", type=Path, required=True)
+    sequence.add_argument("--runs-dir", type=Path)
+    sequence.add_argument("--json", action="store_true", dest="json_output")
+
+    tool = sub.add_parser("tool", help="Apply an installed table transformation")
+    tool.add_argument("owner", choices=VALID_ROLES)
+    tool.add_argument("name")
+    tool.add_argument("input", type=Path)
+    tool.add_argument("--json", action="store_true", dest="json_output")
+
     batch_p = sub.add_parser("batch", help="Execute a batch JSON spec concurrently")
     batch_p.add_argument("--spec", type=Path, required=True, help="JSON batch task spec file")
     batch_p.add_argument(
@@ -894,9 +997,21 @@ def _parse_env(pairs: Sequence[str]) -> dict[str, str]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    runner = SubagentRunner(runs_dir=args.runs_dir)
-
     try:
+        if args.subcommand == "tool":
+            from md_harness.dispatch.table_tools import installed_tool, read_table, transform
+
+            program = installed_tool(args.owner, args.name, Path.cwd())
+            rows, fact = transform(args.owner, args.name, program, read_table(args.input))
+            print(json.dumps({"ok": True, "rows": rows, "receipt": fact}, indent=2 if args.json_output else None))
+            return 0
+        runner = SubagentRunner(runs_dir=args.runs_dir)
+        if args.subcommand == "sequence":
+            from md_harness.dispatch.sequence import run_sequence
+
+            result = run_sequence(json.loads(args.spec.read_text(encoding="utf-8")), runner)
+            print(json.dumps(result, indent=2 if args.json_output else None, sort_keys=True))
+            return 0 if result.get("ok") else 1
         if args.subcommand == "run":
             env_map = _parse_env(args.env)
             tasks: list[SubagentTask] = []

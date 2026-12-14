@@ -1,0 +1,60 @@
+{
+  "schema": "md-gpu-queue/1",
+  "description": "Tier-3 Closed-Cycle Alchemical RBFE FEP Triangles v2 (21 S-curve soft-core windows, invariant vanishing bond lengths, dt=0.0005 unconstrained-H stability, rcoulomb=rvdw=1.2 nm, 0.25 ns/win; 3 edges/target x 6 flagship targets = 18 real MBAR_alchemlyb edges across 4 Group A + 2 Blind Group B, ~6.5-8.5h across 6 PRO 6000 GPUs)",
+  "jobs": [
+    {
+      "job_id": "t3_rbfe_tyk2",
+      "tier": "tier3_rbfe",
+      "target": "tyk2",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "depends_on": [],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_rbfe_fep.py --target tyk2 --data-root /data3/zx/mol-lab-vault/datasets/plbenchmarks/data --out-dir /data3/zx/mol-lab-vault/runs/tier3_rbfe_21win_v2/tyk2 --gpu {gpu} --n-windows 21 --window-ns 0.25 --omp-threads 8"
+    },
+    {
+      "job_id": "t3_rbfe_mcl1",
+      "tier": "tier3_rbfe",
+      "target": "mcl1",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "depends_on": [],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_rbfe_fep.py --target mcl1 --data-root /data3/zx/mol-lab-vault/datasets/plbenchmarks/data --out-dir /data3/zx/mol-lab-vault/runs/tier3_rbfe_21win_v2/mcl1 --gpu {gpu} --n-windows 21 --window-ns 0.25 --omp-threads 8"
+    },
+    {
+      "job_id": "t3_rbfe_thrombin",
+      "tier": "tier3_rbfe",
+      "target": "thrombin",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "depends_on": [],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_rbfe_fep.py --target thrombin --data-root /data3/zx/mol-lab-vault/datasets/plbenchmarks/data --out-dir /data3/zx/mol-lab-vault/runs/tier3_rbfe_21win_v2/thrombin --gpu {gpu} --n-windows 21 --window-ns 0.25 --omp-threads 8"
+    },
+    {
+      "job_id": "t3_rbfe_p38",
+      "tier": "tier3_rbfe",
+      "target": "p38",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "depends_on": [],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_rbfe_fep.py --target p38 --data-root /data3/zx/mol-lab-vault/datasets/plbenchmarks/data --out-dir /data3/zx/mol-lab-vault/runs/tier3_rbfe_21win_v2/p38 --gpu {gpu} --n-windows 21 --window-ns 0.25 --omp-threads 8"
+    },
+    {
+      "job_id": "t3_rbfe_hif2a_blind",
+      "tier": "tier3_rbfe_blind",
+      "target": "hif2a",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "depends_on": [],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_rbfe_fep.py --target hif2a --data-root /data3/zx/mol-lab-vault/datasets/plbenchmarks/data --out-dir /data3/zx/mol-lab-vault/runs/tier3_rbfe_21win_v2/hif2a --gpu {gpu} --n-windows 21 --window-ns 0.25 --omp-threads 8"
+    },
+    {
+      "job_id": "t3_rbfe_shp2_blind",
+      "tier": "tier3_rbfe_blind",
+      "target": "shp2",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "depends_on": [],
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier3-physics-fep/run_tier3_rbfe_fep.py --target shp2 --data-root /data3/zx/mol-lab-vault/datasets/plbenchmarks/data --out-dir /data3/zx/mol-lab-vault/runs/tier3_rbfe_21win_v2/shp2 --gpu {gpu} --n-windows 21 --window-ns 0.25 --omp-threads 8"
+    }
+  ]
+}

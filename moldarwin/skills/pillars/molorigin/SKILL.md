@@ -32,3 +32,7 @@ Use `molorigin` commands (`collect`, `review-inhibitors`, `bundle`, `ligand-tabl
 
 - When handing a bundle downstream to MolCat, validate it via `md-bridge origin-to-cat`.
 - Return a compact `md-subagent-receipt/1` JSON (`<=3072` bytes UTF-8) listing artifact paths, SHA-256 digests, key counts, unresolved conflicts/caveats, and `trace_path`.
+
+## Optional handoff review
+
+Use the native audit from `molorigin audit-evidence ENTITY_ID RECORDS`. When review memory is mounted, attach `--review-report REPORT` to the outgoing bridge or run `md-bridge review molorigin REPORT --json` separately. Save the receipt in the workspace ledger with `--ledger-dir DIR`. Advice cannot override a failed control or verifier decision.

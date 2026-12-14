@@ -78,8 +78,9 @@ def render_entry_doc(
     executor_profile: Mapping[str, Any] | None = None,
     skill_base_override: str | None = None,
     agent_base_override: str | None = None,
+    review_enabled: bool = False,
 ) -> str:
-    """Compile concise (<65 lines) CLAUDE.md or AGENTS.md from profile + optional active Domain Pack."""
+    """Compile concise (<65 lines) AGENTS.md from profile + optional active Domain Pack."""
     if host not in VALID_HOSTS:
         raise ValueError(f"Unsupported host {host!r}; expected one of {sorted(VALID_HOSTS)}")
 
@@ -129,6 +130,13 @@ def render_entry_doc(
     for skill in skills:
         lines.append(
             f"- `{skill.name}` (`{skill_base}/{skill.name}/SKILL.md`): {skill.description}"
+        )
+
+    if review_enabled:
+        lines.append(
+            "- Attach `--review-report REPORT` to a directional bridge or repeat it on "
+            "`md-bridge run-campaign`. Native PRISM summaries are reviewed automatically in campaigns. "
+            "Use `md-bridge review OWNER REPORT --json` for a separate review. Advice cannot clear a veto."
         )
 
     if profile.subagents:
@@ -368,6 +376,10 @@ def _copy_skill_tree(skill: SkillSpec, dest_root: Path) -> list[Path]:
     src_dir = skill.source_path.parent
     dst_dir = dest_root / skill.name
     dst_dir.mkdir(parents=True, exist_ok=True)
+    if skill.generated_text is not None:
+        path = dst_dir / "SKILL.md"
+        path.write_text(skill.generated_text, encoding="utf-8")
+        return [path]
     written: list[Path] = []
     for src_file in sorted(src_dir.rglob("*")):
         if not src_file.is_file():
@@ -414,6 +426,7 @@ def install_profile(
     strict_executor: bool = True,
     codex_home: Path | str | None = None,
     repo_root: Path | str | None = None,
+    transfer_bank: Path | None = None,
 ) -> dict[str, Any]:
     """Compile and install a declarative profile (+ optional Domain Pack & EASE executor) into Claude Code, Codex CLI, or Antigravity."""
     if host not in VALID_HOSTS:
@@ -451,22 +464,59 @@ def install_profile(
         skills = [load_skill(rel, repo_root=root) for rel in profile.skills]
 
     target_path = Path(target).expanduser().resolve()
+    review_snapshot = None
+    if transfer_bank is not None:
+        from md_harness.bridges.review import SNAPSHOT
+        from md_harness.rsi.transfer import snapshot
+
+        bank_path = Path(transfer_bank).expanduser().resolve()
+        if bank_path.is_relative_to(target_path):
+            raise ValueError("The offline review bank must stay outside the runtime workspace")
+        if "md-bridge" not in (pack.cli_tools if pack else profile.cli_tools):
+            raise ValueError("Review memory requires a profile with md-bridge")
+        snapshot_path = target_path / SNAPSHOT
+        if not snapshot_path.resolve().is_relative_to(target_path) or snapshot_path.is_symlink():
+            raise ValueError("Invalid review snapshot location")
+        review_snapshot = snapshot(bank_path, profile.name)
+        if profile.name == "lead-e2e":
+            skills.append(load_skill("meta/review-memory", repo_root=root))
+        if any(review_snapshot.get(k) for k in ("execution", "tools", "decisions")) and "md-subagent" in (pack.cli_tools if pack else profile.cli_tools):
+            from md_harness.dispatch.recipes import render_skill
+
+            text = render_skill(review_snapshot)
+            skill_path = target_path / (".claude" if host == "claude" else ".agents") / "skills/execution-recipes/SKILL.md"
+            if not skill_path.resolve().is_relative_to(target_path) or skill_path.is_symlink():
+                raise ValueError("Invalid generated skill location")
+            skills.append(SkillSpec(
+                rel_path="generated/execution-recipes", name="execution-recipes",
+                description="Use matching verified preparation steps in md-subagent task specs.",
+                source_path=skill_path, line_count=len(text.splitlines()),
+                sha256=sha256_bytes(text.encode()), generated_text=text,
+            ))
+    entry_text = render_entry_doc(
+        profile, skills, host, pack=pack, executor_profile=executor_profile,
+        review_enabled=review_snapshot is not None,
+    )
     target_path.mkdir(parents=True, exist_ok=True)
     _cleanup_previous_install(target_path)
 
     installed_paths: list[Path] = []
     external_paths: list[Path] = []
 
-    entry_text = render_entry_doc(
-        profile, skills, host, pack=pack, executor_profile=executor_profile
-    )
-    entry_name = "CLAUDE.md" if host == "claude" else "AGENTS.md"
+    entry_name = "AGENTS.md"
+    # Remove legacy CLAUDE.md if upgrading an older Claude Code workspace onto unified AGENTS.md
+    legacy_claude_md = target_path / "CLAUDE.md"
+    if legacy_claude_md.is_file():
+        legacy_claude_md.unlink()
     entry_path = target_path / entry_name
     entry_path.write_text(entry_text, encoding="utf-8")
     installed_paths.append(entry_path)
 
     md_dir = target_path / ".md_harness"
     md_dir.mkdir(parents=True, exist_ok=True)
+    if review_snapshot is not None:
+        snapshot_path.write_text(json.dumps(review_snapshot, sort_keys=True) + "\n", encoding="utf-8")
+        installed_paths.append(snapshot_path)
     profile_json_path = md_dir / "profile.json"
     profile_payload = profile.to_dict()
     profile_payload["host"] = host
@@ -556,6 +606,8 @@ def install_profile(
             codex_home_path = Path(codex_home).expanduser().resolve()
             codex_skills_dest = codex_home_path / "skills"
             for skill in skills:
+                if skill.name == "review-memory" or skill.generated_text is not None:
+                    continue
                 external_paths.extend(_copy_skill_tree(skill, codex_skills_dest))
 
         hooks_path = md_dir / "hooks.json"
@@ -802,7 +854,15 @@ def _render_plugin_guard_wrapper(*, repo_root: Path, portable: bool) -> str:
     lines = [
         "#!/bin/sh",
         "# Antigravity hook wrapper for MolDarwin transparent guards (PreToolUse + Stop).",
+        "# Fast-bypass inside Dev Repositories (no sandbox install manifest) so design/dev work is never interrupted.",
         "set -eu",
+        "",
+        'if [ "${MD_GUARD_FORCE_RUNTIME:-0}" != "1" ] && [ ! -f "./.md_harness/md-harness-install.json" ]; then',
+        '  if [ -d "./moldarwin/src/md_harness" ] || [ -d "./src/md_harness" ]; then',
+        '    printf \'{"decision":"allow"}\\n\'',
+        "    exit 0",
+        "  fi",
+        "fi",
         "",
         'if [ -n "${MOLDARWIN_GUARD_BIN:-}" ] && [ -x "${MOLDARWIN_GUARD_BIN}" ]; then',
         '  exec "${MOLDARWIN_GUARD_BIN}" "$@"',

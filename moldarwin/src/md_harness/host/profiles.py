@@ -49,6 +49,7 @@ class SkillSpec:
     source_path: Path
     line_count: int
     sha256: str
+    generated_text: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -38,6 +38,8 @@ from md_harness.bridges.cli import main as bridge_cli_main
 from md_harness.evo.cli import main as evo_cli_main
 from md_harness.guards.cli import main as guard_cli_main
 from md_harness.guards.oracle_proxy import forward_unix_rpc, serve_unix_proxy
+from md_harness.host.installer import install_profile
+from md_harness.host.packs import route_domain_pack
 from md_harness.host.profiles import find_repo_root
 from md_harness.instruments.chem import main as chem_cli_main
 from md_harness.instruments.complex import main as complex_cli_main
@@ -45,14 +47,10 @@ from md_harness.ledger.store import WorkspaceLedger
 from md_harness.rsi.casebook import verify_casebook_chain
 from md_harness.rsi.cli import main as rsi_cli_main
 from md_harness.verifier.cli import main as verifier_cli_main
+from md_harness.verifier.gsr import compile_gsr_graph
 
 REPO_ROOT = find_repo_root()
 MOL_LAB_ROOT = REPO_ROOT.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from adapters.smdd.setup_task import setup_smdd_task  # noqa: E402
-
 HAS_RDKIT = importlib.util.find_spec("rdkit") is not None
 
 
@@ -124,61 +122,97 @@ def test_loop1_hotpath_gso_ease_proxy_ledger_stop_arbiter_and_sauron(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Prove the full Loop-1 single-task hot path executes end-to-end with zero manual glue."""
+    """Prove the full Loop-1 single-task hot path executes end-to-end with pure MolDarwin core."""
     # 1. OOD Span Respect check: an excluded modality (PROTAC) backs off cleanly to pack_id=None
-    ood_brief = tmp_path / "ood_brief.txt"
-    ood_brief.write_text(
-        "Design a PROTAC degrader given complex.pdb and reference.sdf. "
-        "Optimize the following properties: cyp3a4: decrease by at least 0.1 from baseline 0.68. "
-        "Output a single SMILES string to `solution.smi`.\n",
-        encoding="utf-8",
-    )
-    ood_ws = tmp_path / "ood_ws"
-    ood_res = setup_smdd_task(
-        target=ood_ws,
-        brief_path=ood_brief,
-        host="codex",
+    ood_route = route_domain_pack(
+        input_files=["complex.pdb", "reference.sdf"],
+        brief_text=(
+            "Design a PROTAC degrader given complex.pdb and reference.sdf. "
+            "Optimize the following properties: cyp3a4: decrease by at least 0.1 from baseline 0.68. "
+            "Output a single SMILES string to `solution.smi`."
+        ),
+        deliverable="solution.smi",
         repo_root=REPO_ROOT,
-        task_id="smdd_004_OOD_0",
-        executor_model="deepseek-v4.1-flash-1017",
     )
-    assert ood_res["pack_id"] is None
-    assert ood_res["route_info"]["route_status"] == "OOD_UNSPANNED"
+    assert ood_route["pack_id"] is None
+    assert ood_route["route_status"] == "OOD_UNSPANNED"
 
-    # 2. Spanned lead-optimization task: pre-compiles GSR eval_graph.json + GSO task_contract.json
-    #    + seals WorkspaceLedger evaluation_contract + compiles EASE executor steering into AGENTS.md.
-    brief = tmp_path / "task_description.txt"
-    brief.write_text(
-        "You are given a co-folded protein-ligand complex (complex.pdb) and a reference ligand "
-        "(reference.sdf). Modify the reference ligand to optimize the following properties:\n"
-        "- cyp3a4: decrease by at least 0.1 from baseline 0.6800\n"
-        "While holding these properties approximately constant:\n"
-        "- herg: keep within 0.1 of baseline (0.5000)\n"
-        "The output molecule must satisfy ALL of the following hard constraints:\n"
-        "- Molecular weight: < 500 Da\n"
-        "- Tanimoto similarity to reference: >= 0.7\n"
-        "Output a single SMILES string to a file titled `solution.smi`.\n",
-        encoding="utf-8",
+    # 2. Spanned lead-optimization task: compile profile + active pack + EASE executor steering,
+    #    seal GSO task_contract + GSR eval_graph + scorecard_rules directly in pure core.
+    route_res = route_domain_pack(
+        input_files=["complex.pdb", "reference.sdf"],
+        brief_text=(
+            "You are given a co-folded protein-ligand complex (complex.pdb) and a reference ligand "
+            "(reference.sdf). Modify the reference ligand to optimize the following properties:\n"
+            "- cyp3a4: decrease by at least 0.1 from baseline 0.6800\n"
+            "While holding these properties approximately constant:\n"
+            "- herg: keep within 0.1 of baseline (0.5000)\n"
+            "The output molecule must satisfy ALL of the following hard constraints:\n"
+            "- Molecular weight: < 500 Da\n"
+            "- Tanimoto similarity to reference: >= 0.7\n"
+            "Output a single SMILES string to a file titled `solution.smi`.\n"
+        ),
+        deliverable="solution.smi",
+        repo_root=REPO_ROOT,
     )
+    assert route_res["pack_id"] == "pack-lead-optimization"
+
     ws = tmp_path / "ws"
     (ws / "complex.pdb").parent.mkdir(parents=True, exist_ok=True)
     (ws / "complex.pdb").write_text(_make_minimal_pdb(), encoding="utf-8")
 
-    setup_res = setup_smdd_task(
-        target=ws,
-        brief_path=brief,
-        host="codex",
-        repo_root=REPO_ROOT,
-        task_id="smdd_004_TEST_0",
+    install_profile(
+        "codex",
+        "lead-smdd",
+        ws,
+        pack_name=route_res["pack_id"],
         executor_model="deepseek-v4.1-flash-1017",
+        repo_root=REPO_ROOT,
     )
-    assert setup_res["pack_id"] == "pack-lead-optimization"
     agents_md = (ws / "AGENTS.md").read_text(encoding="utf-8")
     assert len(agents_md.splitlines()) < 50
     assert "Executor Steering" in agents_md
     assert "deepseek-v4.1-flash-1017" in agents_md
 
+    scorecard_rules = {
+        "schema": "md-scorecard-rules/1",
+        "optimize": [{"metric": "cyp3a4", "direction": "decrease", "target": 0.58, "op": "<="}],
+        "hold": [{"metric": "herg", "min": 0.40, "max": 0.60}],
+        "hard": [
+            {"metric": "mw", "op": "<", "target": 500.0},
+            {"metric": "tanimoto_similarity", "op": ">=", "target": 0.70},
+        ],
+    }
+    (ws / ".md_harness" / "scorecard_rules.json").write_text(
+        json.dumps(scorecard_rules, indent=2) + "\n", encoding="utf-8"
+    )
+    gsr_graph = compile_gsr_graph(
+        {
+            "rubric_id": "lead_opt_e2e",
+            "nodes": [
+                {"id": "cyp3a4_gate", "kind": "VETO_GATE", "metric": "cyp3a4", "op": "<=", "threshold": 0.58},
+                {"id": "herg_low", "kind": "VETO_GATE", "metric": "herg", "op": ">=", "threshold": 0.40},
+                {"id": "herg_high", "kind": "VETO_GATE", "metric": "herg", "op": "<=", "threshold": 0.60},
+                {"id": "mw_gate", "kind": "VETO_GATE", "metric": "mw", "op": "<", "threshold": 500.0},
+                {"id": "sim_gate", "kind": "VETO_GATE", "metric": "tanimoto_similarity", "op": ">=", "threshold": 0.70},
+            ],
+        }
+    )
+    (ws / ".md_harness" / "eval_graph.json").write_text(
+        json.dumps(gsr_graph, indent=2) + "\n", encoding="utf-8"
+    )
+    task_contract = {
+        "schema": "md-gso-task-contract/1",
+        "task_id": "lead_opt_TEST_0",
+        "deliverable": {"file_path": "solution.smi"},
+        "eval_graph_path": ".md_harness/eval_graph.json",
+    }
+    (ws / ".md_harness" / "task_contract.json").write_text(
+        json.dumps(task_contract, indent=2) + "\n", encoding="utf-8"
+    )
+
     ledger = WorkspaceLedger.for_workspace(ws)
+    ledger.set_evaluation_contract(task_contract)
     sealed = ledger.get_evaluation_contract()
     assert sealed is not None
     assert sealed["contract"]["schema"] == "md-gso-task-contract/1"

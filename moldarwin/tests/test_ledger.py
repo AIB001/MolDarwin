@@ -212,8 +212,8 @@ def test_receipt_schema_and_3072_byte_utf8_enforcement(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="3072"):
         ledger.record_receipt(oversized)
 
-    # Multi-byte UTF-8 receipt (1100 Chinese chars = 3300 UTF-8 bytes) rejected even though len(str) < 3072.
-    utf8_oversized = dict(valid, summary="药" * 1100)
+    # Multi-byte UTF-8 receipt (1600 2-byte chars = 3200 UTF-8 bytes) rejected even though len(str) < 3072.
+    utf8_oversized = dict(valid, summary="μ" * 1600)
     with pytest.raises(ValueError, match="3072"):
         SubagentReceipt.from_dict(utf8_oversized)
 

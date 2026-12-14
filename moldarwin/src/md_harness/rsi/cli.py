@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from md_harness.bridges.review import OWNERS
 from md_harness.rsi.casebook import (
     CASEBOOK_SCHEMA,
     query_casebook,
@@ -137,6 +138,45 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", dest="json_global", help="Emit JSON output")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    for stream, help_text in (
+        ("transfer", "Manage offline review memory for native pillar reports"),
+        ("execution", "Distill verified task traces into executable recipes"),
+        ("decision", "Learn and validate relative quality gains from scored sequence decisions"),
+        ("tool", "Synthesize and validate reusable table transformations"),
+    ):
+        group = subparsers.add_parser(stream, help=help_text)
+        actions = group.add_subparsers(dest="action", required=True)
+        verbs = ("propose", "validate", "feedback", "history", "rollback")
+        if stream == "tool":
+            verbs = ("observe", *verbs)
+        if stream == "decision":
+            verbs = ("transfer", *verbs)
+        for action in verbs:
+            cmd = actions.add_parser(action)
+            cmd.add_argument("--owner", choices=OWNERS, required=True)
+            cmd.add_argument("--bank", type=Path, required=True)
+            if action in ("propose", "validate", "feedback", "observe"):
+                if stream == "decision":
+                    cmd.add_argument("--panels", type=Path, required=True,
+                                     help="Verified panels of measured actions and quality scores")
+                elif stream == "tool":
+                    cmd.add_argument("--examples", "--episodes", type=Path, required=True,
+                                     help="Verified table pairs or a local episode export")
+                elif stream == "execution":
+                    cmd.add_argument("--pairs", "--episodes", type=Path, required=True,
+                                     help="Labeled pairs or an episode export")
+                else:
+                    cmd.add_argument("--reviews", type=Path, required=True, help="Verified reviews")
+            if stream == "execution" and action == "propose":
+                cmd.add_argument("--max-cost-ratio", type=float, help="Freeze a wall-time ratio ceiling")
+            if action == "transfer":
+                cmd.add_argument("--objective", required=True, help="Destination objective for shadow evaluation")
+            if action in ("validate", "rollback", "transfer"):
+                cmd.add_argument("--id", required=True, help="Proposal or active admission ID")
+            if stream == "tool" and action == "feedback":
+                cmd.add_argument("--id", required=True, help="Installed tool name")
+            cmd.add_argument("--json", action="store_true")
 
     p_sum = subparsers.add_parser("summarize-episodes", help="Summarize frozen md-episode/1 bundles")
     p_sum.add_argument("paths", nargs="+", type=Path, help="Episode JSON/JSONL files or directories")
@@ -277,6 +317,44 @@ def main(argv: list[str] | None = None) -> int:
     as_json = bool(getattr(args, "json", False) or args.json_global)
 
     try:
+        if args.command in ("execution", "transfer", "tool", "decision"):
+            from md_harness.rsi import transfer
+
+            if args.command == "decision":
+                from md_harness.rsi import decisions
+
+                rows = json.loads(args.panels.read_text(encoding="utf-8")) if hasattr(args, "panels") else None
+                result = decisions.manage(args.bank, args.owner, args.action, rows, getattr(args, "id", None),
+                                          objective=getattr(args, "objective", None))
+            elif args.command == "tool":
+                from md_harness.rsi import table_tools
+
+                rows = table_tools.load_examples(args.examples) if hasattr(args, "examples") else None
+                result = table_tools.manage(args.bank, args.owner, args.action, rows, getattr(args, "id", None))
+            elif args.command == "execution":
+                from md_harness.rsi.execution import load_pairs, manage
+
+                pairs = load_pairs(args.pairs) if hasattr(args, "pairs") else None
+                result = manage(
+                    args.bank, args.owner, args.action, pairs,
+                    getattr(args, "id", None), getattr(args, "max_cost_ratio", None),
+                )
+            elif args.action in ("propose", "validate", "feedback"):
+                rows = json.loads(args.reviews.read_text(encoding="utf-8"))
+                if args.action == "propose":
+                    result = transfer.propose(args.bank, args.owner, rows)
+                elif args.action == "feedback":
+                    result = transfer.feedback(args.bank, args.owner, rows)
+                else:
+                    result = transfer.validate(args.bank, args.owner, args.id, rows)
+            elif args.action == "rollback":
+                result = transfer.rollback(args.bank, args.owner, args.id)
+            else:
+                result = {"events": transfer.history(args.bank, args.owner)}
+            accepted = result.get("action") not in ("reject", "defer")
+            print(json.dumps({"ok": accepted, **result}, indent=2 if as_json else None, sort_keys=True))
+            return 0 if accepted else 1
+
         if args.command == "summarize-episodes":
             episodes = load_episodes(args.paths)
             summary = summarize_episodes(episodes)
@@ -620,7 +698,7 @@ def main(argv: list[str] | None = None) -> int:
                 lines.append(f"  error: {error}")
             _emit(payload, as_json, lines)
             return 0 if chain["valid"] else 1
-    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
         err_payload = {"ok": False, "error": str(exc)}
         if as_json:
             print(json.dumps(err_payload, indent=2, sort_keys=True))

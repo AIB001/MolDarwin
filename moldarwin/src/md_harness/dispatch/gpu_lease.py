@@ -90,6 +90,8 @@ class GpuLease:
     acquired_utc: str
     expires_utc: str | None = None
     dry_run: bool = False
+    slot_index: int = 0
+    workload: str = "generic"
 
     @property
     def cuda_visible_devices(self) -> str:
@@ -115,6 +117,8 @@ class GpuLease:
             acquired_utc=str(data.get("acquired_utc", "")),
             expires_utc=str(data["expires_utc"]) if data.get("expires_utc") else None,
             dry_run=bool(data.get("dry_run", False)),
+            slot_index=int(data.get("slot_index", 0) or 0),
+            workload=str(data.get("workload", "generic") or "generic"),
         )
 
 
@@ -139,24 +143,48 @@ def parse_gpu_pool(pool_spec: str) -> tuple[list[str], bool]:
     return gpu_ids, len(gpu_ids) == 0
 
 
+def _is_blackwell_gpu(name: str, compute_cap: str | None = None) -> bool:
+    """Detect NVIDIA Blackwell (sm_120 / RTX PRO 6000 / RTX 50-series / B100 / B200)."""
+    if compute_cap:
+        try:
+            major = int(str(compute_cap).strip().split(".")[0])
+            if major >= 12:
+                return True
+        except (ValueError, IndexError):
+            pass
+    upper = str(name or "").upper()
+    return any(tok in upper for tok in ("BLACKWELL", "RTX PRO 6000", "RTX 50", "B100", "B200", "GB200"))
+
+
 def _probe_nvidia_smi(timeout_s: float = 5.0) -> list[dict[str, Any]]:
-    """Query local NVIDIA GPUs via nvidia-smi if available."""
-    try:
-        proc = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,name,memory.total,memory.free",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+    """Query local NVIDIA GPUs via nvidia-smi (with rich telemetry + compute capability)."""
+    queries = (
+        "index,name,memory.total,memory.free,memory.used,utilization.gpu,compute_cap",
+        "index,name,memory.total,memory.free",
+    )
+    proc = None
+    used_rich = False
+    for idx, q in enumerate(queries):
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    f"--query-gpu={q}",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            return []
+        if proc.returncode == 0 and proc.stdout.strip():
+            used_rich = idx == 0
+            break
+    if proc is None or proc.returncode != 0:
         return []
-    if proc.returncode != 0:
-        return []
+
     gpus: list[dict[str, Any]] = []
     for line in proc.stdout.splitlines():
         parts = [part.strip() for part in line.split(",")]
@@ -173,8 +201,222 @@ def _probe_nvidia_smi(timeout_s: float = 5.0) -> list[dict[str, Any]]:
                 entry["memory_free_mib"] = int(float(parts[3]))
             except ValueError:
                 entry["memory_free_mib"] = parts[3]
+        if used_rich and len(parts) >= 5:
+            try:
+                entry["memory_used_mib"] = int(float(parts[4]))
+            except ValueError:
+                pass
+        if used_rich and len(parts) >= 6:
+            try:
+                entry["utilization_gpu_pct"] = int(float(parts[5]))
+            except ValueError:
+                pass
+        if used_rich and len(parts) >= 7:
+            entry["compute_cap"] = parts[6]
+        entry["is_blackwell"] = _is_blackwell_gpu(entry["name"], entry.get("compute_cap"))
         gpus.append(entry)
     return gpus
+
+
+GPU_EXECUTION_PLAN_SCHEMA = "md-gpu-execution-plan/1"
+
+
+def detect_physical_cpu_cores(logical_override: int | None = None) -> tuple[int, int, str]:
+    """Detect ``(physical_cores, logical_cores, source)`` to prevent OpenMP hyperthread spin-wait.
+
+    On multi-GPU Linux servers with SMT/hyperthreading (e.g. 48 physical / 96 logical CPUs),
+    allocating OpenMP threads against ``os.cpu_count()`` causes severe spin-wait livelock.
+    """
+    logical = int(logical_override or os.cpu_count() or 8)
+    if logical_override is not None:
+        # Caller supplied a synthetic logical CPU budget for deterministic planning/tests.
+        est_phys = max(2, logical // 2) if logical >= 16 else max(1, logical)
+        return est_phys, logical, "override_estimated"
+
+    # 1. Linux sysfs CPU topology (exact physical sockets x physical cores)
+    sys_cpu = Path("/sys/devices/system/cpu")
+    if sys_cpu.is_dir():
+        pairs: set[tuple[str, str]] = set()
+        for cpu_dir in sys_cpu.glob("cpu[0-9]*"):
+            topo = cpu_dir / "topology"
+            core_f = topo / "core_id"
+            pkg_f = topo / "physical_package_id"
+            if core_f.is_file() and pkg_f.is_file():
+                try:
+                    pairs.add((pkg_f.read_text(encoding="utf-8").strip(), core_f.read_text(encoding="utf-8").strip()))
+                except OSError:
+                    continue
+        if pairs:
+            return len(pairs), logical, "linux_sysfs_topology"
+
+    # 2. macOS sysctl hw.physicalcpu
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.physicalcpu"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip().isdigit():
+                phys = int(proc.stdout.strip())
+                if phys > 0:
+                    return phys, logical, "macos_sysctl"
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            pass
+
+    # 3. Safe fallback: assume 2-way SMT on high-core hosts
+    est_phys = max(2, logical // 2) if logical >= 16 else max(1, logical)
+    return est_phys, logical, "smt_heuristic_fallback"
+
+
+def compute_execution_plan(
+    *,
+    workload: str = "md",
+    n_tasks: int = 1,
+    pool_override: str | None = None,
+    cpu_count_override: int | None = None,
+    physical_cores_override: int | None = None,
+    max_util_pct: int = 85,
+) -> dict[str, Any]:
+    """Autonomously compute hardware-adapted GPU packing, OMP threads & GROMACS/docking flags.
+
+    Eliminates manual per-experiment GPU tuning: MolDarwin inspects live GPU VRAM, utilization,
+    Blackwell sm_120 compute capability, and TRUE physical CPU cores (guarding against SMT
+    OpenMP spin-wait livelock) to choose safe multi-slot packing, leg scheduling, and flags.
+    """
+    wl = str(workload or "md").strip().lower()
+    if wl not in {"md", "fep", "docking", "generic"}:
+        raise GpuLeaseError("INVALID_WORKLOAD", f"Unsupported workload {workload!r}; use md|fep|docking|generic")
+
+    probe = probe_gpus(pool_override)
+    gpus = list(probe.get("gpus") or [])
+    gpu_ids = list(probe.get("gpu_ids") or [])
+    det_phys, logical_cores, cpu_topo_source = detect_physical_cpu_cores(cpu_count_override)
+    physical_cores = int(physical_cores_override) if physical_cores_override is not None else det_phys
+    if physical_cores_override is not None:
+        cpu_topo_source = "arg:physical_cores_override"
+    cpu_count = logical_cores
+    blackwell = any(bool(g.get("is_blackwell")) for g in gpus)
+
+    # Filter available GPUs respecting live co-tenant utilization (keep all if synthetic/configured pool)
+    eligible_gpus: list[dict[str, Any]] = []
+    for g in gpus:
+        util = g.get("utilization_gpu_pct")
+        if isinstance(util, int) and util > max_util_pct:
+            continue
+        eligible_gpus.append(g)
+    if not eligible_gpus and gpus:
+        eligible_gpus = list(gpus)
+    eligible_gpus.sort(
+        key=lambda g: (
+            int(g.get("utilization_gpu_pct", 0) or 0),
+            -int(g.get("memory_free_mib", 0) or 0),
+            str(g.get("id", "")),
+        )
+    )
+
+    n_gpu = len(eligible_gpus)
+    min_free_mib = min((int(g.get("memory_free_mib", 0) or 0) for g in eligible_gpus), default=0)
+    min_total_mib = min((int(g.get("memory_total_mib", 0) or 0) for g in eligible_gpus), default=0)
+    eff_vram_mib = min_free_mib or min_total_mib
+
+    # Reserve a small OS/driver headroom on high-core servers before allocating OpenMP threads.
+    usable_phys = max(1, physical_cores - (4 if physical_cores >= 24 else 0))
+    fep_legs_mode = "sequential_legs"
+
+    if n_gpu == 0:
+        slots_per_gpu = 0
+        max_concurrent = max(1, min(int(n_tasks), max(1, usable_phys // 4)))
+        omp_threads = max(1, usable_phys // max_concurrent)
+        cpu_prep_workers = max(1, usable_phys // 2)
+    elif wl == "md":
+        # Explicit-solvent MD uses GPU-resident `-nb gpu -bonded gpu -pme gpu -update gpu`,
+        # so CPU load is light and SMT threads safely sustain 2 concurrent slots per >=32 GB GPU.
+        can_pack_2 = (eff_vram_mib >= 32000 or (eff_vram_mib == 0 and logical_cores >= n_gpu * 12)) and (
+            logical_cores >= n_gpu * 12
+        )
+        slots_per_gpu = 2 if (can_pack_2 and eff_vram_mib >= 32000) else 1
+        max_concurrent = min(max(1, int(n_tasks)), n_gpu * slots_per_gpu)
+        omp_threads = max(4, min(8, logical_cores // max(1, n_gpu * slots_per_gpu)))
+        cpu_prep_workers = max(2, min(16, logical_cores // 4))
+    elif wl == "fep":
+        # Guard strictly against OpenMP spin-wait livelock across ALL GPUs on the server:
+        # size per-GPU OMP threads against total `n_gpu` so concurrent full-node usage never
+        # oversubscribes physical cores (`n_gpu * omp_threads <= usable_phys`).
+        slots_per_gpu = 1
+        max_concurrent = min(max(1, int(n_tasks)), n_gpu)
+        if n_gpu < 4 and (2 * n_gpu * 4) <= usable_phys:
+            fep_legs_mode = "parallel_legs"
+            omp_threads = max(4, min(8, usable_phys // (2 * max(1, n_gpu))))
+        else:
+            fep_legs_mode = "sequential_legs"
+            omp_threads = max(2, min(8, usable_phys // max(1, n_gpu)))
+        cpu_prep_workers = max(2, min(8, usable_phys // 4))
+    elif wl == "docking":
+        slots_per_gpu = 1
+        max_concurrent = min(max(1, int(n_tasks)), n_gpu)
+        omp_threads = max(2, min(8, usable_phys // max(1, n_gpu)))
+        cpu_prep_workers = max(4, min(16, usable_phys // max(1, max_concurrent)))
+    else:
+        slots_per_gpu = 1
+        max_concurrent = min(max(1, int(n_tasks)), n_gpu)
+        omp_threads = max(2, min(8, usable_phys // max(1, n_gpu)))
+        cpu_prep_workers = max(2, min(8, usable_phys // 4))
+
+    total_omp_allocated = max_concurrent * omp_threads * (2 if (wl == "fep" and fep_legs_mode == "parallel_legs") else 1)
+
+    gromacs_md_flags = "-nb gpu -bonded gpu -pme gpu -update gpu -pin off"
+    # On Blackwell sm_120 (and all GPUs with GROMACS 2026.1 perturbed topologies),
+    # offloading perturbed bonded/update to CPU while keeping NB+PME on GPU delivers
+    # ~95-300 ns/day with zero CUDA #700/#717 errors once coupled soft-core lambdas are set.
+    gromacs_fep_bound_flags = "-nb gpu -bonded cpu -pme gpu -update cpu -pin off"
+    gromacs_fep_unbound_flags = "-nb gpu -bonded cpu -pme gpu -update cpu -pin off"
+
+    slot_assignments: list[dict[str, Any]] = []
+    if n_gpu > 0:
+        for s_idx in range(slots_per_gpu):
+            for g in eligible_gpus:
+                if len(slot_assignments) >= max_concurrent:
+                    break
+                slot_assignments.append(
+                    {
+                        "gpu_id": str(g["id"]),
+                        "slot_index": s_idx,
+                        "omp_threads": omp_threads,
+                    }
+                )
+
+    return {
+        "ok": True,
+        "schema": GPU_EXECUTION_PLAN_SCHEMA,
+        "workload": wl,
+        "n_tasks": int(n_tasks),
+        "source": probe["source"],
+        "dry_run_mode": probe["dry_run_mode"],
+        "gpu_count": n_gpu,
+        "gpu_ids": [str(g["id"]) for g in eligible_gpus],
+        "cpu_count": cpu_count,
+        "logical_cores": logical_cores,
+        "physical_cores": physical_cores,
+        "cpu_topology_source": cpu_topo_source,
+        "total_omp_threads_allocated": total_omp_allocated,
+        "cpu_oversubscription_guarded": total_omp_allocated <= physical_cores,
+        "blackwell_detected": blackwell,
+        "slots_per_gpu": slots_per_gpu,
+        "max_concurrent_jobs": max_concurrent,
+        "omp_threads_per_job": omp_threads,
+        "cpu_prep_workers": cpu_prep_workers,
+        "fep_legs_mode": fep_legs_mode if wl == "fep" else None,
+        "fep_parallel_unbound_on_cpu": wl == "fep" and fep_legs_mode == "parallel_legs",
+        "fep_sequential_legs_recommended": wl == "fep" and fep_legs_mode == "sequential_legs",
+        "docking_batched_sdf_required": wl == "docking",
+        "gromacs_md_flags": gromacs_md_flags,
+        "gromacs_fep_bound_flags": gromacs_fep_bound_flags,
+        "gromacs_fep_unbound_flags": gromacs_fep_unbound_flags,
+        "slot_assignments": slot_assignments,
+    }
 
 
 def probe_gpus(pool_override: str | None = None) -> dict[str, Any]:
@@ -328,8 +570,10 @@ class GpuLeaseManager:
         dry_run: bool = False,
         wait_seconds: float = 0.0,
         poll_interval: float = 0.05,
+        slots_per_gpu: int | str = 1,
+        workload: str = "generic",
     ) -> dict[str, Any]:
-        """Atomically lease ``count`` GPU slots (or return a dry-run lease)."""
+        """Atomically lease ``count`` GPU slot(s) with optional multi-slot packing (``slots_per_gpu``)."""
         if count < 0:
             raise GpuLeaseError("INVALID_GPU_COUNT", f"count must be >= 0, got {count}")
         if ttl_seconds is not None and ttl_seconds <= 0:
@@ -337,6 +581,12 @@ class GpuLeaseManager:
         owner_pid = os.getpid() if pid is None else int(pid)
         if owner_pid <= 0:
             raise GpuLeaseError("INVALID_PID", f"pid must be > 0, got {owner_pid}")
+
+        if isinstance(slots_per_gpu, str) and slots_per_gpu.strip().lower() == "auto":
+            plan = compute_execution_plan(workload=workload, n_tasks=max(1, count), pool_override=self.pool)
+            eff_slots = max(1, int(plan["slots_per_gpu"]))
+        else:
+            eff_slots = max(1, int(slots_per_gpu))
 
         now = utc_now()
         expires = utc_iso(now + timedelta(seconds=ttl_seconds)) if ttl_seconds is not None else None
@@ -349,6 +599,8 @@ class GpuLeaseManager:
                 acquired_utc=utc_iso(now),
                 expires_utc=expires,
                 dry_run=True,
+                slot_index=0,
+                workload=workload,
             )
             return {
                 "ok": True,
@@ -367,12 +619,20 @@ class GpuLeaseManager:
                 reclaimed = self._reclaim_stale_unlocked(state)
                 if reclaimed:
                     last_reclaimed.extend(reclaimed)
-                occupied: set[str] = set()
+                slot_counts: dict[str, int] = {gid: 0 for gid in pool_ids}
                 for raw in state["leases"]:
-                    occupied.update(str(gid) for gid in (raw.get("gpu_ids") or []))
-                free_ids = [gid for gid in pool_ids if gid not in occupied]
+                    for gid in raw.get("gpu_ids") or []:
+                        gs = str(gid)
+                        if gs in slot_counts:
+                            slot_counts[gs] += 1
+                # Prefer GPUs with the fewest active slots first (spread across cards before packing 2nd slot)
+                free_ids = sorted(
+                    [gid for gid in pool_ids if slot_counts.get(gid, 0) < eff_slots],
+                    key=lambda g: (slot_counts.get(g, 0), pool_ids.index(g)),
+                )
                 if len(free_ids) >= count:
                     chosen = tuple(free_ids[:count])
+                    slot_idx = max(slot_counts.get(g, 0) for g in chosen)
                     acquired_now = utc_now()
                     lease_expires = (
                         utc_iso(acquired_now + timedelta(seconds=ttl_seconds))
@@ -387,6 +647,8 @@ class GpuLeaseManager:
                         acquired_utc=utc_iso(acquired_now),
                         expires_utc=lease_expires,
                         dry_run=False,
+                        slot_index=slot_idx,
+                        workload=workload,
                     )
                     state["leases"].append(
                         {
@@ -397,12 +659,15 @@ class GpuLeaseManager:
                             "acquired_utc": lease.acquired_utc,
                             "expires_utc": lease.expires_utc,
                             "dry_run": False,
+                            "slot_index": slot_idx,
+                            "workload": workload,
                         }
                     )
                     return {
                         "ok": True,
                         "state_dir": str(self.state_dir),
                         "lease": lease.to_dict(),
+                        "slots_per_gpu": eff_slots,
                         "reclaimed": last_reclaimed,
                     }
             if time.monotonic() >= deadline:
@@ -414,6 +679,7 @@ class GpuLeaseManager:
                     ),
                     details={
                         "requested": count,
+                        "slots_per_gpu": eff_slots,
                         "pool_gpu_ids": pool_ids,
                         "free_gpu_ids": free_ids,
                         "source": probe["source"],
@@ -482,6 +748,15 @@ def build_parser() -> argparse.ArgumentParser:
     probe_p = sub.add_parser("probe", help="Probe available GPUs or configured pool")
     _add_common(probe_p)
 
+    plan_p = sub.add_parser(
+        "plan",
+        help="Autonomously compute hardware-adapted GPU packing, OMP threads, and GROMACS/FEP/docking flags",
+    )
+    _add_common(plan_p)
+    plan_p.add_argument("--workload", choices=("md", "fep", "docking", "generic"), default="md")
+    plan_p.add_argument("--n-tasks", type=int, default=8)
+    plan_p.add_argument("--max-util-pct", type=int, default=85)
+
     lease_p = sub.add_parser("lease", help="Atomically lease GPU slot(s)")
     _add_common(lease_p)
     lease_p.add_argument("--count", type=int, default=1, help="Number of GPUs to lease")
@@ -493,6 +768,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lease_p.add_argument(
         "--wait-seconds", type=float, default=0.0, help="Seconds to wait for free GPU slots"
+    )
+    lease_p.add_argument(
+        "--slots-per-gpu",
+        default="1",
+        help="Concurrent slots allowed per GPU (integer >=1 or 'auto' for telemetry-driven packing)",
+    )
+    lease_p.add_argument(
+        "--workload",
+        choices=("md", "fep", "docking", "generic"),
+        default="generic",
+        help="Workload profile for auto multi-slot packing",
     )
 
     release_p = sub.add_parser("release", help="Release GPU lease(s) and reclaim dead PIDs")
@@ -522,11 +808,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "probe":
             result = probe_gpus(args.pool)
+        elif args.command == "plan":
+            result = compute_execution_plan(
+                workload=args.workload,
+                n_tasks=args.n_tasks,
+                pool_override=args.pool,
+                max_util_pct=args.max_util_pct,
+            )
         else:
             mgr = GpuLeaseManager(state_dir=args.state_dir, pool=args.pool)
             if args.command == "status":
                 result = mgr.status()
             elif args.command == "lease":
+                raw_spg = str(getattr(args, "slots_per_gpu", "1")).strip()
+                spg: int | str = "auto" if raw_spg.lower() == "auto" else int(raw_spg)
                 result = mgr.lease(
                     count=args.count,
                     owner=args.owner,
@@ -534,6 +829,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ttl_seconds=args.ttl_seconds,
                     dry_run=args.dry_run,
                     wait_seconds=args.wait_seconds,
+                    slots_per_gpu=spg,
+                    workload=getattr(args, "workload", "generic"),
                 )
             elif args.command == "release":
                 result = mgr.release(

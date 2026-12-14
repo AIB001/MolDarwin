@@ -38,6 +38,7 @@ from md_harness.ledger.models import (
     utc_now_iso,
 )
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+from md_harness.verifier._pillar_cards import DEFAULT_CONTRACT_CARDS
 from md_harness.verifier.gsr import evaluate_gsr_graph
 
 EVIDENCE_RECEIPT_SCHEMA = "md-evidence-receipt/1"
@@ -60,66 +61,7 @@ CONSENSUS_MODES: frozenset[str] = frozenset(
     {"docking_shortcut", "literature_consensus", "physics_convergence", "ensemble_contacts"}
 )
 
-_BIOCHEMICAL_TOKENS = frozenset(
-    {
-        "b",
-        "biochemical",
-        "enzymatic",
-        "enzyme",
-        "binding",
-        "radioligand",
-        "spr",
-        "itc",
-        "fp",
-        "htrf",
-        "tr-fret",
-        "tr_fret",
-        "kinome",
-        "cell-free",
-        "cell_free",
-        "isolated",
-        "recombinant",
-        "protein",
-        "kd",
-        "ki",
-    }
-)
-_CELLULAR_TOKENS = frozenset(
-    {
-        "f",
-        "cellular",
-        "cell",
-        "cell-based",
-        "cell_based",
-        "phenotypic",
-        "proliferation",
-        "viability",
-        "growth",
-        "in_cell",
-        "in-cell",
-        "live_cell",
-        "live-cell",
-        "functional",
-        "cytotoxicity",
-        "reporter",
-    }
-)
-_IN_VIVO_TOKENS = frozenset(
-    {
-        "a",
-        "t",
-        "in_vivo",
-        "in-vivo",
-        "invivo",
-        "animal",
-        "mouse",
-        "rat",
-        "xenograft",
-        "organism",
-        "pk",
-        "pd",
-    }
-)
+_CONTEXTS = DEFAULT_CONTRACT_CARDS["molorigin"]["assay_contexts"]
 
 _CLAIM_CONTAINER_KEYS: tuple[str, ...] = (
     "claims",
@@ -176,7 +118,7 @@ def _is_finite_number(value: Any) -> bool:
 def _values_equal(left: Any, right: Any) -> bool:
     if _is_finite_number(left) and _is_finite_number(right):
         return math.isclose(float(left), float(right), rel_tol=1e-9, abs_tol=1e-12)
-    return left == right
+    return type(left) is type(right) and left == right
 
 
 def _as_float(value: Any) -> float | None:
@@ -525,15 +467,6 @@ def _coerce_claim(
                 value = item[key]
                 value_present = True
                 break
-        if endpoint is None and value_present:
-            scalar_keys = [
-                str(k)
-                for k, v in item.items()
-                if str(k) not in _STRUCTURAL_KEYS and _is_finite_number(v)
-            ]
-            if len(scalar_keys) == 1:
-                endpoint = scalar_keys[0]
-                value = item[scalar_keys[0]]
         if endpoint is None:
             scalar_keys = [
                 str(k)
@@ -560,6 +493,7 @@ def _coerce_claim(
             "evidence_class",
             "source_name",
             "unit",
+            "premise_scope",
         ):
             raw = item.get(key)
             if raw is not None:
@@ -586,7 +520,7 @@ def _normalize_claims(payload: Any) -> list[dict[str, Any]]:
             claim = _coerce_claim(item, source="deliverable_list")
             if claim is not None:
                 claims.append(claim)
-        return _dedupe_claims(claims)
+        return _stable_unique(claims)
 
     if not isinstance(payload, Mapping):
         return []
@@ -642,19 +576,11 @@ def _normalize_claims(payload: Any) -> list[dict[str, Any]]:
                     "source": "deliverable_top_level",
                 }
             )
-    return _dedupe_claims(claims)
-
-
-def _dedupe_claims(claims: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[str] = set()
-    out: list[dict[str, Any]] = []
     for claim in claims:
-        key = canonical_json_bytes(_sanitize_for_json(claim)).decode("utf-8")
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(claim)
-    return out
+        for key in ("parent_id", "candidate_id", "compound_id", "premise_scope"):
+            if key in payload:
+                claim.setdefault(key, payload[key])
+    return _stable_unique(claims)
 
 
 def _resolve_artifact_path(
@@ -815,48 +741,40 @@ def _verify_proxy_chain(entries: Sequence[Mapping[str, Any]]) -> tuple[bool | No
 
 
 def _normalize_proxy_measurements(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    measurements: list[dict[str, Any]] = []
+    measurements = []
     for index, entry in enumerate(entries):
-        candidates: list[Mapping[str, Any]] = [entry]
-        for nested_key in ("result", "response", "payload", "data", "measurement"):
-            nested = entry.get(nested_key)
-            if isinstance(nested, Mapping):
-                candidates.append(nested)
-        for candidate in candidates:
-            endpoint_key, endpoint = _lookup(
-                candidate,
-                ("endpoint", "metric", "property"),
-                nested_keys=("result", "response", "payload", "data", "measurement"),
-            )
-            if not isinstance(endpoint, str) or not endpoint.strip():
+        request = entry.get("request")
+        context = request if isinstance(request, Mapping) else {}
+        for key in (None, "result", "response", "payload", "data", "measurement"):
+            row = entry if key is None else entry.get(key)
+            if not isinstance(row, Mapping):
                 continue
-            value_key, value = _lookup(
-                candidate,
-                ("value", "measured_value", "result_value", "estimate", "mean"),
-                nested_keys=("result", "response", "payload", "data", "measurement"),
+            # A metric and its value must belong to the same observation.
+            _, endpoint = _lookup(row, ("endpoint", "metric", "property"), nested_keys=())
+            found, value = _lookup(
+                row, ("value", "measured_value", "result_value", "estimate", "mean"), nested_keys=()
             )
-            if value_key is None:
+            if found is None or not isinstance(endpoint, str) or not endpoint.strip():
                 continue
-            parent_key, parent_id = _lookup(
-                candidate,
-                ("parent_id", "candidate_id", "compound_id"),
-                nested_keys=("request", "payload", "data"),
-            )
-            record_key, record_id = _lookup(
-                candidate,
-                ("record_id",),
-                nested_keys=("request", "payload", "data"),
+            fields = {**context, **entry, **row}
+            if "record_id" in fields and not isinstance(fields["record_id"], str):
+                continue
+            _, parent = _lookup(
+                fields, ("parent_id", "candidate_id", "compound_id"), nested_keys=()
             )
             measurements.append(
                 {
                     "proxy_index": index,
                     "endpoint": endpoint.strip(),
                     "value": value,
-                    "parent_id": parent_id if isinstance(parent_id, str) else None,
-                    "record_id": record_id if isinstance(record_id, str) else None,
+                    "parent_id": parent,
+                    "record_id": fields.get("record_id"),
+                    "source_name": fields.get("source_name", fields.get("source")),
+                    "unit": fields.get("unit"),
+                    "evidence_class": fields.get("evidence_class"),
+                    "premise_scope": fields.get("premise_scope", {}),
                 }
             )
-            _ = parent_key, record_key
     return measurements
 
 
@@ -880,48 +798,25 @@ def _build_gsr_evidence(payload: Any, claims: Sequence[dict[str, Any]]) -> dict[
     return evidence
 
 
-def _match_measurements(
-    measurements: Sequence[Any],
-    claim: Mapping[str, Any],
-) -> list[Any]:
-    endpoint = claim.get("endpoint")
-    parent_id = claim.get("parent_id") or claim.get("candidate_id") or claim.get("compound_id")
-    record_id = claim.get("record_id")
-    evidence_class = claim.get("evidence_class")
-    source_name = claim.get("source_name")
-    matches: list[Any] = []
-    for record in measurements:
-        if record.endpoint != endpoint:
-            continue
-        if isinstance(parent_id, str) and record.parent_id != parent_id:
-            continue
-        if isinstance(record_id, str) and record.record_id != record_id:
-            continue
-        if isinstance(evidence_class, str) and record.evidence_class != evidence_class:
-            continue
-        if isinstance(source_name, str) and record.source != source_name:
-            continue
-        matches.append(record)
-    return matches
-
-
-def _match_proxy(
-    proxy_measurements: Sequence[Mapping[str, Any]],
-    claim: Mapping[str, Any],
-) -> list[Mapping[str, Any]]:
-    endpoint = claim.get("endpoint")
-    parent_id = claim.get("parent_id") or claim.get("candidate_id") or claim.get("compound_id")
-    record_id = claim.get("record_id")
-    matches: list[Mapping[str, Any]] = []
-    for record in proxy_measurements:
-        if record.get("endpoint") != endpoint:
-            continue
-        if isinstance(parent_id, str) and record.get("parent_id") not in (None, parent_id):
-            continue
-        if isinstance(record_id, str) and record.get("record_id") not in (None, record_id):
-            continue
-        matches.append(record)
-    return matches
+def _matches_claim(row: Mapping[str, Any], claim: Mapping[str, Any]) -> bool:
+    """Apply the same identity, units and premise checks to both independent sources."""
+    scope = claim.get("premise_scope", {})
+    actual = row.get("premise_scope", {})
+    return (
+        isinstance(scope, Mapping)
+        and isinstance(actual, Mapping)
+        and all(
+            claim[k] == row.get("parent_id")
+            for k in ("parent_id", "candidate_id", "compound_id")
+            if k in claim
+        )
+        and all(
+            claim[k] == row.get(k)
+            for k in ("endpoint", "record_id", "evidence_class", "source_name", "unit")
+            if k in claim
+        )
+        and all(k in actual and _values_equal(actual[k], v) for k, v in scope.items())
+    )
 
 
 def _ledger_artifact_path(artifact: Any, ledger_dir: Path | None) -> Path:
@@ -1086,6 +981,34 @@ def audit_deliverable_evidence(
         try:
             measurements = ledger.list_measurements(view="all")
             artifacts = ledger.list_artifacts()
+            if isinstance(payload, Mapping) and payload.get("schema") == "md-dmta-campaign/1":
+                reviews = payload.get("reviews", [])
+                recorded = (
+                    {
+                        canonical_json_bytes(e.payload)
+                        for e in ledger.list_events(kind="pillar_review")
+                    }
+                    if reviews
+                    else set()
+                )
+                if (
+                    not isinstance(reviews, list)
+                    or any(
+                        not isinstance(r, dict)
+                        or r.get("required") != []
+                        or canonical_json_bytes(r) not in recorded
+                        for r in reviews
+                    )
+                    or payload.get("needs_review")
+                    is not (any(r.get("needs_review") for r in reviews) if reviews else None)
+                ):
+                    defects.append(
+                        _defect(
+                            UNBACKED_CLAIM,
+                            "Campaign review does not match the ledger.",
+                            {"campaign_id": payload.get("campaign_id")},
+                        )
+                    )
         except (OSError, ValueError, KeyError) as exc:
             ledger_error = str(exc)
             defects.append(
@@ -1151,6 +1074,23 @@ def audit_deliverable_evidence(
                 )
             proxy_measurements = _normalize_proxy_measurements(entries)
 
+    # The active view collapses distinct contexts. Retain each unretired citation.
+    active = [
+        {
+            "endpoint": m.endpoint,
+            "record_id": m.record_id,
+            "value": m.value,
+            "parent_id": m.parent_id,
+            "evidence_class": m.evidence_class,
+            "source_name": m.source,
+            "unit": m.metadata.get("unit"),
+            "premise_scope": m.premise_scope,
+        }
+        for m in measurements
+        if not m.is_retired
+    ]
+    retired = {m.record_id for m in measurements if m.is_retired}
+    proxy_measurements = [m for m in proxy_measurements if m.get("record_id") not in retired]
     # Cross-check every claimed metric against ledger measurements and the proxy log.
     for claim in claims:
         record: dict[str, Any] = {
@@ -1166,12 +1106,12 @@ def audit_deliverable_evidence(
             checked_claims.append(record)
             continue
 
-        ledger_matches = _match_measurements(measurements, claim)
-        record["ledger_record_ids"] = [m.record_id for m in ledger_matches]
-        proxy_matches = _match_proxy(proxy_measurements, claim)
+        ledger_matches = [m for m in active if _matches_claim(m, claim)]
+        record["ledger_record_ids"] = [m["record_id"] for m in ledger_matches]
+        proxy_matches = [m for m in proxy_measurements if _matches_claim(m, claim)]
         record["proxy_indices"] = [m.get("proxy_index") for m in proxy_matches]
 
-        ledger_equal = any(_values_equal(m.value, claim.get("value")) for m in ledger_matches)
+        ledger_equal = any(_values_equal(m["value"], claim.get("value")) for m in ledger_matches)
         proxy_equal = any(_values_equal(m.get("value"), claim.get("value")) for m in proxy_matches)
         ledger_conflict = bool(ledger_matches) and not ledger_equal
         proxy_conflict = bool(proxy_matches) and not proxy_equal
@@ -1179,7 +1119,7 @@ def audit_deliverable_evidence(
         if ledger_conflict or proxy_conflict:
             record["status"] = "unbacked"
             observed_ledger = [
-                {"record_id": m.record_id, "value": m.value, "evidence_class": m.evidence_class}
+                {k: m[k] for k in ("record_id", "value", "evidence_class")}
                 for m in ledger_matches
             ]
             observed_proxy = [
@@ -1532,51 +1472,43 @@ def _compound_key(record: Mapping[str, Any], index: int) -> str:
     return f"__unkeyed_{index}"
 
 
-def _publication_id(record: Mapping[str, Any]) -> str | None:
-    for key in ("pmid", "doi", "publication_id", "document_id", "paper_id", "citation_id"):
-        value = record.get(key)
-        if value is None:
-            continue
-        text = str(value).strip()
+def publication_id(record: Mapping[str, Any]) -> str | None:
+    """Use the same citation spelling at ingestion and independent audit."""
+    for key in ("pmid", "pubmed_id", "doi", "publication_id", "document_id",
+                "document_chembl_id", "paper_id", "citation_id"):
+        text = str(record.get(key) or "").strip().casefold()
         if not text:
             continue
-        lowered = text.lower()
-        if key == "pmid" and not lowered.startswith(("pmid:", "pmid")):
-            return f"pmid:{lowered}"
-        if key == "doi" and not lowered.startswith("doi:"):
-            return f"doi:{lowered}"
-        return lowered
+        if key in {"pmid", "pubmed_id"}:
+            text = text.removeprefix("pmid:").strip()
+            if text:
+                return f"pmid:{text}"
+        elif key == "doi":
+            text = text.removeprefix("doi:").strip().removeprefix("https://doi.org/")
+            if text:
+                return f"doi:{text}"
+        else:
+            return text
     return None
 
 
-def _classify_assay_context(record: Mapping[str, Any]) -> str | None:
-    for key in ("assay_type", "assay_context", "assay_format", "assay_category", "context"):
+def assay_context(record: Mapping[str, Any]) -> str | None:
+    """Project explicit context first. Keep unfamiliar labels distinct in the ledger."""
+    for key in ("assay_context", "assay_type", "assay_format", "assay_category", "context"):
         raw = record.get(key)
         if not isinstance(raw, str) or not raw.strip():
             continue
-        normalized = raw.strip().lower()
-        if normalized in _BIOCHEMICAL_TOKENS:
-            return "biochemical"
-        if normalized in _CELLULAR_TOKENS:
-            return "cellular"
-        if normalized in _IN_VIVO_TOKENS:
-            return "in_vivo"
-        if any(
-            token in normalized
-            for token in ("biochem", "enzym", "cell-free", "cell_free", "binding", "recombinant")
-        ):
-            return "biochemical"
-        if any(
-            token in normalized
-            for token in ("cell", "phenotyp", "viabil", "proliferat", "cytotox")
-        ):
-            return "cellular"
-        if any(
-            token in normalized
-            for token in ("in vivo", "in_vivo", "in-vivo", "xenograft", "mouse", "rat")
-        ):
-            return "in_vivo"
-        return normalized
+        text = raw.strip().casefold().replace("-", "_")
+        label = text.replace(" ", "_")
+        for context, names in _CONTEXTS.items():
+            if label in names:
+                return context
+        text = text.replace("in vivo", "in_vivo").replace("cell free", "cell_free")
+        words = set(text.replace("/", " ").split())
+        for context, names in _CONTEXTS.items():
+            if any(name in words for name in names if len(name) > 1):
+                return context
+        return raw.strip().casefold()
     return None
 
 
@@ -1630,10 +1562,10 @@ def _challenge_literature_consensus(
         pains_rows: list[dict[str, Any]] = []
         for index, record in rows:
             record_id = _record_id(record, index)
-            publication = _publication_id(record)
+            publication = publication_id(record)
             if publication is not None:
                 by_publication.setdefault(publication, []).append(record_id)
-            context = _classify_assay_context(record)
+            context = assay_context(record)
             if context is not None:
                 contexts.setdefault(context, []).append(record_id)
             flags = _pains_aggregator_flags(record)

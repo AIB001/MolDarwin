@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+from md_harness.verifier.critic import assay_context, publication_id
 
 from .cat_to_prism import (
     DEFAULT_MIN_Z_SPREAD,
@@ -60,67 +61,8 @@ _RETIRED_STRUCTURE_MARKERS = frozenset(
     }
 )
 
-_BIOCHEMICAL_TOKENS = frozenset(
-    {
-        "b",
-        "biochemical",
-        "enzymatic",
-        "enzyme",
-        "binding",
-        "radioligand",
-        "spr",
-        "itc",
-        "fp",
-        "htrf",
-        "tr-fret",
-        "tr_fret",
-        "kinome",
-        "cell-free",
-        "cell_free",
-        "isolated",
-        "recombinant",
-        "protein",
-        "kd",
-        "ki",
-    }
-)
-_CELLULAR_TOKENS = frozenset(
-    {
-        "f",
-        "cellular",
-        "cell",
-        "cell-based",
-        "cell_based",
-        "phenotypic",
-        "proliferation",
-        "viability",
-        "growth",
-        "in_cell",
-        "in-cell",
-        "live_cell",
-        "live-cell",
-        "functional",
-        "cytotoxicity",
-        "reporter",
-    }
-)
-_IN_VIVO_TOKENS = frozenset(
-    {
-        "a",
-        "t",
-        "in_vivo",
-        "in-vivo",
-        "invivo",
-        "animal",
-        "mouse",
-        "rat",
-        "xenograft",
-        "organism",
-        "pk",
-        "pd",
-    }
-)
-
+_NM_FIELDS = ("ic50_nm", "ki_nm", "kd_nm", "ec50_nm", "potency_nm", "value_nm", "activity_nm")
+_LOG_FIELDS = ("pchembl_value", "pic50", "pki", "pkd", "pec50")
 _UNIT_TO_NM: dict[str, float] = {
     "fm": 1e-6,
     "pm": 1e-3,
@@ -147,44 +89,9 @@ def _is_finite_number(val: Any) -> bool:
     return math.isfinite(float(val))
 
 
-def _normalize_publication_id(row: Mapping[str, Any]) -> str | None:
-    for key in ("pmid", "doi", "publication_id", "document_id", "paper_id", "citation_id"):
-        val = row.get(key)
-        if val is not None:
-            text = str(val).strip()
-            if text:
-                prefix = "pmid:" if key == "pmid" and not text.lower().startswith("pmid") else ""
-                if key == "doi" and not text.lower().startswith("doi"):
-                    prefix = "doi:"
-                return f"{prefix}{text}".lower()
-    return None
-
-
-def _classify_assay_context(row: Mapping[str, Any]) -> str | None:
-    for key in ("assay_context", "assay_type", "assay_format", "assay_category", "context"):
-        raw = row.get(key)
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        norm = raw.strip().lower()
-        if norm in _BIOCHEMICAL_TOKENS:
-            return "biochemical"
-        if norm in _CELLULAR_TOKENS:
-            return "cellular"
-        if norm in _IN_VIVO_TOKENS:
-            return "in_vivo"
-        if any(tok in norm for tok in ("biochem", "enzym", "cell-free", "cell_free", "binding", "recombinant")):
-            return "biochemical"
-        if any(tok in norm for tok in ("cell", "phenotyp", "viabil", "proliferat", "cytotox")):
-            return "cellular"
-        if any(tok in norm for tok in ("in vivo", "in_vivo", "in-vivo", "xenograft", "mouse", "rat")):
-            return "in_vivo"
-        return norm
-    return None
-
-
 def _extract_potency_nm(row: Mapping[str, Any]) -> float | None:
     # Direct nM keys.
-    for key in ("ic50_nm", "ki_nm", "kd_nm", "ec50_nm", "potency_nm", "value_nm", "activity_nm"):
+    for key in _NM_FIELDS:
         val = row.get(key)
         if _is_finite_number(val) and float(val) > 0:
             return float(val)
@@ -193,13 +100,13 @@ def _extract_potency_nm(row: Mapping[str, Any]) -> float | None:
     for val_key in ("standard_value", "potency", "value", "ic50", "ki", "kd", "ec50"):
         val = row.get(val_key)
         if _is_finite_number(val) and float(val) > 0:
-            unit_raw = str(row.get("standard_units") or row.get("units") or row.get("unit") or "nm").strip().lower()
+            unit_raw = str(row.get("standard_units") or row.get("units") or row.get("unit") or "").strip().lower()
             scale = _UNIT_TO_NM.get(unit_raw)
             if scale is not None:
                 return float(val) * scale
 
     # Negative log10 molar potency keys (pIC50, pKi, pKd, pEC50, pChEMBL).
-    for pkey in ("pchembl_value", "pic50", "pki", "pkd", "pec50", "p_value"):
+    for pkey in _LOG_FIELDS:
         val = row.get(pkey)
         if _is_finite_number(val):
             pval = float(val)
@@ -263,8 +170,8 @@ def challenge_literature_consensus(
         comp_id = _extract_compound_group_key(row, fallback_id=f"compound_{idx}")
         if comp_id is None:
             continue
-        pub_id = _normalize_publication_id(row)
-        assay_ctx = _classify_assay_context(row)
+        pub_id = publication_id(row)
+        assay_ctx = assay_context(row)
         potency_nm = _extract_potency_nm(row)
         # Keep rows that carry at least one potency, publication, or assay-context signal.
         if pub_id is None and assay_ctx is None and potency_nm is None:
@@ -288,11 +195,8 @@ def challenge_literature_consensus(
 
         # 1. Single-source amplification check (multiple potency/evidence rows from one PMID/DOI).
         pub_rows = [r for r in rows if r["publication_id"] is not None]
-        potency_or_pub_rows = [
-            r for r in pub_rows if r["potency_nm"] is not None or len(pub_rows) >= 2
-        ]
-        if len(potency_or_pub_rows) >= 2:
-            distinct_pubs = sorted({str(r["publication_id"]) for r in potency_or_pub_rows})
+        if len(pub_rows) >= 2:
+            distinct_pubs = sorted({str(r["publication_id"]) for r in pub_rows})
             if len(distinct_pubs) == 1:
                 conflict_counterexamples.append(
                     {
@@ -300,14 +204,14 @@ def challenge_literature_consensus(
                         "code": "SINGLE_SOURCE_AMPLIFICATION",
                         "severity": "warning",
                         "compound_id": comp_id,
-                        "record_count": len(potency_or_pub_rows),
+                        "record_count": len(pub_rows),
                         "distinct_sources": distinct_pubs,
                         "message": (
-                            f"All {len(potency_or_pub_rows)} potency records for {comp_id} "
+                            f"All {len(pub_rows)} potency records for {comp_id} "
                             f"trace to a single source ({distinct_pubs[0]})."
                         ),
                         "remediation": "require_independent_replication_or_downweight_consensus",
-                        "evidence_rows": potency_or_pub_rows[:10],
+                        "evidence_rows": pub_rows[:10],
                     }
                 )
 
@@ -540,20 +444,12 @@ def _extract_literature_measurements_from_row(
             )
         )
 
-    for nm_key in (
-        "ic50_nm",
-        "ki_nm",
-        "kd_nm",
-        "ec50_nm",
-        "potency_nm",
-        "value_nm",
-        "activity_nm",
-    ):
+    for nm_key in _NM_FIELDS:
         val = row.get(nm_key)
         if _is_finite_number(val) and float(val) > 0.0:
             extracted.append((nm_key, float(val), "nM"))
 
-    for log_key in ("pchembl_value", "pic50", "pki", "pkd", "pec50", "p_value"):
+    for log_key in _LOG_FIELDS:
         val = row.get(log_key)
         if _is_finite_number(val) and 0.0 < float(val) < 20.0:
             extracted.append((log_key, float(val), "log10_M"))
@@ -677,6 +573,8 @@ def _commit_origin_to_cat_to_ledger(
         (
             m.parent_id,
             m.endpoint,
+            m.source,
+            m.metadata.get("unit"),
             round(float(m.value), 9) if _is_finite_number(m.value) else str(m.value),
             str(m.premise_scope.get("target_id", "")),
             str(m.premise_scope.get("assay_type", "")),
@@ -703,9 +601,9 @@ def _commit_origin_to_cat_to_ledger(
         if not extracted_items:
             continue
 
-        pub_id = _normalize_publication_id(row)
+        pub_id = publication_id(row)
         assay_type = str(
-            _classify_assay_context(row) or row.get("assay_type") or "unspecified"
+            assay_context(row) or row.get("assay_type") or "unspecified"
         ).strip()
         target_id = str(
             row.get("target_id")
@@ -732,6 +630,8 @@ def _commit_origin_to_cat_to_ledger(
             dedup_sig = (
                 parent_id,
                 ep_name,
+                source_tag,
+                ep_unit,
                 round(float(ep_val), 9),
                 premise_scope["target_id"],
                 premise_scope["assay_type"],
@@ -919,12 +819,29 @@ def build_origin_to_cat_manifest(
             )
             struct_index = {}
 
+        site_mode_by_pdb: dict[str, Any] = {}
+        retention_by_pdb: dict[str, dict[str, Any]] = {}
         for srow in struct_index.get("structures") or []:
             if not isinstance(srow, Mapping):
                 continue
             pdb_id = str(srow.get("pdb_id", ""))
             status = str(srow.get("status", "unknown"))
             res_by_pdb[pdb_id] = srow.get("resolution_angstrom")
+            if pdb_id:
+                s_mode = srow.get("binding_site_mode") or srow.get("site_mode") or srow.get("conformation_state")
+                if s_mode:
+                    site_mode_by_pdb[pdb_id] = str(s_mode).strip().lower()
+                if isinstance(srow.get("structural_retention_manifest"), Mapping):
+                    retention_by_pdb[pdb_id] = dict(srow["structural_retention_manifest"])
+                elif any(srow.get(k) for k in ("conserved_waters", "retained_waters", "retained_metals", "retained_cofactors", "has_bridging_waters")):
+                    retention_by_pdb[pdb_id] = {
+                        "pdb_id": pdb_id.upper(),
+                        "binding_site_mode": site_mode_by_pdb.get(pdb_id),
+                        "has_bridging_waters": bool(srow.get("has_bridging_waters") or srow.get("conserved_waters") or srow.get("retained_waters")),
+                        "retained_waters": list(srow.get("conserved_waters") or srow.get("retained_waters") or []),
+                        "retained_metals": list(srow.get("retained_metals") or []),
+                        "retained_cofactors": list(srow.get("retained_cofactors") or []),
+                    }
             retired_marker = _detect_retired_structure_marker(srow)
             if retired_marker is not None:
                 superseded_by = srow.get("superseded_by") or srow.get("replaced_by")
@@ -1012,21 +929,24 @@ def build_origin_to_cat_manifest(
                     f"high_alignment_rmsd:{pdb_id or pdb_path.name}:{arow.get('rmsd_angstrom')}"
                 )
             seen_receptor_paths.add(str(pdb_path))
-            receptors.append(
-                {
-                    "pdb_id": pdb_id or pdb_path.stem,
-                    "accession": accession,
-                    "path": str(pdb_path),
-                    "sha256": check["sha256"],
-                    "atom_count": check["atom_count"],
-                    "chains": check["chains"],
-                    "aligned": True,
-                    "status": status,
-                    "rmsd_angstrom": arow.get("rmsd_angstrom"),
-                    "high_rmsd": bool(arow.get("high_rmsd", False)),
-                    "resolution_angstrom": res_by_pdb.get(pdb_id or ""),
-                }
-            )
+            rec_entry = {
+                "pdb_id": pdb_id or pdb_path.stem,
+                "accession": accession,
+                "path": str(pdb_path),
+                "sha256": check["sha256"],
+                "atom_count": check["atom_count"],
+                "chains": check["chains"],
+                "aligned": True,
+                "status": status,
+                "rmsd_angstrom": arow.get("rmsd_angstrom"),
+                "high_rmsd": bool(arow.get("high_rmsd", False)),
+                "resolution_angstrom": res_by_pdb.get(pdb_id or ""),
+            }
+            if site_mode_by_pdb.get(pdb_id or ""):
+                rec_entry["binding_site_mode"] = site_mode_by_pdb[pdb_id or ""]
+            if retention_by_pdb.get(pdb_id or ""):
+                rec_entry["structural_retention_manifest"] = retention_by_pdb[pdb_id or ""]
+            receptors.append(rec_entry)
 
         # Fallback: include non-aligned pdb_written structures if no alignments were produced.
         if not receptors:
@@ -1047,21 +967,24 @@ def build_origin_to_cat_manifest(
                 check = validate_pdb_file(pdb_path)
                 if check.get("ok"):
                     seen_receptor_paths.add(str(pdb_path))
-                    receptors.append(
-                        {
-                            "pdb_id": str(srow.get("pdb_id") or pdb_path.stem),
-                            "accession": None,
-                            "path": str(pdb_path),
-                            "sha256": check["sha256"],
-                            "atom_count": check["atom_count"],
-                            "chains": check["chains"],
-                            "aligned": False,
-                            "status": "pdb_written_unaligned",
-                            "rmsd_angstrom": None,
-                            "high_rmsd": False,
-                            "resolution_angstrom": srow.get("resolution_angstrom"),
-                        }
-                    )
+                    unaligned_entry = {
+                        "pdb_id": str(srow.get("pdb_id") or pdb_path.stem),
+                        "accession": None,
+                        "path": str(pdb_path),
+                        "sha256": check["sha256"],
+                        "atom_count": check["atom_count"],
+                        "chains": check["chains"],
+                        "aligned": False,
+                        "status": "pdb_written_unaligned",
+                        "rmsd_angstrom": None,
+                        "high_rmsd": False,
+                        "resolution_angstrom": srow.get("resolution_angstrom"),
+                    }
+                    if site_mode_by_pdb.get(pdb_id_raw):
+                        unaligned_entry["binding_site_mode"] = site_mode_by_pdb[pdb_id_raw]
+                    if retention_by_pdb.get(pdb_id_raw):
+                        unaligned_entry["structural_retention_manifest"] = retention_by_pdb[pdb_id_raw]
+                    receptors.append(unaligned_entry)
                 else:
                     unresolved_structures.append(
                         {

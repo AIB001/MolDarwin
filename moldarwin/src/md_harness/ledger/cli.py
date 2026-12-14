@@ -225,6 +225,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ep.add_argument("--trace-path", default="", help="Optional path to full raw trace.")
 
+    p_snap = sub.add_parser(
+        "snapshot-top",
+        help="Deterministically materialize a provenance-backed Top-K snapshot from verified ledger entries.",
+    )
+    _add_shared_flags(p_snap, suppress_defaults=True)
+    p_snap.add_argument("--endpoint", required=True, help="Primary objective endpoint name (e.g. pchembl, ddg_kcal_mol).")
+    p_snap.add_argument("--top-k", type=int, default=5, help="Number of top compliant candidates to emit (default 5).")
+    p_snap.add_argument("--lower-is-better", action="store_true", help="Rank lower numeric values first (e.g. kcal/mol).")
+    p_snap.add_argument("--hard-constraints-json", default=None, help="Optional JSON array of hard constraint rules.")
+    p_snap.add_argument("--target-id", default=None, help="Optional target identifier tag.")
+    p_snap.add_argument("--out", dest="output", default=None, help="Optional destination JSON file path.")
+
     return parser
 
 
@@ -356,6 +368,28 @@ def main(argv: list[str] | None = None) -> int:
                 out_payload if as_json else episode.to_dict(),
                 as_json=as_json,
                 text=f"Exported episode {episode.episode_id} -> {out_path}",
+            )
+            return 0
+
+        if args.command == "snapshot-top":
+            constraints = None
+            if args.hard_constraints_json:
+                parsed_c = json.loads(args.hard_constraints_json)
+                if not isinstance(parsed_c, list):
+                    raise ValueError("--hard-constraints-json must be a JSON array")
+                constraints = parsed_c
+            snap = ledger.snapshot_top_candidates(
+                endpoint=args.endpoint,
+                top_k=args.top_k,
+                higher_is_better=not bool(args.lower_is_better),
+                hard_constraints=constraints,
+                output_path=args.output,
+                target_id=args.target_id,
+            )
+            _emit(
+                snap,
+                as_json=as_json,
+                text=f"Snapshotted top {len(snap['recommended_top_k'])}/{snap['total_compliant']} verified candidates for {args.endpoint}",
             )
             return 0
 

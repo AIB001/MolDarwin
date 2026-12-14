@@ -67,7 +67,9 @@ CRITIC_EVOLUTION_SCHEMA = "md-physics-critic-evolution/1"
 MULTILEVEL_PHYSICS_RSI_SCHEMA = "md-multilevel-physics-rsi/1"
 
 FEP_HYSTERESIS_MAX_KCAL_MOL = 1.5
+FEP_CYCLE_CLOSURE_MAX_KCAL_MOL = 2.5
 MIN_PHASE_SPACE_OVERLAP = 0.03
+MAX_NET_CHARGE_DRIFT = 1e-3
 KINETIC_TRAP_RMSD_A = 0.8
 KINETIC_TRAP_OCCUPANCY = 0.30
 POSE_UNBINDING_RMSD_A = 3.5
@@ -268,6 +270,9 @@ def _new_candidate_accumulator(campaign_id: str, candidate_id: str) -> dict[str,
         "retired_pose_cluster": False,
         "hysteresis_values": [],
         "overlap_values": [],
+        "cycle_closure_values": [],
+        "topology_l0_failed": False,
+        "topology_l0_reasons": set(),
     }
 
 
@@ -382,6 +387,32 @@ def _record_prism_value(
             if o_val is not None:
                 acc["overlap_values"].append(o_val)
 
+    for c_key in ("cycle_closure_error_kcal_mol", "max_cycle_closure_abs_kcal_mol"):
+        c_val = _to_finite_float(meta.get(c_key))
+        if c_val is not None:
+            acc["cycle_closure_values"].append(abs(c_val))
+
+    if meta.get("topology_l0_passed") is False:
+        acc["topology_l0_failed"] = True
+        acc["topology_l0_reasons"].add("TOPOLOGY_L0_FAILED")
+    topo_aud = meta.get("topology_l0_audit")
+    if isinstance(topo_aud, Mapping):
+        br = int(topo_aud.get("dummy_bridge_count", 0) or 0)
+        tele = int(topo_aud.get("teleported_real_bond_count", 0) or 0)
+        q_chg = _to_finite_float(topo_aud.get("net_charge_change"))
+        if br > 0:
+            acc["topology_l0_failed"] = True
+            acc["topology_l0_reasons"].add(f"TOPOLOGY_DUMMY_BRIDGE:{br}")
+        if tele > 0:
+            acc["topology_l0_failed"] = True
+            acc["topology_l0_reasons"].add(f"TOPOLOGY_TELEPORTED_BOND:{tele}")
+        if q_chg is not None and abs(q_chg) > MAX_NET_CHARGE_DRIFT:
+            acc["topology_l0_failed"] = True
+            acc["topology_l0_reasons"].add(f"TOPOLOGY_NET_CHARGE_DRIFT:{q_chg:.3f}")
+        if topo_aud.get("passed") is False and not acc["topology_l0_reasons"]:
+            acc["topology_l0_failed"] = True
+            acc["topology_l0_reasons"].add("TOPOLOGY_L0_FAILED")
+
     for tested_k, scope_k in (
         ("tested_protonation_state_id", "protonation_state_id"),
         ("tested_pose_cluster", "pose_cluster"),
@@ -430,15 +461,13 @@ def _ingest_ledger_into_accumulators(
     accumulators: dict[tuple[str, str], dict[str, Any]],
     *,
     campaign_control_failed: bool = False,
-) -> None:
+) -> set[str]:
     ledger = WorkspaceLedger(ledger_root)
-    known_shas = {
-        art.sha256.strip().lower()
-        for art in ledger.list_artifacts()
-        if isinstance(art.sha256, str) and art.sha256.strip()
-    }
+    campaign_ids: set[str] = set()
+    artifacts = ledger.list_artifacts()
+    known_shas = {art.sha256.strip().lower() for art in artifacts if art.sha256}
     artifact_producers_by_pid: dict[str, list[str]] = defaultdict(list)
-    for art in ledger.list_artifacts():
+    for art in artifacts:
         if art.parent_id and art.producer:
             artifact_producers_by_pid[art.parent_id].append(art.producer)
 
@@ -451,15 +480,22 @@ def _ingest_ledger_into_accumulators(
             retired_clusters.add(str(ret.premise_value))
 
     event_control_failed = campaign_control_failed
-    if ledger.events_path.is_file():
-        for ev in ledger._read_jsonl(ledger.events_path):
-            payload = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
-            if _control_gate_failed(payload) or (
-                ev.get("kind") == "control_gate" and payload.get("passed_gate") is False
-            ):
-                event_control_failed = True
+    for event in ledger.list_events():
+        payload = event.payload
+        if event.kind == "prism_review_rejected":
+            cid = payload["campaign_id"]
+            campaign_ids.add(cid)
+            for pid in payload["parent_ids"]:
+                acc = accumulators.setdefault((cid, pid), _new_candidate_accumulator(cid, pid))
+                acc["has_prism_observation"] = True
+                acc.setdefault("review_rejections", set()).update(payload["required"])
+        elif _control_gate_failed(payload) or (
+            event.kind == "control_gate" and payload.get("passed_gate") is False
+        ):
+            event_control_failed = True
 
     for meas in ledger.list_measurements(view="all"):
+        campaign_ids.add(campaign_id)
         pid = meas.parent_id
         key = (campaign_id, pid)
         acc = accumulators.setdefault(key, _new_candidate_accumulator(campaign_id, pid))
@@ -478,34 +514,23 @@ def _ingest_ledger_into_accumulators(
         diag_only = bool(meta.get("diagnostic_only"))
         is_prism = diag_only or _is_prism_endpoint(meas.endpoint, meas.source)
 
-        if is_prism or meas.evidence_class == "measured_here":
-            if is_prism:
-                prov_sha = str(
-                    meta.get("artifact_sha256")
-                    or meta.get("evidence_sha256")
-                    or meta.get("summary_sha256")
-                    or ""
-                ).strip().lower()
-                prov_ok = bool(prov_sha and prov_sha in known_shas)
-                _record_prism_value(
-                    acc,
-                    meas.endpoint,
-                    meas.value,
-                    is_measured_here=(meas.evidence_class == "measured_here"),
-                    provenance_ok=prov_ok,
-                    diagnostic_only=diag_only,
-                    metadata=meta,
-                )
-            else:
-                # Non-PRISM measured_here (e.g. upstream assay/ADMET)
-                _record_upstream_value(
-                    acc,
-                    meas.endpoint,
-                    meas.value,
-                    uncertainty=_to_finite_float(meta.get("uncertainty")),
-                    source=meas.source,
-                    metadata=meta,
-                )
+        if is_prism:
+            prov_sha = str(
+                meta.get("artifact_sha256")
+                or meta.get("evidence_sha256")
+                or meta.get("summary_sha256")
+                or ""
+            ).strip().lower()
+            prov_ok = bool(prov_sha and prov_sha in known_shas)
+            _record_prism_value(
+                acc,
+                meas.endpoint,
+                meas.value,
+                is_measured_here=(meas.evidence_class == "measured_here"),
+                provenance_ok=prov_ok,
+                diagnostic_only=diag_only,
+                metadata=meta,
+            )
         else:
             _record_upstream_value(
                 acc,
@@ -528,6 +553,7 @@ def _ingest_ledger_into_accumulators(
         cluster = str(acc["premise_scope"].get("pose_cluster") or "")
         if cluster and cluster in retired_clusters:
             acc["retired_pose_cluster"] = True
+    return campaign_ids or {campaign_id}
 
 
 def _ingest_cat_to_prism_payload(
@@ -643,9 +669,20 @@ def _ingest_prism_payload(
                 if row.get("producer_tools"):
                     _add_producer_tool(acc, row["producer_tools"])
                 row_meta = dict(row.get("metadata") or {}) if isinstance(row.get("metadata"), Mapping) else {}
-                for gk in ("fep_hysteresis_kcal_mol", "hysteresis_kcal_mol", "phase_space_overlap", "converged"):
+                for gk in (
+                    "fep_hysteresis_kcal_mol",
+                    "hysteresis_kcal_mol",
+                    "phase_space_overlap",
+                    "converged",
+                    "topology_l0_passed",
+                    "topology_l0_audit",
+                    "cycle_closure_error_kcal_mol",
+                    "max_cycle_closure_abs_kcal_mol",
+                ):
                     if gk in row:
                         row_meta.setdefault(gk, row[gk])
+                if "cycle_closure_error_kcal_mol" in payload and "cycle_closure_error_kcal_mol" not in row_meta:
+                    row_meta["cycle_closure_error_kcal_mol"] = payload["cycle_closure_error_kcal_mol"]
                 metrics_src = dict(row.get("prism_measured") or row.get("metrics") or row)
                 for mk, mv in metrics_src.items():
                     mk_s = str(mk)
@@ -717,8 +754,9 @@ def _ingest_prism_payload(
 
 
 def _finalize_candidate_record(acc: dict[str, Any]) -> dict[str, Any]:
-    l0_reasons: list[str] = []
-    if acc["control_gate_failed"]:
+    rejected = acc.get("review_rejections", set())
+    l0_reasons = [f"REVIEW_REQUIRED:{code}" for code in sorted(rejected)]
+    if acc["control_gate_failed"] or "control_failed" in rejected:
         l0_reasons.append("CONTROL_GATE_FAILED")
     if acc["has_unbacked_measured"] and not acc["has_provenance_backed_measured"]:
         l0_reasons.append("UNBACKED_ARTIFACT_SHA256")
@@ -727,10 +765,15 @@ def _finalize_candidate_record(acc: dict[str, Any]) -> dict[str, Any]:
 
     max_hyst = max(acc["hysteresis_values"]) if acc["hysteresis_values"] else None
     min_ov = min(acc["overlap_values"]) if acc["overlap_values"] else None
+    max_cyc = max(acc["cycle_closure_values"]) if acc["cycle_closure_values"] else None
+    if acc.get("topology_l0_failed"):
+        l0_reasons.extend(sorted(acc.get("topology_l0_reasons") or {"TOPOLOGY_L0_FAILED"}))
     if max_hyst is not None and max_hyst > FEP_HYSTERESIS_MAX_KCAL_MOL:
         l0_reasons.append(f"HYSTERESIS_EXCEEDED:{max_hyst:.3f}>{FEP_HYSTERESIS_MAX_KCAL_MOL}")
     if min_ov is not None and min_ov < MIN_PHASE_SPACE_OVERLAP:
         l0_reasons.append(f"PHASE_SPACE_COLLAPSE:{min_ov:.4f}<{MIN_PHASE_SPACE_OVERLAP}")
+    if max_cyc is not None and max_cyc > FEP_CYCLE_CLOSURE_MAX_KCAL_MOL:
+        l0_reasons.append(f"CYCLE_NON_CLOSURE_EXCEEDED:{max_cyc:.3f}>{FEP_CYCLE_CLOSURE_MAX_KCAL_MOL}")
     if acc["explicit_non_converged"]:
         l0_reasons.append("NON_CONVERGED")
     if acc["has_diagnostic_downgrade"] and not acc["has_provenance_backed_measured"]:
@@ -758,12 +801,16 @@ def _finalize_candidate_record(acc: dict[str, Any]) -> dict[str, Any]:
         hbond_occ = prism_meas.get("md_hbond_occupancy")
         ddg = prism_meas.get("fep_ddg_kcal_mol")
         dg = prism_meas.get("fep_dg_kcal_mol")
+        prot_rmsd = prism_meas.get("md_protein_rmsd_angstrom")
         strain = up_pred.get("strain_kcal_mol")
 
         if rmsd is not None and occ is not None and rmsd < KINETIC_TRAP_RMSD_A and occ < KINETIC_TRAP_OCCUPANCY:
             codes.add("KINETIC_TRAP_RISK")
         if rmsd is not None and rmsd > POSE_UNBINDING_RMSD_A:
-            codes.add("POSE_UNBINDING_RMSD")
+            if prot_rmsd is not None and prot_rmsd > 3.0 and occ is not None and occ >= 0.70:
+                acc["prism_diagnostic"]["binding_stability_class"] = "PROTEIN_CONFORMATIONAL_DRIFT"
+            else:
+                codes.add("POSE_UNBINDING_RMSD")
         if ddg is not None and ddg > UNFAVORABLE_FEP_DDG_KCAL_MOL:
             codes.add("UNFAVORABLE_FEP_DDG")
         elif dg is not None and dg > UNFAVORABLE_FEP_DG_KCAL_MOL:
@@ -856,7 +903,6 @@ def collect_physics_feedback_bundle(
         )
         if not cid:
             cid = cp.stem if cp.is_file() else (cp.name or f"campaign_{idx}")
-        _register_campaign(cid)
         ctrl_failed = _control_gate_failed(camp_payload)
 
         # Discover backing ledger if present
@@ -871,12 +917,15 @@ def collect_physics_feedback_bundle(
             if (ldir / "measurements.jsonl").is_file():
                 if ldir not in ingested_ledgers:
                     ingested_ledgers.add(ldir)
-                    _ingest_ledger_into_accumulators(
+                    for name in sorted(_ingest_ledger_into_accumulators(
                         ldir, cid, accumulators, campaign_control_failed=ctrl_failed
-                    )
+                    )):
+                        _register_campaign(name)
                 used_ledger = True
                 break
 
+        if not used_ledger:
+            _register_campaign(cid)
         if isinstance(camp_payload, Mapping):
             stages = (
                 camp_payload.get("stages")
@@ -931,8 +980,8 @@ def collect_physics_feedback_bundle(
             cid = resolved_ld.parent.parent.name or f"ledger_{idx}"
         else:
             cid = resolved_ld.name or f"ledger_{idx}"
-        _register_campaign(cid)
-        _ingest_ledger_into_accumulators(resolved_ld, cid, accumulators)
+        for name in sorted(_ingest_ledger_into_accumulators(resolved_ld, cid, accumulators)):
+            _register_campaign(name)
 
     # 3. Ingest explicit handoff / PRISM summary JSON files
     for idx, raw_hp in enumerate(handoff_paths):
@@ -1143,8 +1192,8 @@ def _build_l1_prism_wiki_entry(
                 "md_ligand_rmsd_angstrom > 3.5 A or md_contact_occupancy < 0.30."
             ),
             compiled_guidance=(
-                "Audit 3D pocket anchor conservation via `md-complex interactions` (retaining "
-                "buried H-bond/contact recall >= 0.80) and escalate borderline poses to MD stability."
+                "Audit 3D pocket anchor conservation via `md-complex interactions` (buried contact recall >= 0.80) "
+                "and escalate borderline poses to MD."
             ),
             evidence_refs=evidence_refs,
         )
@@ -1168,8 +1217,8 @@ def _build_l1_prism_wiki_entry(
                 "or fep_dg_kcal_mol > 0.0 kcal/mol."
             ),
             compiled_guidance=(
-                "Guard polar desolvation balance locally with `md-chem profile` (cLogP/TPSA bands) "
-                "and require converged alchemical FEP confirmation before locking top-ranked leads."
+                "Guard polar desolvation balance with `md-chem profile` (cLogP/TPSA) and confirm top leads "
+                "with converged, high-overlap alchemical FEP."
             ),
             evidence_refs=evidence_refs,
         )
@@ -1191,8 +1240,8 @@ def _build_l1_prism_wiki_entry(
                 "strain_kcal_mol >= 4.5 kcal/mol paired with pose unbinding or unfavorable FEP ddG."
             ),
             compiled_guidance=(
-                "Enforce an internal conformational strain ceiling (strain_kcal_mol <= 4.5 kcal/mol) "
-                "during local 3D conformer pre-screening before spending high-fidelity MD/FEP."
+                "Enforce a conformational strain ceiling (strain_kcal_mol <= 4.5 kcal/mol vs scaffold baseline) "
+                "before spending high-fidelity MD/FEP."
             ),
             evidence_refs=evidence_refs,
         )
@@ -1235,8 +1284,8 @@ def _build_l1_prism_wiki_entry(
             "0.03 <= phase_space_overlap < 0.08 or fep_hysteresis_kcal_mol >= 1.0 kcal/mol."
         ),
         compiled_guidance=(
-            "Decompose large R-group jumps through conserved-core `md-chem mmp` intermediates "
-            "or add lambda windows so phase-space overlap remains >= 0.08."
+            "Treat borderline overlap (0.03..0.08) RBFE edges as uncertain (`md-chem mmp` intermediates/windows); "
+            "never hard-override consensus."
         ),
         evidence_refs=evidence_refs,
     )
@@ -1673,18 +1722,111 @@ def calibrate_uncertainty_router_from_physics(
         and bool(c.get("l0_passed", True))
     ]
 
-    # Prefer fep_ddg_kcal_mol when >= min_pairs candidates carry it, else fep_dg_kcal_mol, else md_ligand_rmsd_angstrom
-    metric_priority = ("fep_ddg_kcal_mol", "fep_dg_kcal_mol", "md_ligand_rmsd_angstrom")
-    chosen_phys_metric = "fep_ddg_kcal_mol"
-    for m_cand in metric_priority:
-        cnt = sum(
+    # Select ONE homogeneous physical unit axis for rank concordance & residual standardization
+    # so kcal/mol binding free energies and Angstrom MD RMSDs are NEVER mixed in one vector.
+    # Pure PRISM physical measurements (alchemical FEP free energies, explicit-solvent MD) take
+    # strict precedence over external experimental labels.
+    metric_priority = (
+        "fep_dg_kcal_mol",
+        "fep_ddg_kcal_mol",
+        "md_ligand_rmsd_angstrom",
+        "exp_dg_kcal_mol",
+    )
+    metric_counts = {
+        m: sum(
             1
             for c in admitted
-            if _to_finite_float((c.get("prism_measured") or {}).get(m_cand)) is not None
+            if _to_finite_float((c.get("prism_measured") or {}).get(m)) is not None
         )
-        if cnt >= min_pairs:
-            chosen_phys_metric = m_cand
-            break
+        for m in metric_priority
+    }
+    eligible_metrics = [m for m in metric_priority if metric_counts[m] >= min_pairs]
+    if eligible_metrics:
+        # Prefer highest-fidelity thermodynamic free energy whenever >= min_pairs exist;
+        # fall back to maximum coverage among remaining homogeneous metrics.
+        if "fep_dg_kcal_mol" in eligible_metrics:
+            chosen_phys_metric = "fep_dg_kcal_mol"
+        elif "fep_ddg_kcal_mol" in eligible_metrics:
+            chosen_phys_metric = "fep_ddg_kcal_mol"
+        else:
+            chosen_phys_metric = max(
+                eligible_metrics,
+                key=lambda m: (metric_counts[m], -metric_priority.index(m)),
+            )
+    else:
+        chosen_phys_metric = "fep_ddg_kcal_mol"
+
+    # L2 Multi-Engine Reliability Learning: compute empirical per-engine Spearman rank
+    # concordance strictly on the highest-fidelity homogeneous PRISM physical axis BEFORE
+    # conformal residual calibration. When L0-clean pairwise RBFE edges carry per-engine score
+    # deltas (`delta_<engine_key>`), calibrate engine reliability directly against pairwise
+    # alchemical `fep_ddg_kcal_mol` (B - A) without mixing absolute vs relative score scales.
+    engine_specs = (
+        ("gnina_cnn_affinity", True, -1.364),   # higher affinity -> more negative kcal/mol
+        ("unidock_score", False, 1.0),          # lower kcal/mol is better
+        ("gnina_vina_score", False, 1.0),       # lower kcal/mol is better
+    )
+    engine_kcal_scales = {k: scale for k, _higher, scale in engine_specs}
+    engine_rhos: dict[str, float] = {}
+    engine_cal_metric = chosen_phys_metric
+    engine_cal_pairs = 0
+
+    pairwise_engine_rhos: dict[str, float] = {}
+    pairwise_counts: list[int] = []
+    for eng_key, eng_higher, _scale in engine_specs:
+        delta_key = f"delta_{eng_key}"
+        eng_x: list[float] = []
+        eng_y: list[float] = []
+        for cand in admitted:
+            u_pred = cand.get("upstream_predicted") if isinstance(cand.get("upstream_predicted"), Mapping) else {}
+            p_meas = cand.get("prism_measured") if isinstance(cand.get("prism_measured"), Mapping) else {}
+            dv = _to_finite_float(u_pred.get(delta_key))
+            ddg = _to_finite_float(p_meas.get("fep_ddg_kcal_mol"))
+            if dv is not None and ddg is not None:
+                eng_x.append(dv if eng_higher else -dv)
+                eng_y.append(-ddg)
+        if len(eng_x) >= min_pairs:
+            pairwise_engine_rhos[eng_key] = round(_spearman_correlation(eng_x, eng_y), 4)
+            pairwise_counts.append(len(eng_x))
+
+    if pairwise_engine_rhos:
+        engine_rhos = pairwise_engine_rhos
+        engine_cal_metric = "fep_ddg_kcal_mol_pairwise"
+        engine_cal_pairs = max(pairwise_counts)
+    else:
+        for eng_key, eng_higher, _scale in engine_specs:
+            eng_x = []
+            eng_y = []
+            for cand in admitted:
+                u_pred = cand.get("upstream_predicted") if isinstance(cand.get("upstream_predicted"), Mapping) else {}
+                p_meas = cand.get("prism_measured") if isinstance(cand.get("prism_measured"), Mapping) else {}
+                ev = _to_finite_float(u_pred.get(eng_key))
+                tv = _to_finite_float(p_meas.get(chosen_phys_metric))
+                if ev is not None and tv is not None:
+                    eng_x.append(ev if eng_higher else -ev)
+                    eng_y.append(-tv)
+            if len(eng_x) >= min_pairs:
+                engine_rhos[eng_key] = round(_spearman_correlation(eng_x, eng_y), 4)
+                engine_cal_pairs = max(engine_cal_pairs, len(eng_x))
+
+    engine_weights: dict[str, float] = {}
+    if engine_rhos:
+        # Non-negative reliability weighting with mild Bayesian shrinkage strictly across
+        # positively correlated engines (r > 0); anti-correlated engines (r <= 0) receive 0.0
+        # so broken scorers are eliminated while valid multi-engine diversity is preserved.
+        prior_strength = 0.08
+        pos_rhos = {k: r for k, r in engine_rhos.items() if r > 0.0}
+        if pos_rhos:
+            raw_w = {
+                k: ((r**2 + prior_strength) if r > 0.0 else 0.0)
+                for k, r in engine_rhos.items()
+            }
+            tot_w = sum(raw_w.values())
+            engine_weights = {k: round(w / tot_w, 4) for k, w in raw_w.items()}
+        else:
+            # All engines weak/negative -> fall back to uniform
+            u_w = round(1.0 / len(engine_rhos), 4)
+            engine_weights = {k: u_w for k in engine_rhos}
 
     pairs: list[dict[str, Any]] = []
     score_fallbacks = (score_key, "docking_score", "score", "affinity")
@@ -1692,15 +1834,32 @@ def calibrate_uncertainty_router_from_physics(
         u_pred = cand.get("upstream_predicted") if isinstance(cand.get("upstream_predicted"), Mapping) else {}
         p_meas = cand.get("prism_measured") if isinstance(cand.get("prism_measured"), Mapping) else {}
 
-        up_score: float | None = None
+        raw_score: float | None = None
         for sk in score_fallbacks:
-            up_score = _to_finite_float(u_pred.get(sk))
-            if up_score is not None:
+            raw_score = _to_finite_float(u_pred.get(sk))
+            if raw_score is not None:
                 break
+
+        weighted_score: float | None = None
+        if engine_weights and not higher_is_better:
+            w_sum = 0.0
+            w_used = 0.0
+            for ek, ew in engine_weights.items():
+                if ew <= 0.0:
+                    continue
+                ev = _to_finite_float(u_pred.get(ek))
+                if ev is not None:
+                    w_sum += ew * (ev * engine_kcal_scales.get(ek, 1.0))
+                    w_used += ew
+            if w_used > 0.0:
+                weighted_score = w_sum / w_used
+
+        up_score = weighted_score if weighted_score is not None else raw_score
         if up_score is None:
             continue
 
         phys_val = _to_finite_float(p_meas.get(chosen_phys_metric))
+        phys_same_unit = phys_val is not None
         if phys_val is None:
             for alt_m in metric_priority:
                 phys_val = _to_finite_float(p_meas.get(alt_m))
@@ -1720,9 +1879,12 @@ def calibrate_uncertainty_router_from_physics(
                 "candidate_id": str(cand.get("candidate_id") or ""),
                 "campaign_id": str(cand.get("campaign_id") or ""),
                 "upstream_score": up_score,
+                "raw_upstream_score": raw_score if raw_score is not None else up_score,
+                "score_reweighted": weighted_score is not None,
                 "upstream_err": up_err,
                 "physically_viable": bool(cand.get("physically_viable")),
                 "physical_metric": phys_val,
+                "phys_same_unit": phys_same_unit,
             }
         )
 
@@ -1740,19 +1902,27 @@ def calibrate_uncertainty_router_from_physics(
 
     z_val = NormalDist().inv_cdf(1.0 - float(alpha) / 2.0)
 
-    # Convert both axes to higher-is-more-favorable for rank & conformal residual matching
+    # Convert both axes to higher-is-more-favorable for homogeneous-unit rank & conformal residuals
+    homo_pairs = [p for p in pairs if p["phys_same_unit"]]
+    rank_pairs = homo_pairs if len(homo_pairs) >= min_pairs else pairs
+    raw_up_fav_rank = [p["raw_upstream_score"] if higher_is_better else -p["raw_upstream_score"] for p in rank_pairs]
+    up_fav_rank = [p["upstream_score"] if higher_is_better else -p["upstream_score"] for p in rank_pairs]
+    phys_fav_rank = [-p["physical_metric"] for p in rank_pairs]
+    raw_rho = _spearman_correlation(raw_up_fav_rank, phys_fav_rank)
+    rho = _spearman_correlation(up_fav_rank, phys_fav_rank)
+    reweighted_applied = any(p["score_reweighted"] for p in pairs)
+
     up_fav = [p["upstream_score"] if higher_is_better else -p["upstream_score"] for p in pairs]
     phys_fav = [-p["physical_metric"] for p in pairs]
-    rho = _spearman_correlation(up_fav, phys_fav)
 
     ranked_by_up = sorted(zip(up_fav, pairs, strict=True), key=lambda item: -item[0])
     top_half = [p for _, p in ranked_by_up[: max(1, math.ceil(len(pairs) / 2))]]
     top_half_fpr = sum(1 for p in top_half if not p["physically_viable"]) / len(top_half)
 
-    mean_u = sum(up_fav) / len(up_fav)
-    mean_p = sum(phys_fav) / len(phys_fav)
-    std_u = math.sqrt(sum((x - mean_u) ** 2 for x in up_fav) / len(up_fav))
-    std_p = math.sqrt(sum((y - mean_p) ** 2 for y in phys_fav) / len(phys_fav))
+    mean_u = sum(up_fav_rank) / len(up_fav_rank)
+    mean_p = sum(phys_fav_rank) / len(phys_fav_rank)
+    std_u = math.sqrt(sum((x - mean_u) ** 2 for x in up_fav_rank) / len(up_fav_rank))
+    std_p = math.sqrt(sum((y - mean_p) ** 2 for y in phys_fav_rank) / len(phys_fav_rank))
 
     viable_favs = [
         (p["upstream_score"] if higher_is_better else -p["upstream_score"])
@@ -1763,7 +1933,7 @@ def calibrate_uncertainty_router_from_physics(
 
     score_residuals: list[float] = []
     std_residuals: list[float] = []
-    for u_f, p_f, item in zip(up_fav, phys_fav, pairs, strict=True):
+    for u_f, p_f, item in zip(up_fav_rank, phys_fav_rank, rank_pairs, strict=True):
         if std_u > 1e-9 and std_p > 1e-9:
             expected_u_f = mean_u + std_u * ((p_f - mean_p) / std_p)
             res = abs(u_f - expected_u_f)
@@ -1813,8 +1983,16 @@ def calibrate_uncertainty_router_from_physics(
 
         cal_pass += widen_buffer
         if viable:
-            min_viable_high = min(p["upstream_score"] + z_val * _eff_err(p) for p in viable)
-            cal_fail = min(cal_pass - 0.1 * max(score_span, 0.1), min_viable_high - 0.5 * widen_buffer)
+            viable_highs_list = [p["upstream_score"] + z_val * _eff_err(p) for p in viable]
+            if len(viable_highs_list) >= 5:
+                bound_viable_high = _conformal_quantile(
+                    viable_highs_list, float(target_false_accept_rate)
+                )
+            else:
+                bound_viable_high = min(viable_highs_list)
+            cal_fail = min(
+                cal_pass - 0.1 * max(score_span, 0.1), bound_viable_high - 0.5 * widen_buffer
+            )
         else:
             cal_fail = min(cal_pass, min(all_scores))
         cal_fail = min(cal_fail, cal_pass)
@@ -1839,8 +2017,16 @@ def calibrate_uncertainty_router_from_physics(
 
         cal_pass -= widen_buffer
         if viable:
-            max_viable_low = max(p["upstream_score"] - z_val * _eff_err(p) for p in viable)
-            cal_fail = max(cal_pass + 0.1 * max(score_span, 0.1), max_viable_low + 0.5 * widen_buffer)
+            viable_lows_list = [p["upstream_score"] - z_val * _eff_err(p) for p in viable]
+            if len(viable_lows_list) >= 5:
+                bound_viable_low = _conformal_quantile(
+                    viable_lows_list, 1.0 - float(target_false_accept_rate)
+                )
+            else:
+                bound_viable_low = max(viable_lows_list)
+            cal_fail = max(
+                cal_pass + 0.1 * max(score_span, 0.1), bound_viable_low + 0.5 * widen_buffer
+            )
         else:
             cal_fail = max(cal_pass, max(all_scores))
         cal_fail = max(cal_fail, cal_pass)
@@ -1864,7 +2050,9 @@ def calibrate_uncertainty_router_from_physics(
         "viable_count": len(viable),
         "falsified_count": len(falsified),
         "physical_rank_metric": chosen_phys_metric,
+        "raw_spearman_rho": round(raw_rho, 4),
         "spearman_rho": round(rho, 4),
+        "score_reweighted_for_calibration": bool(reweighted_applied),
         "top_half_false_positive_rate": round(top_half_fpr, 4),
         "empirical_sigma_floor": round(empirical_sigma_floor, 4),
         "uncertainty_inflation_factor": round(inflation_factor, 4),
@@ -1872,6 +2060,10 @@ def calibrate_uncertainty_router_from_physics(
         "fail_threshold": round(cal_fail, 4),
         "historical_false_accept_rate": round(hist_far, 4),
         "low_correlation_widening_applied": bool(low_corr_widening),
+        "engine_calibration_metric": engine_cal_metric,
+        "engine_calibration_pair_count": engine_cal_pairs,
+        "engine_spearman_rho": engine_rhos,
+        "engine_weights": engine_weights,
         "calibrated_utc": _utc_now_iso(),
     }
 

@@ -10,6 +10,7 @@ from typing import Any
 
 from md_harness.ledger.models import MeasurementRecord
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+from md_harness.verifier._pillar_cards import REPORT_SCHEMAS
 from md_harness.verifier.critic import resolve_disagreement
 
 from .cat_to_prism import (
@@ -17,6 +18,7 @@ from .cat_to_prism import (
     attach_artifact_idempotent,
     parse_molblock,
     register_candidate_idempotent,
+    sha256_bytes,
     sha256_file,
     split_sdf_records,
     utc_iso,
@@ -488,6 +490,10 @@ def _summary_rows(data: Any) -> list[Mapping[str, Any]]:
     if isinstance(data, list):
         return [item for item in data if isinstance(item, Mapping)]
     if isinstance(data, Mapping):
+        if data.get("schema") == REPORT_SCHEMAS["prism"]:
+            # The reviewer checks records. A different alias must never take precedence.
+            rows = data.get("records")
+            return [r for r in rows if isinstance(r, Mapping)] if isinstance(rows, list) else []
         for container_key in (
             "measurements",
             "results",
@@ -523,10 +529,12 @@ def extract_prism_measurements(summary_path: str | Path) -> dict[str, Any]:
             ],
         }
 
-    file_hash, file_bytes = sha256_file(path)
+    file_hash = None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = path.read_bytes()
+        file_hash, file_bytes = sha256_bytes(raw), len(raw)
+        data = json.loads(raw)
+    except (OSError, ValueError) as exc:
         return {
             "ok": False,
             "summary_path": str(path),
@@ -1363,6 +1371,7 @@ def build_prism_to_cat_handoff(
     *,
     generation_manifest: str | Path | None = None,
     summary_paths: Sequence[str | Path] = (),
+    expected_summary_hashes: Mapping[Path, str] | None = None,
     models: Sequence[str] | None = None,
     only_pass: bool = False,
     strict: bool = False,
@@ -1411,6 +1420,12 @@ def build_prism_to_cat_handoff(
 
     for sp in summary_paths:
         sres = extract_prism_measurements(sp)
+        if expected_summary_hashes is not None and (
+            not sres["summary_sha256"]
+            or expected_summary_hashes.get(Path(sres["summary_path"])) != sres["summary_sha256"]
+        ):
+            errors.append({"code": "SUMMARY_CHANGED", "message": "Summary changed after review"})
+            continue
         summary_provenance.append(
             {
                 "path": sres["summary_path"],

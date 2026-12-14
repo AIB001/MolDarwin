@@ -1,13 +1,57 @@
+# MolDarwin (`mol-lab`) root .gitignore
+
+# Python bytecode, build artifacts & caches
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-.DS_Store
+.coverage
+htmlcov/
+
+# Virtual environments
 .venv/
 venv/
-build/
-dist/
-*.egg-info/
-.md_harness/
+env/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Secrets, credentials & local API relay configuration
+.env
+.env.*
+!.env.example
+*relay-env*
+*.pem
+*.key
+
+# Runtime sandboxes, evaluator vaults, logs & simulation scratch
+# (Runtime campaigns and benchmark outputs must never be committed to the Dev Repo.)
+runs/
+workspaces/
+datasets/
+knowledge_bank/
+mol-lab-sandboxes/
+mol-lab-vault/
+*.log
+*.tmp
+*.bak
+nohup.out
+#*#
+step*.pdb
+core.*
+
+# Read-only upstream reference & lossless historical archives
+etalon/
+archive/

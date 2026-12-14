@@ -400,7 +400,7 @@ def test_subagent_timeout_and_strict_3072_byte_receipt_cap(tmp_path: Path) -> No
         "import json; "
         "print(json.dumps({"
         "'status': 'ok', "
-        "'summary': '分子筛选报告-' * 4000, "
+        "'summary': 'molecular-screening-ΔG-μM-Å-' * 4000, "
         "'artifacts': [{'path': f'/tmp/a_{i}.sdf', 'kind': 'sdf', 'sha256': 'a'*64} for i in range(40)], "
         "'metrics': {f'k_{i}': 'v'*200 for i in range(30)}, "
         "'warnings': [f'warn_{i}_' + 'x'*150 for i in range(25)]"

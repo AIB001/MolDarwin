@@ -1,0 +1,87 @@
+{
+  "schema": "md-nmi-gpu-queue/1",
+  "campaign": "tier2_litpcba_10targets",
+  "description": "Tier-2 unbiased LIT-PCBA 4-arm evaluation (B0 UniDock, B1 GNINA CNN, B2 Naive Consensus, B3 Full MolOrigin+MolCat+PoseBusters+ShortcutAudit) across 10 diverse targets.",
+  "jobs": [
+    {
+      "job_id": "t2_ESR1_ago",
+      "tier": "tier2",
+      "target": "ESR1_ago",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier2-virtual-screening/run_tier2_litpcba_eval.py --target-dir /data3/zx/mol-lab-vnext/datasets/lit-pcba/ESR1_ago --out-dir /data3/zx/mol-lab-vnext/runs/tier2_litpcba_v1/ESR1_ago --gpu {gpu} --max-actives 150 --max-inactives 1500 --gnina-top-k 200"
+    },
+    {
+      "job_id": "t2_ESR1_ant",
+      "tier": "tier2",
+      "target": "ESR1_ant",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier2-virtual-screening/run_tier2_litpcba_eval.py --target-dir /data3/zx/mol-lab-vnext/datasets/lit-pcba/ESR1_ant --out-dir /data3/zx/mol-lab-vnext/runs/tier2_litpcba_v1/ESR1_ant --gpu {gpu} --max-actives 150 --max-inactives 1500 --gnina-top-k 200"
+    },
+    {
+      "job_id": "t2_MAPK1",
+      "tier": "tier2",
+      "target": "MAPK1",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier2-virtual-screening/run_tier2_litpcba_eval.py --target-dir /data3/zx/mol-lab-vnext/datasets/lit-pcba/MAPK1 --out-dir /data3/zx/mol-lab-vnext/runs/tier2_litpcba_v1/MAPK1 --gpu {gpu} --max-actives 150 --max-inactives 1500 --gnina-top-k 200"
+    },
+    {
+      "job_id": "t2_PPARG",
+      "tier": "tier2",
+      "target": "PPARG",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier2-virtual-screening/run_tier2_litpcba_eval.py --target-dir /data3/zx/mol-lab-vnext/datasets/lit-pcba/PPARG --out-dir /data3/zx/mol-lab-vnext/runs/tier2_litpcba_v1/PPARG --gpu {gpu} --max-actives 150 --max-inactives 1500 --gnina-top-k 200"
+    },
+    {
+      "job_id": "t2_PKM2",
+      "tier": "tier2",
+      "target": "PKM2",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier2-virtual-screening/run_tier2_litpcba_eval.py --target-dir /data3/zx/mol-lab-vnext/datasets/lit-pcba/PKM2 --out-dir /data3/zx/mol-lab-vnext/runs/tier2_litpcba_v1/PKM2 --gpu {gpu} --max-actives 150 --max-inactives 1500 --gnina-top-k 200"
+    },
+    {
+      "job_id": "t2_IDH1",
+      "tier": "tier2",
+      "target": "IDH1",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier2-virtual-screening/run_tier2_litpcba_eval.py --target-dir /data3/zx/mol-lab-vnext/datasets/lit-pcba/IDH1 --out-dir /data3/zx/mol-lab-vnext/runs/tier2_litpcba_v1/IDH1 --gpu {gpu} --max-actives 150 --max-inactives 1500 --gnina-top-k 200"
+    },
+    {
+      "job_id": "t2_GBA",
+      "tier": "tier2",
+      "target": "GBA",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier2-virtual-screening/run_tier2_litpcba_eval.py --target-dir /data3/zx/mol-lab-vnext/datasets/lit-pcba/GBA --out-dir /data3/zx/mol-lab-vnext/runs/tier2_litpcba_v1/GBA --gpu {gpu} --max-actives 150 --max-inactives 1500 --gnina-top-k 200"
+    },
+    {
+      "job_id": "t2_ALDH1",
+      "tier": "tier2",
+      "target": "ALDH1",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier2-virtual-screening/run_tier2_litpcba_eval.py --target-dir /data3/zx/mol-lab-vnext/datasets/lit-pcba/ALDH1 --out-dir /data3/zx/mol-lab-vnext/runs/tier2_litpcba_v1/ALDH1 --gpu {gpu} --max-actives 150 --max-inactives 1500 --gnina-top-k 200"
+    },
+    {
+      "job_id": "t2_KAT2A",
+      "tier": "tier2",
+      "target": "KAT2A",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier2-virtual-screening/run_tier2_litpcba_eval.py --target-dir /data3/zx/mol-lab-vnext/datasets/lit-pcba/KAT2A --out-dir /data3/zx/mol-lab-vnext/runs/tier2_litpcba_v1/KAT2A --gpu {gpu} --max-actives 150 --max-inactives 1500 --gnina-top-k 200"
+    },
+    {
+      "job_id": "t2_ADRB2",
+      "tier": "tier2",
+      "target": "ADRB2",
+      "gpus_needed": 1,
+      "min_free_mib": 16000,
+      "cmd": "python /data3/zx/mol-lab-vnext/benchmarks/tier2-virtual-screening/run_tier2_litpcba_eval.py --target-dir /data3/zx/mol-lab-vnext/datasets/lit-pcba/ADRB2 --out-dir /data3/zx/mol-lab-vnext/runs/tier2_litpcba_v1/ADRB2 --gpu {gpu} --max-actives 150 --max-inactives 1500 --gnina-top-k 200"
+    }
+  ]
+}

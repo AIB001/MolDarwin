@@ -1,6 +1,9 @@
-# PRISM 工作区（支柱三）
+# PRISM (Pillar 3: Standalone Explicit-Solvent MD & Alchemical RBFE FEP Physics Engine)
 
-- **职责边界**：3D SBDD 分子生成（`prism/generation`）、局部图编辑、显式溶剂 MD / FEP / MM-PBSA / PMF / REST2 与轨迹分析（参见 `../etalon/docs/thin-harness/THREE_PILLAR_BOUNDARY.md`）。
-- **只读上游快照**：`../etalon/asset/prism/`（`1.2.0`，禁止在 `etalon/asset/` 内直接修改）。
-- **子目录**：
-  - `benchmarks/`：预留用于后续 MD / FEP / 3D 生成类 benchmark 的独立数据、脚本与结果封装。
+- **100% Standalone & Installable**: Self-contained `pyproject.toml`, `setup.py`, `prism/` (GROMACS system builder, force-field parameterization, MD/FEP/MM-PBSA/3D generation), MolDarwin physics hardening and readout kernel ([`physics_readout.py`](physics_readout.py), re-exported as `prism.physics_readout`), and thin runner ([`runner.py`](runner.py), re-exported as `prism.runner`). Operates cleanly with zero `etalon/` runtime dependency.
+- **MolDarwin Native Physics Kernel ([`physics_readout.py`](physics_readout.py))**:
+  - `patch_prism_fep_for_hardware`: Integrates with `md-gpu plan` to auto-adapt to Blackwell `sm_120`, enforcing bidirectional coupled soft-core lambda schedules (`0.00..1.00`, `sc-coul=yes`, `sc-sigma=0.3`), `dt=0.001` under `constraints=none`, `C-rescale`, invariant dummy masses, GPU ID pinning, and `-cpi` checkpoint resumption.
+  - Automatic 2-stage energy minimization (`steep` -> `cg` fallback when `Fmax > 1000`) and `-pin off` multi-slot GPU packing safety.
+  - Biophysical stability classification distinguishing `STABLE_BOUND`, `PROTEIN_CONFORMATIONAL_DRIFT`, `POSE_UNBINDING`, and `KINETIC_TRAP_CONTACT_LOSS`.
+  - Two-replica crystal positive-control gate (`control_gate`), BAR/TI/MBAR (`alchemlyb`), phase-space overlap, forward/reverse hysteresis, and weighted-MLE thermodynamic cycle closure.
+- **Install**: `pip install -e ./prism`
