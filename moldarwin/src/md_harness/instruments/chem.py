@@ -1501,6 +1501,114 @@ def screen_analog_funnel(
     }
 
 
+def protonate_smiles_at_ph(
+    smiles_list: list[str],
+    *,
+    ph: float = 7.4,
+    ph_tolerance: float = 0.5,
+    max_variants: int = 8,
+) -> dict[str, Any]:
+    """Audit and enumerate physiological pH protonation microspecies via lazy Dimorphite-DL/RDKit."""
+    rdk = try_import_rdkit()
+    if rdk is None:
+        return missing_dependency_payload(package="rdkit", command="md-chem protonate")
+    Chem = importlib.import_module("rdkit.Chem")
+
+    dimorphite = None
+    backend = "rdkit_fallback"
+    try:
+        dimorphite = importlib.import_module("dimorphite_dl")
+        if hasattr(dimorphite, "protonate_smiles") or hasattr(dimorphite, "DimorphiteDL"):
+            backend = "dimorphite_dl"
+    except Exception:
+        dimorphite = None
+
+    min_ph = round(float(ph) - float(ph_tolerance), 3)
+    max_ph = round(float(ph) + float(ph_tolerance), 3)
+    records: list[dict[str, Any]] = []
+    mismatch_count = 0
+
+    for idx, raw in enumerate(smiles_list):
+        smi = str(raw or "").strip()
+        mol = Chem.MolFromSmiles(smi) if smi else None
+        if mol is None:
+            records.append({"index": idx, "input_smiles": smi, "valid": False, "error": "INVALID_SMILES"})
+            continue
+        can_in = Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
+        q_in = int(Chem.GetFormalCharge(mol))
+        raw_vars: list[str] = []
+        if dimorphite is not None:
+            try:
+                if hasattr(dimorphite, "protonate_smiles"):
+                    raw_vars = list(
+                        dimorphite.protonate_smiles(
+                            can_in,
+                            ph_min=min_ph,
+                            ph_max=max_ph,
+                            max_variants=int(max_variants),
+                            precision=0.5,
+                        )
+                        or []
+                    )
+                elif hasattr(dimorphite, "DimorphiteDL"):
+                    runner = dimorphite.DimorphiteDL(
+                        min_ph=min_ph,
+                        max_ph=max_ph,
+                        max_variants=int(max_variants),
+                        pka_precision=0.5,
+                    )
+                    raw_vars = list(runner.protonate(can_in) or [])
+            except Exception:
+                raw_vars = []
+
+        variants: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for v in raw_vars or [can_in]:
+            vm = Chem.MolFromSmiles(str(v))
+            if vm is None:
+                continue
+            vcan = Chem.MolToSmiles(vm, isomericSmiles=True, canonical=True)
+            if vcan in seen:
+                continue
+            seen.add(vcan)
+            variants.append({"smiles": vcan, "formal_charge": int(Chem.GetFormalCharge(vm))})
+        if not variants:
+            variants = [{"smiles": can_in, "formal_charge": q_in}]
+
+        valid_charges = {v["formal_charge"] for v in variants}
+        if q_in in valid_charges:
+            dominant = next(v for v in variants if v["formal_charge"] == q_in)
+            mismatch = False
+        else:
+            dominant = variants[0]
+            mismatch = True
+            mismatch_count += 1
+
+        records.append(
+            {
+                "index": idx,
+                "input_smiles": can_in,
+                "valid": True,
+                "input_formal_charge": q_in,
+                "dominant_smiles": dominant["smiles"],
+                "dominant_formal_charge": dominant["formal_charge"],
+                "charge_mismatch": mismatch,
+                "variants": variants,
+            }
+        )
+
+    return {
+        "ok": True,
+        "schema": "md-chem-protonate/1",
+        "backend": backend,
+        "ph": float(ph),
+        "ph_range": [min_ph, max_ph],
+        "count": len(records),
+        "charge_mismatch_count": mismatch_count,
+        "records": records,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="md-chem",
@@ -1546,6 +1654,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_fun.add_argument("--transforms", default=None, help="Optional comma-separated transform names or categories.")
     p_fun.add_argument("--json", action="store_true", help="Emit JSON output (always enabled).")
 
+    p_prot = sub.add_parser(
+        "protonate",
+        help="Audit and enumerate physiological pH protonation microspecies via lazy Dimorphite-DL.",
+    )
+    p_prot.add_argument("--smiles", nargs="*", default=[], help="One or more SMILES strings.")
+    p_prot.add_argument("--input", default=None, help="Optional file of SMILES (.smi/.txt/.csv/.tsv/.json).")
+    p_prot.add_argument("--ph", type=float, default=7.4, help="Target physiological pH (default: 7.4).")
+    p_prot.add_argument("--ph-tolerance", type=float, default=0.5, help="Half-width of pH window (default: 0.5).")
+    p_prot.add_argument("--max-variants", type=int, default=8, help="Max protonation variants per molecule (default: 8).")
+    p_prot.add_argument("--json", action="store_true", help="Emit JSON output (always enabled).")
+
     return parser
 
 
@@ -1589,6 +1708,18 @@ def main(argv: list[str] | None = None) -> int:
                 max_analogs=args.max_analogs,
                 top=args.top,
                 transforms=tlist,
+            )
+        elif args.subcommand == "protonate":
+            smis = list(args.smiles or [])
+            if args.input:
+                smis.extend(s for s, _ in parse_smiles_lines(args.input))
+            if not smis:
+                raise ValueError("Provide at least one SMILES via --smiles or --input.")
+            result = protonate_smiles_at_ph(
+                smis,
+                ph=args.ph,
+                ph_tolerance=args.ph_tolerance,
+                max_variants=args.max_variants,
             )
         else:
             result = {"ok": False, "error": "UNKNOWN_SUBCOMMAND", "subcommand": args.subcommand}

@@ -220,6 +220,7 @@ def _patch_fep_for_blackwell(
     parallel_windows: int = 1,
     vdw_potential_switch: bool = True,
     adaptive_windows: bool = False,
+    schedule_mode: str = "scurve",
 ) -> dict[str, Any]:
     """Delegate FEP hardware hardening & Blackwell sm_120 acceleration natively to MolDarwin PRISM."""
     mol_lab = Path(os.environ.get("MOL_LAB_ROOT", "/data3/zx/mol-lab-vnext"))
@@ -240,6 +241,7 @@ def _patch_fep_for_blackwell(
         parallel_windows=parallel_windows,
         vdw_potential_switch=vdw_potential_switch,
         adaptive_windows=adaptive_windows,
+        schedule_mode=schedule_mode,
     )
 
 
@@ -252,6 +254,7 @@ def run_fep_edge(
     lig_b_mol2: Path,
     edge_dir: Path,
     gpu_id: int,
+    gpu_ids: list[int] | None = None,
     window_ns: float,
     n_windows: int,
     omp_threads: int,
@@ -270,6 +273,8 @@ def run_fep_edge(
     cofactor_path: Path | None = None,
     vdw_potential_switch: bool = True,
     adaptive_windows: bool = False,
+    schedule_mode: str = "scurve",
+    verify_protonation_ph: float | None = 7.4,
 ) -> dict[str, Any]:
     edge_dir.mkdir(parents=True, exist_ok=True)
     fep_root = edge_dir / "GMX_PROLIG_FEP"
@@ -325,11 +330,14 @@ def run_fep_edge(
         except Exception:
             pass
 
+    gpu_pool = [int(g) for g in gpu_ids] if gpu_ids else [int(gpu_id)]
+    primary_gpu = gpu_pool[0]
     env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    env["PRISM_TARGET_GPU_ID"] = str(gpu_id)
+    env["CUDA_VISIBLE_DEVICES"] = str(primary_gpu)
+    env["PRISM_TARGET_GPU_ID"] = str(primary_gpu)
+    env["PRISM_GPU_IDS"] = ",".join(str(g) for g in gpu_pool)
     env["PRISM_GPU_ID"] = "0"
-    env["PRISM_NUM_GPUS"] = "1"
+    env["PRISM_NUM_GPUS"] = str(len(gpu_pool))
     env["PRISM_PARALLEL_WINDOWS"] = str(max(1, int(parallel_windows)))
     env["PRISM_OMP_THREADS"] = str(omp_threads)
     env["PRISM_MDRUN_UPDATE_MODE"] = "cpu"
@@ -337,6 +345,35 @@ def run_fep_edge(
     env["MKL_NUM_THREADS"] = "1"
     if ff_cache_dir is not None:
         env["PRISM_LIGAND_FF_CACHE"] = str(ff_cache_dir)
+
+    # Pre-flight L0+ edge audit (protonation consistency + complexity/bridge suggestion + 5 A water proximity)
+    protonation_audit: dict[str, Any] | None = None
+    preflight_audit: dict[str, Any] | None = None
+    try:
+        from prism.physics_readout import preflight_fep_edge_and_suggest_bridge
+
+        preflight_audit = preflight_fep_edge_and_suggest_bridge(
+            lig_a_mol2,
+            lig_b_mol2,
+            from_id=lig_a_id,
+            to_id=lig_b_id,
+            receptor_pdb=receptor_pdb,
+            cofactor_path=cofactor_path,
+        )
+    except Exception:
+        preflight_audit = None
+    if verify_protonation_ph is not None:
+        try:
+            prism_pkg = str(mol_lab / "prism")
+            if prism_pkg not in sys.path:
+                sys.path.insert(0, prism_pkg)
+            from prism.fep.modeling.protonation import audit_fep_pair_protonation
+
+            protonation_audit = audit_fep_pair_protonation(
+                lig_a_mol2, lig_b_mol2, ph=float(verify_protonation_ph)
+            )
+        except Exception:
+            protonation_audit = None
 
     # Step 1: Build PRISM FEP scaffold (skip if already built; cap OpenMP during sqm/antechamber)
     if not (fep_root / "bound" / "repeat1" / "run_prod_standard.sh").exists():
@@ -373,6 +410,7 @@ def run_fep_edge(
         parallel_windows=parallel_windows,
         vdw_potential_switch=vdw_potential_switch,
         adaptive_windows=adaptive_windows,
+        schedule_mode=schedule_mode,
     )
     eff_n_windows = int(patch_info.get("n_windows", n_windows))
 
@@ -406,6 +444,7 @@ def run_fep_edge(
                         parallel_windows=parallel_windows,
                         vdw_potential_switch=vdw_potential_switch,
                         adaptive_windows=False,
+                        schedule_mode=schedule_mode,
                     )
                 try:
                     if not (leg_dir / "build" / "npt.gro").exists() and (leg_dir / "run_build_equil.sh").exists():
@@ -415,9 +454,12 @@ def run_fep_edge(
                             cwd=leg_dir,
                             log_path=edge_dir / f"fep_{leg}_equil.log",
                         )
+                    prod_env = dict(leg_env)
+                    if len(gpu_pool) > 1 and not (leg == "unbound" and patch_info.get("unbound_on_cpu")):
+                        prod_env.pop("CUDA_VISIBLE_DEVICES", None)
                     _run(
                         ["bash", str(leg_dir / "run_prod_standard.sh")],
-                        env=leg_env,
+                        env=prod_env,
                         cwd=leg_dir,
                         log_path=edge_dir / f"fep_{leg}_run.log",
                     )
@@ -486,14 +528,14 @@ def run_fep_edge(
         and (overlap is None or float(overlap) >= 0.03)
     )
 
-    from prism.physics_readout import audit_fep_physics_l0_plus
+    from prism.physics_readout import audit_fep_physics_l0_plus, record_fep_calibration_to_ledger
 
     l0_plus_audit = audit_fep_physics_l0_plus(
         edge_dir,
         expected_cofactor=bool(cofactor_path is not None),
     )
 
-    return {
+    edge_payload = {
         "edge": f"{lig_a_id}->{lig_b_id}",
         "from_id": lig_a_id,
         "to_id": lig_b_id,
@@ -506,13 +548,27 @@ def run_fep_edge(
         "topology_l0_passed": topo_ok,
         "topology_l0_audit": topo_audit,
         "physics_l0_plus_audit": l0_plus_audit,
+        "preflight_audit": preflight_audit,
+        "protonation_audit": protonation_audit,
         "converged": converged,
         "l0_passed": l0_pass,
         "n_windows_used": eff_n_windows,
+        "gpu_pool": gpu_pool,
+        "schedule_mode": schedule_mode,
         "wall_s": round(time.monotonic() - t0, 2),
         "patch_info": patch_info,
         "summary_path": str(summary_out),
     }
+    try:
+        edge_payload["ledger_calibration"] = record_fep_calibration_to_ledger(
+            ledger_dir,
+            edge_payload,
+            protonation_audit=protonation_audit,
+            preflight_audit=preflight_audit,
+        )
+    except Exception:
+        pass
+    return edge_payload
 
 
 def main() -> int:
@@ -527,6 +583,7 @@ def main() -> int:
     parser.add_argument("--data-root", type=Path, default=data_default)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--gpus", type=str, default=None, help="Optional comma-separated GPU pool for a single edge (e.g. '0,1,2')")
     parser.add_argument("--window-ns", type=float, default=0.5, help="Production time per lambda window (ns)")
     parser.add_argument("--n-windows", type=int, default=21, help="Coupled soft-core lambda windows (default 21 => dLambda=0.05)")
     parser.add_argument("--max-edges", type=int, default=None, help="Optional edge cap (e.g. 1 for smoke test)")
@@ -538,6 +595,8 @@ def main() -> int:
     parser.add_argument("--lff", choices=["gaff2", "openff"], default="gaff2", help="Ligand force field (gaff2 or openff Sage 2.2 + NAGL)")
     parser.add_argument("--charge-strategy", choices=["none", "mean", "ref", "mut"], default="none", help="Hybrid common-atom charge strategy (default: none)")
     parser.add_argument("--crystal-water", choices=["pocket", "all", "none"], default="pocket", help="Crystal water retention policy (default: pocket)")
+    parser.add_argument("--schedule-mode", choices=["scurve", "blended_scurve", "cosine", "linear"], default="scurve", help="Lambda spacing distribution (default: scurve)")
+    parser.add_argument("--verify-protonation-ph", type=float, default=7.4, help="Physiological pH for Dimorphite-DL protonation audit (default: 7.4)")
     parser.add_argument("--adaptive-windows", action="store_true", help="Adapt lambda window count (12/16/21/24) to perturbation size")
     parser.add_argument("--no-potential-switch", action="store_true", help="Disable LJ Potential-switch modifier")
     parser.add_argument("--no-cofactor", action="store_true", help="Skip automatic target cofactor.sdf inclusion")
@@ -576,6 +635,11 @@ def main() -> int:
 
     cofactor_path = None if args.no_cofactor else _prepare_cofactor_file(tdir, prep_dir, prefer_sdf=prefer_sdf)
 
+    gpu_pool = (
+        [int(tok.strip()) for tok in args.gpus.split(",") if tok.strip()]
+        if args.gpus
+        else [int(args.gpu)]
+    )
     ff_cache_dir = prep_dir / "_ligand_ff_cache"
     results: list[dict[str, Any]] = []
     for lig_a, lig_b in chosen:
@@ -587,7 +651,8 @@ def main() -> int:
             lig_b_id=lig_b,
             lig_b_mol2=lig_file_map[lig_b],
             edge_dir=args.out_dir / f"edge_{lig_a}_to_{lig_b}",
-            gpu_id=args.gpu,
+            gpu_id=gpu_pool[0],
+            gpu_ids=gpu_pool,
             window_ns=args.window_ns,
             n_windows=args.n_windows,
             omp_threads=args.omp_threads,
@@ -606,6 +671,8 @@ def main() -> int:
             cofactor_path=cofactor_path,
             vdw_potential_switch=not bool(args.no_potential_switch),
             adaptive_windows=bool(args.adaptive_windows),
+            schedule_mode=args.schedule_mode,
+            verify_protonation_ph=args.verify_protonation_ph,
         )
         results.append(res)
 

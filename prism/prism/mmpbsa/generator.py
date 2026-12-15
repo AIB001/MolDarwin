@@ -98,11 +98,19 @@ class MMPBSAGenerator:
     # mmpbsa.in
     # ------------------------------------------------------------------
 
-    def generate_input(self):
+    def generate_input(self, *, max_frames: int = 100, keep_files: int = 0):
         """Generate mmpbsa.in input file.
 
         When gmx2amber=False, generates gmx_MMPBSA format (with forcefields, solvated_trajectory).
         When gmx2amber=True, generates AMBER MMPBSA.py format (no gmx_MMPBSA-specific fields).
+
+        Parameters
+        ----------
+        max_frames : int
+            Target maximum frame count evaluated across the trajectory (default: 100),
+            preventing unbounded 9,999,999-frame PB solves on long trajectories.
+        keep_files : int
+            Intermediate file retention level (default: 0 to avoid multi-GB scratch bloat).
 
         Returns
         -------
@@ -110,8 +118,10 @@ class MMPBSAGenerator:
             Path to the generated mmpbsa.in file.
         """
         if self.is_trajectory:
-            interval = max(1, int(1000 / self.trajectory_interval_ps))
-            startframe, endframe = 1, 9999999
+            total_frames = max(1, int(round((float(self.traj_ns) * 1000.0) / max(1.0, float(self.trajectory_interval_ps)))))
+            interval = max(1, int(round(total_frames / max(1, int(max_frames)))))
+            startframe = max(1, int(round(total_frames * 0.2))) if total_frames >= 10 else 1
+            endframe = total_frames
         else:
             startframe, endframe, interval = 1, 1, 1
 
@@ -125,8 +135,8 @@ class MMPBSAGenerator:
   endframe = {endframe}
   interval = {interval}
   strip_mask = :WAT,SOL,HOH,Cl-,CL,Na+,NA,K+,K,MG,CA,ZN,SOD,CLA
-  keep_files = 2
-  verbose = 2
+  keep_files = {int(keep_files)}
+  verbose = 1
 /
 &pb
   istrng = 0.15
@@ -155,8 +165,8 @@ class MMPBSAGenerator:
   temperature = {self.temperature}
   PBRadii = 4
   solvated_trajectory = 1
-  keep_files = 2
-  verbose = 2
+  keep_files = {int(keep_files)}
+  verbose = 1
 /
 &pb
   istrng = 0.15
@@ -234,7 +244,7 @@ GMX=${{GMX:-gmx}}
 # --- Hardware detection (portable; nothing about this host is hardcoded) ---
 NTOMP="${{OMP_NUM_THREADS:-$(nproc 2>/dev/null || echo 1)}}"
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
-    GPU_ARGS="-nb gpu -bonded gpu -pme gpu -gpu_id 0"
+    GPU_ARGS="-nb gpu -bonded gpu -pme gpu -update gpu -gpu_id 0"
 else
     GPU_ARGS=""
 fi
@@ -360,15 +370,32 @@ fi
 
 echo "Using groups: Protein=$PROTEIN_GROUP, LIG=$LIG_GROUP"
 
-gmx_MMPBSA -O \\
-  -i mmpbsa.in \\
-  -cs {cs_path} \\
-  -ci index.ndx \\
-  -cg $PROTEIN_GROUP $LIG_GROUP \\
-  -ct {ct_path} \\
-  -cp topol.top \\
-  -o FINAL_RESULTS_MMPBSA.dat \\
-  -eo FINAL_RESULTS_MMPBSA.csv
+MMPBSA_PROCS="${{PRISM_MMPBSA_PROCS:-$(nproc 2>/dev/null || echo 1)}}"
+if [ "$MMPBSA_PROCS" -gt 8 ]; then
+    MMPBSA_PROCS=8
+fi
+if command -v mpirun >/dev/null 2>&1 && [ "$MMPBSA_PROCS" -gt 1 ]; then
+    echo "Running gmx_MMPBSA with MPI ($MMPBSA_PROCS ranks)..."
+    mpirun -np "$MMPBSA_PROCS" gmx_MMPBSA -O \\
+      -i mmpbsa.in \\
+      -cs {cs_path} \\
+      -ci index.ndx \\
+      -cg $PROTEIN_GROUP $LIG_GROUP \\
+      -ct {ct_path} \\
+      -cp topol.top \\
+      -o FINAL_RESULTS_MMPBSA.dat \\
+      -eo FINAL_RESULTS_MMPBSA.csv
+else
+    gmx_MMPBSA -O \\
+      -i mmpbsa.in \\
+      -cs {cs_path} \\
+      -ci index.ndx \\
+      -cg $PROTEIN_GROUP $LIG_GROUP \\
+      -ct {ct_path} \\
+      -cp topol.top \\
+      -o FINAL_RESULTS_MMPBSA.dat \\
+      -eo FINAL_RESULTS_MMPBSA.csv
+fi
 
 echo ""
 echo "======================================================"
@@ -439,14 +466,30 @@ echo "======================================================"
 echo "Starting MM/PBSA calculation (AMBER MMPBSA.py)..."
 echo "======================================================"
 
-MMPBSA.py -O \\
-  -i mmpbsa.in \\
-  -sp solvated.prmtop \\
-  -cp complex.prmtop \\
-  -rp receptor.prmtop \\
-  -lp ligand.prmtop \\
-  -y {ct_path} \\
-  -o FINAL_RESULTS_MMPBSA.dat
+MMPBSA_PROCS="${{PRISM_MMPBSA_PROCS:-$(nproc 2>/dev/null || echo 1)}}"
+if [ "$MMPBSA_PROCS" -gt 8 ]; then
+    MMPBSA_PROCS=8
+fi
+if command -v mpirun >/dev/null 2>&1 && command -v MMPBSA.py.MPI >/dev/null 2>&1 && [ "$MMPBSA_PROCS" -gt 1 ]; then
+    echo "Running MMPBSA.py.MPI ($MMPBSA_PROCS ranks)..."
+    mpirun -np "$MMPBSA_PROCS" MMPBSA.py.MPI -O \\
+      -i mmpbsa.in \\
+      -sp solvated.prmtop \\
+      -cp complex.prmtop \\
+      -rp receptor.prmtop \\
+      -lp ligand.prmtop \\
+      -y {ct_path} \\
+      -o FINAL_RESULTS_MMPBSA.dat
+else
+    MMPBSA.py -O \\
+      -i mmpbsa.in \\
+      -sp solvated.prmtop \\
+      -cp complex.prmtop \\
+      -rp receptor.prmtop \\
+      -lp ligand.prmtop \\
+      -y {ct_path} \\
+      -o FINAL_RESULTS_MMPBSA.dat
+fi
 
 echo ""
 echo "======================================================"

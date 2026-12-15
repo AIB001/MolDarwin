@@ -817,6 +817,16 @@ def _generate_distribution(n_points: int, dist_type: str, quadratic_exponent: fl
             x_new = np.linspace(0, 1, n_points)
             return list(np.interp(x_new, x_ref, ref_32))
 
+    elif dist_type == "scurve":
+        # Blended cosine-linear S-curve: smoothly clusters windows near endpoints (0 and 1)
+        # where soft-core dH/dlambda curvature peaks, while preserving healthy midpoint overlap.
+        u = np.linspace(0.0, 1.0, n_points)
+        cosine = 0.5 * (1.0 - np.cos(np.pi * u))
+        blended = 0.35 * u + 0.65 * cosine
+        blended[0] = 0.0
+        blended[-1] = 1.0
+        return [float(v) for v in blended]
+
     elif dist_type == "quadratic":
         if quadratic_exponent < 1.0:
             raise ValueError("quadratic_exponent must be >= 1.0")

@@ -90,6 +90,16 @@ class LegWriter:
         if leg_name == "unbound":
             self.sync_unbound_molecules_with_conf(leg_dir / "topol.top", leg_dir / "input" / "conf.gro")
 
+        # Automatic alchemical co-ion charge neutralization for |Δq| != 0 perturbations
+        # (Chen-Pappu / Rocklin protocol): perturbs identical bulk counter-ion(s) in both
+        # legs far from the solute so total box charge stays identically 0 at every lambda.
+        coion_info = self.apply_alchemical_coion(leg_dir, leg_name)
+        if coion_info is not None:
+            print(
+                f"  ✓ Applied alchemical co-ion {coion_info['coion_name']} x{coion_info['count']} "
+                f"(Δq_lig={coion_info['ligand_delta_q']:+.2f}, dist={coion_info['min_distance_to_ligand_nm']:.2f} nm)"
+            )
+
         print(f"  ✓ Copied and modified topol.top → {leg_name}/topol.top")
 
         # Generate position restraint file for protein
@@ -181,7 +191,10 @@ class LegWriter:
                 if len(line) < 20:
                     continue
                 resname = line[5:10].strip()
-                if resname not in ["HYB", "LIG", "SOL", "HOH", "NA", "CL", "K", "MG", "CA"] and not resname.startswith("LIG_"):
+                if (
+                    resname not in ["HYB", "LIG", "SOL", "HOH", "NA", "CL", "K", "MG", "CA", "ALCH_NA", "ALCH_CL", "ACNA", "ACCL"]
+                    and not resname.startswith("LIG_")
+                ):
                     protein_atoms.append(line)
 
             if not protein_atoms:
@@ -964,11 +977,345 @@ class LegWriter:
         new_lines.append("; Compound        #mols")
 
         # Add molecules in standard order
-        for molname in [self.molecule_name, "SOL", "NA", "CL", "K", "MG", "CA"]:
+        for molname in [self.molecule_name, "SOL", "NA", "CL", "K", "MG", "CA", "ALCH_NA", "ALCH_CL"]:
             if molname in mol_counts and mol_counts[molname] > 0:
                 new_lines.append(f"{molname:<16s} {mol_counts[molname]}")
 
         topol_path.write_text("\n".join(new_lines) + "\n")
+
+    @staticmethod
+    def compute_hybrid_charge_delta(hybrid_itp: Path) -> tuple[float, float, float]:
+        """Return ``(q_state_a, q_state_b, delta_q = q_b - q_a)`` from a hybrid ITP."""
+        if not hybrid_itp.is_file():
+            return (0.0, 0.0, 0.0)
+        q_a = 0.0
+        q_b = 0.0
+        in_atoms = False
+        for raw in hybrid_itp.read_text(encoding="utf-8", errors="ignore").splitlines():
+            st = raw.strip()
+            if not st or st.startswith((";", "#")):
+                continue
+            if st.startswith("["):
+                in_atoms = st.strip("[] ").lower() == "atoms"
+                continue
+            if not in_atoms:
+                continue
+            cols = raw.split(";", 1)[0].split()
+            if len(cols) >= 7:
+                try:
+                    qa_i = float(cols[6])
+                    # GROMACS [ atoms ] state B columns: nr type resnr res atom cgnr charge mass [typeB chargeB massB]
+                    qb_i = float(cols[9]) if len(cols) >= 10 else qa_i
+                    q_a += qa_i
+                    q_b += qb_i
+                except ValueError:
+                    continue
+        return (round(q_a, 6), round(q_b, 6), round(q_b - q_a, 6))
+
+    def apply_alchemical_coion(
+        self,
+        leg_dir: Path,
+        leg_name: str,
+        *,
+        hybrid_itp: Path | None = None,
+        min_distance_nm: float = 1.2,
+    ) -> dict | None:
+        """Add an alchemical bulk counter-ion when the hybrid ligand changes net charge (|Δq| >= 0.5).
+
+        Maintains exact total system charge neutrality Q(lambda) = 0 across all lambda states:
+          - If ligand Δq = +k (k >= 1): perturbs k bulk Na+ ions (ALCH_NA: +1 -> 0).
+          - If ligand Δq = -k (k >= 1): perturbs k bulk Cl- ions (ALCH_CL: -1 -> 0).
+        Both bound and unbound legs use the identical self-contained co-ion ITP so the bulk
+        co-ion solvation free energy cancels exactly in ΔΔG = ΔG_bound - ΔG_unbound.
+        """
+        import json
+        import math
+
+        hyb_path = hybrid_itp or (self.output_dir / "common" / "hybrid" / "hybrid.itp")
+        q_a, q_b, delta_q = self.compute_hybrid_charge_delta(hyb_path)
+        if abs(delta_q) < 0.5:
+            return None
+
+        n_coion = max(1, int(round(abs(delta_q))))
+        if delta_q > 0:
+            coion_mol = "ALCH_NA"
+            coion_res = "ACNA"
+            coion_atom = "NA"
+            source_ion_names = {"NA", "NA+", "SOD"}
+            state_a_q = 1.0
+            state_b_q = 0.0
+            mass = 22.990
+            # Joung-Cheatham TIP3P Na+ parameters
+            sigma_nm = 0.243928
+            eps_kj = 0.365846
+            atype_a = "ALCH_NA_A"
+            atype_b = "ALCH_NA_DUM"
+        else:
+            coion_mol = "ALCH_CL"
+            coion_res = "ACCL"
+            coion_atom = "CL"
+            source_ion_names = {"CL", "CL-", "CLA"}
+            state_a_q = -1.0
+            state_b_q = 0.0
+            mass = 35.450
+            # Joung-Cheatham TIP3P Cl- parameters
+            sigma_nm = 0.447766
+            eps_kj = 0.148913
+            atype_a = "ALCH_CL_A"
+            atype_b = "ALCH_CL_DUM"
+
+        conf_gro = leg_dir / "input" / "conf.gro"
+        topol_top = leg_dir / "topol.top"
+        if not conf_gro.is_file() or not topol_top.is_file():
+            return None
+
+        lines = conf_gro.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if len(lines) < 4:
+            return None
+        title = lines[0]
+        atom_lines = lines[2:-1]
+        box_line = lines[-1]
+
+        parsed: list[dict | None] = []
+        for raw in atom_lines:
+            if len(raw) < 44:
+                parsed.append(None)
+                continue
+            try:
+                parsed.append(
+                    {
+                        "line": raw,
+                        "resnr": int(raw[0:5]),
+                        "resname": raw[5:10].strip(),
+                        "atomname": raw[10:15].strip(),
+                        "atomnr": int(raw[15:20]),
+                        "x": float(raw[20:28]),
+                        "y": float(raw[28:36]),
+                        "z": float(raw[36:44]),
+                    }
+                )
+            except ValueError:
+                parsed.append(None)
+
+        lig_coords = [
+            (a["x"], a["y"], a["z"])
+            for a in parsed
+            if a is not None and a["resname"] in {self.molecule_name, "LIG", "LIG_1"}
+        ]
+        if not lig_coords:
+            lig_coords = [(0.0, 0.0, 0.0)]
+        lig_cx = sum(c[0] for c in lig_coords) / len(lig_coords)
+        lig_cy = sum(c[1] for c in lig_coords) / len(lig_coords)
+        lig_cz = sum(c[2] for c in lig_coords) / len(lig_coords)
+
+        # Also track solute (protein + ligand) atoms so co-ions sit deep in bulk solvent
+        solute_coords = [
+            (a["x"], a["y"], a["z"])
+            for a in parsed
+            if a is not None
+            and a["resname"] not in {"SOL", "HOH", "NA", "CL", "NA+", "CL-", "K", "MG", "CA", "SOD", "CLA"}
+            and not a["atomname"].startswith("H")
+        ]
+        # Subsample solute coords if very large so distance scoring stays <5 ms
+        if len(solute_coords) > 250:
+            step = max(1, len(solute_coords) // 250)
+            solute_sample = solute_coords[::step]
+        else:
+            solute_sample = solute_coords or lig_coords
+
+        def _score_point(x: float, y: float, z: float) -> tuple[float, float]:
+            d_lig = math.sqrt((x - lig_cx) ** 2 + (y - lig_cy) ** 2 + (z - lig_cz) ** 2)
+            d_sol = min(
+                math.sqrt((x - sx) ** 2 + (y - sy) ** 2 + (z - sz) ** 2)
+                for sx, sy, sz in solute_sample
+            )
+            return (min(d_lig, d_sol), d_lig)
+
+        # Candidate pool 1: existing bulk counter-ions of matching species
+        ion_candidates: list[tuple[tuple[float, float], int, str]] = []
+        for idx, a in enumerate(parsed):
+            if a is not None and a["resname"].upper() in source_ion_names:
+                ion_candidates.append((_score_point(a["x"], a["y"], a["z"]), idx, a["resname"]))
+        ion_candidates.sort(key=lambda item: item[0], reverse=True)
+
+        removed_indices: set[int] = set()
+        decrement_mols: dict[str, int] = {}
+        removed_sol_per_block: dict[int, int] = {}
+        chosen_coords: list[tuple[float, float, float, float]] = []
+        sources_used: list[str] = []
+
+        # Pick existing bulk ions first (spaced >= 0.6 nm apart when multiple co-ions needed)
+        for (_, d_lig), idx, orig_resname in ion_candidates:
+            if len(chosen_coords) >= n_coion:
+                break
+            a = parsed[idx]
+            assert a is not None
+            if any(
+                math.sqrt((a["x"] - cx) ** 2 + (a["y"] - cy) ** 2 + (a["z"] - cz) ** 2) < 0.6
+                for cx, cy, cz, _ in chosen_coords
+            ):
+                continue
+            removed_indices.add(idx)
+            decrement_mols[orig_resname] = decrement_mols.get(orig_resname, 0) + 1
+            chosen_coords.append((a["x"], a["y"], a["z"], d_lig))
+            sources_used.append(f"existing_{orig_resname}")
+
+        # Fallback pool 2: farthest bulk SOL molecules if box had insufficient free counter-ions
+        if len(chosen_coords) < n_coion:
+            sol_runs: list[tuple[int, list[int]]] = []
+            sol_blk = -1
+            in_sol = False
+            prev_resnr: int | None = None
+            for idx, a in enumerate(parsed):
+                if a is not None and a["resname"] == "SOL":
+                    if not in_sol:
+                        sol_blk += 1
+                        in_sol = True
+                        prev_resnr = None
+                    if prev_resnr is None or a["resnr"] != prev_resnr or len(sol_runs[-1][1]) >= 4:
+                        sol_runs.append((sol_blk, [idx]))
+                        prev_resnr = a["resnr"]
+                    else:
+                        sol_runs[-1][1].append(idx)
+                else:
+                    in_sol = False
+                    prev_resnr = None
+
+            sol_scored: list[tuple[tuple[float, float], int, list[int]]] = []
+            for blk, idxs in sol_runs:
+                a0 = parsed[idxs[0]]
+                if a0 is None:
+                    continue
+                sol_scored.append((_score_point(a0["x"], a0["y"], a0["z"]), blk, idxs))
+            sol_scored.sort(key=lambda item: item[0], reverse=True)
+
+            for (_, d_lig), blk, idxs in sol_scored:
+                if len(chosen_coords) >= n_coion:
+                    break
+                a0 = parsed[idxs[0]]
+                assert a0 is not None
+                if any(
+                    math.sqrt((a0["x"] - cx) ** 2 + (a0["y"] - cy) ** 2 + (a0["z"] - cz) ** 2) < 0.6
+                    for cx, cy, cz, _ in chosen_coords
+                ):
+                    continue
+                removed_indices.update(idxs)
+                removed_sol_per_block[blk] = removed_sol_per_block.get(blk, 0) + 1
+                chosen_coords.append((a0["x"], a0["y"], a0["z"], d_lig))
+                sources_used.append("replaced_SOL")
+
+        if len(chosen_coords) < n_coion:
+            return None
+
+        # Write self-contained co-ion atomtypes & moleculetype ITPs
+        coion_at_itp = leg_dir / "alchemical_coion_atomtypes.itp"
+        coion_at_itp.write_text(
+            "; Self-contained alchemical co-ion atomtypes (PRISM-FEP charge neutralization)\n"
+            "[ atomtypes ]\n"
+            "; name        at.num   mass     charge  ptype  sigma        epsilon\n"
+            f"{atype_a:<12s}  11       {mass:7.3f}  0.000   A      {sigma_nm:10.6f}   {eps_kj:10.6f}\n"
+            f"{atype_b:<12s}  11       {mass:7.3f}  0.000   A      0.000000     0.000000\n",
+            encoding="utf-8",
+        )
+        coion_itp = leg_dir / "alchemical_coion.itp"
+        coion_itp.write_text(
+            "; Self-contained alchemical co-ion moleculetype (PRISM-FEP)\n"
+            "[ moleculetype ]\n"
+            "; Name            nrexcl\n"
+            f"{coion_mol:<16s}  1\n\n"
+            "[ atoms ]\n"
+            "; nr  type          resnr  res   atom  cgnr   charge     mass      typeB         chargeB    massB\n"
+            f"   1  {atype_a:<12s}     1  {coion_res:<5s} {coion_atom:<4s}     1  {state_a_q:+8.4f}  {mass:8.4f}  "
+            f"{atype_b:<12s}  {state_b_q:+8.4f}  {mass:8.4f}\n",
+            encoding="utf-8",
+        )
+
+        # Rewrite conf.gro: drop replaced ion/SOL atoms and append co-ion atom lines at end
+        kept_lines = [a["line"] for idx, a in enumerate(parsed) if a is not None and idx not in removed_indices]
+        max_resnr = max((a["resnr"] for idx, a in enumerate(parsed) if a is not None and idx not in removed_indices), default=1)
+        next_atomnr = len(kept_lines) + 1
+        for k, (cx, cy, cz, _) in enumerate(chosen_coords, start=1):
+            resnr = (max_resnr + k) % 100000
+            atomnr = (next_atomnr + k - 1) % 100000
+            kept_lines.append(
+                f"{resnr:5d}{coion_res:<5s}{coion_atom:>5s}{atomnr:5d}{cx:8.3f}{cy:8.3f}{cz:8.3f}"
+            )
+        conf_gro.write_text("\n".join([title, str(len(kept_lines)), *kept_lines, box_line]) + "\n", encoding="utf-8")
+
+        # Update topol.top includes and [ molecules ]
+        if removed_sol_per_block:
+            total_sol_removed = sum(removed_sol_per_block.values())
+            self._decrement_molecule_blocks(topol_top, "SOL", removed_sol_per_block, total_sol_removed)
+
+        top_lines = topol_top.read_text(encoding="utf-8", errors="ignore").splitlines()
+        at_inc = '#include "alchemical_coion_atomtypes.itp"'
+        mol_inc = '#include "alchemical_coion.itp"'
+
+        if at_inc not in top_lines:
+            insert_at = -1
+            for i, line in enumerate(top_lines):
+                if "ff_hybrid.itp" in line or "forcefield.itp" in line or "force_field.itp" in line:
+                    insert_at = i + 1
+            if insert_at >= 0:
+                top_lines.insert(insert_at, at_inc)
+        if mol_inc not in top_lines:
+            insert_mol = -1
+            for i, line in enumerate(top_lines):
+                if "ions.itp" in line or "hybrid.itp" in line:
+                    insert_mol = i + 1
+            if insert_mol >= 0:
+                top_lines.insert(insert_mol, mol_inc)
+
+        # Decrement replaced existing ions in [ molecules ] and append coion_mol count
+        mol_sec_idx = -1
+        for i, line in enumerate(top_lines):
+            if line.strip().lower() == "[ molecules ]":
+                mol_sec_idx = i
+                break
+        if mol_sec_idx >= 0:
+            rebuilt_tail: list[str] = []
+            remaining_dec = {k.upper(): v for k, v in decrement_mols.items()}
+            for line in top_lines[mol_sec_idx + 1 :]:
+                st = line.strip()
+                if not st or st.startswith(";"):
+                    rebuilt_tail.append(line)
+                    continue
+                parts = st.split()
+                if len(parts) >= 2 and parts[0].upper() in remaining_dec and remaining_dec[parts[0].upper()] > 0:
+                    try:
+                        cur = int(parts[1])
+                        dec = min(cur, remaining_dec[parts[0].upper()])
+                        remaining_dec[parts[0].upper()] -= dec
+                        new_cnt = cur - dec
+                        if new_cnt > 0:
+                            rebuilt_tail.append(f"{parts[0]:<16s} {new_cnt}")
+                        continue
+                    except ValueError:
+                        pass
+                rebuilt_tail.append(line)
+            rebuilt_tail.append(f"{coion_mol:<16s} {n_coion}")
+            top_lines = top_lines[: mol_sec_idx + 1] + rebuilt_tail
+
+        topol_top.write_text("\n".join(top_lines) + "\n", encoding="utf-8")
+
+        min_dist = min(c[3] for c in chosen_coords)
+        meta = {
+            "leg": leg_name,
+            "q_state_a": q_a,
+            "q_state_b": q_b,
+            "ligand_delta_q": delta_q,
+            "coion_name": coion_mol,
+            "coion_resname": coion_res,
+            "count": n_coion,
+            "state_a_charge_per_ion": state_a_q,
+            "state_b_charge_per_ion": state_b_q,
+            "net_system_delta_q": round(delta_q + n_coion * (state_b_q - state_a_q), 4),
+            "min_distance_to_ligand_nm": round(min_dist, 3),
+            "distance_warning": min_dist < float(min_distance_nm),
+            "sources": sources_used,
+        }
+        (leg_dir / "coion_metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        return meta
 
     def write_complete_topology(
         self,

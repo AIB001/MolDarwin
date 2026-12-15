@@ -1498,6 +1498,12 @@ def _run_readout(
         summary_path.write_text(
             json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
+        if getattr(args, "ledger_dir", None) and fep_edges:
+            for edge_rec in fep_edges:
+                try:
+                    phys.record_fep_calibration_to_ledger(args.ledger_dir, edge_rec)
+                except Exception:
+                    pass
     except (ArithmeticError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         trace_payload = {
             "schema": "md-pillar-trace/1",

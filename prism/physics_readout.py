@@ -1433,8 +1433,17 @@ def patch_prism_fep_for_hardware(
             n_win = max(2, int(n_windows or 21))
     else:
         n_win = max(2, int(n_windows))
-    if str(schedule_mode).strip().lower() == "linear":
+    sched_norm = str(schedule_mode).strip().lower()
+    if sched_norm == "linear":
         lam_vals = [i / (n_win - 1) for i in range(n_win)]
+    elif sched_norm in ("blended_scurve", "blended"):
+        # Blended cosine-linear S-curve: clusters near 0 and 1 while preserving mid-lambda density
+        lam_vals = [
+            0.35 * (i / (n_win - 1)) + 0.65 * (0.5 * (1.0 - math.cos(math.pi * i / (n_win - 1))))
+            for i in range(n_win)
+        ]
+        lam_vals[0] = 0.0
+        lam_vals[-1] = 1.0
     else:
         lam_vals = [0.5 * (1.0 - math.cos(math.pi * i / (n_win - 1))) for i in range(n_win)]
         lam_vals[0] = 0.0
@@ -2031,6 +2040,13 @@ def audit_fep_physics_l0_plus(
     if barostat_warnings > 5:
         flags.append(f"BAROSTAT_OSCILLATION_WARNINGS({barostat_warnings})")
 
+    coion_meta: dict[str, Any] | None = None
+    for cand_coion in (bound_rep / "coion_metadata.json", fep_root / "bound" / "coion_metadata.json"):
+        if cand_coion.is_file():
+            with contextlib.suppress(Exception):
+                coion_meta = json.loads(cand_coion.read_text(encoding="utf-8"))
+            break
+
     return {
         "schema": "md-fep-physics-l0-plus-audit/1",
         "passed": len([f for f in flags if not f.startswith("LARGE_PERTURBATION")]) == 0,
@@ -2038,9 +2054,370 @@ def audit_fep_physics_l0_plus(
         "complexity": complexity,
         "pocket_water_count_8A": ref_info.get("pocket_water_count_8A"),
         "cofactor_resnames": cofactors,
+        "cofactor_present": bool(cofactors),
+        "coion_applied": bool(coion_meta is not None),
+        "coion_metadata": coion_meta,
         "max_endstate_ligand_drift_angstrom": round(max_drift_a, 3) if max_drift_a is not None else None,
         "lincs_warnings": lincs_warnings,
         "barostat_warnings": barostat_warnings,
+    }
+
+
+def preflight_fep_edge_and_suggest_bridge(
+    lig_a_input: str | Path,
+    lig_b_input: str | Path,
+    *,
+    from_id: str = "lig_a",
+    to_id: str = "lig_b",
+    receptor_pdb: str | Path | None = None,
+    cofactor_path: str | Path | None = None,
+    max_perturbed_heavy: int = 14,
+    water_proximity_angstrom: float = 5.0,
+) -> dict[str, Any]:
+    """Pre-flight L0+ edge complexity, pocket-water proximity, and automatic bridge-molecule splitter.
+
+    Inspects an RBFE perturbation BEFORE running GROMACS:
+      1. Computes ring-preserving RDKit MCS, perturbed heavy-atom counts, ring-breaking,
+         and formal net-charge delta (``requires_coion``).
+      2. When 3D ligand coordinates and ``receptor_pdb``/``cofactor_path`` are available,
+         counts crystallographic waters and cofactor atoms within ``5.0 A`` of perturbed atoms.
+      3. When ``total_perturbed_heavy > max_perturbed_heavy`` or ``ring_breaking_detected``,
+         synthesizes a valid intermediate bridge SMILES (retaining the shared MCS core plus
+         half of the differing substituents) so a hard edge splits into two high-overlap hops.
+    """
+    import importlib
+
+    try:
+        Chem = importlib.import_module("rdkit.Chem")
+        rdFMCS = importlib.import_module("rdkit.Chem.rdFMCS")
+    except Exception:
+        return {
+            "schema": "md-fep-preflight-bridge/1",
+            "ok": False,
+            "error": "rdkit_unavailable",
+            "bridge_recommended": False,
+            "warnings": ["RDKit unavailable for FEP preflight"],
+        }
+
+    def _load(src: str | Path) -> Any | None:
+        raw = str(src).strip()
+        p = Path(raw)
+        if p.is_file():
+            suf = p.suffix.lower()
+            if suf in {".sdf", ".sd", ".mol"}:
+                suppl = Chem.SDMolSupplier(str(p), removeHs=True, sanitize=True)
+                return next((m for m in suppl if m is not None), None)
+            if suf == ".mol2":
+                m = Chem.MolFromMol2File(str(p), removeHs=True, sanitize=True)
+                if m is not None:
+                    return m
+            if suf == ".pdb":
+                return Chem.MolFromPDBFile(str(p), removeHs=True, sanitize=True)
+        return Chem.MolFromSmiles(raw)
+
+    mol_a = _load(lig_a_input)
+    mol_b = _load(lig_b_input)
+    if mol_a is None or mol_b is None:
+        return {
+            "schema": "md-fep-preflight-bridge/1",
+            "ok": False,
+            "error": "ligand_parse_failed",
+            "bridge_recommended": False,
+            "warnings": ["Could not parse one or both ligands for preflight"],
+        }
+
+    mcs = rdFMCS.FindMCS(
+        [mol_a, mol_b],
+        ringMatchesRingOnly=True,
+        completeRingsOnly=True,
+        timeout=5,
+    )
+    mcs_smarts = mcs.smartsString if mcs and mcs.numAtoms > 0 else ""
+    mcs_mol = Chem.MolFromSmarts(mcs_smarts) if mcs_smarts else None
+    match_a = set(mol_a.GetSubstructMatch(mcs_mol)) if mcs_mol is not None else set()
+    match_b = set(mol_b.GetSubstructMatch(mcs_mol)) if mcs_mol is not None else set()
+
+    heavy_a = mol_a.GetNumHeavyAtoms()
+    heavy_b = mol_b.GetNumHeavyAtoms()
+    mcs_atoms = len(match_a)
+    pert_a = max(0, heavy_a - mcs_atoms)
+    pert_b = max(0, heavy_b - len(match_b))
+    total_pert = pert_a + pert_b
+
+    rings_a = mol_a.GetRingInfo().NumRings()
+    rings_b = mol_b.GetRingInfo().NumRings()
+    mcs_ring_atoms_a = sum(1 for idx in match_a if mol_a.GetAtomWithIdx(idx).IsInRing())
+    total_ring_atoms_a = sum(1 for a in mol_a.GetAtoms() if a.IsInRing())
+    total_ring_atoms_b = sum(1 for a in mol_b.GetAtoms() if a.IsInRing())
+    ring_breaking = (
+        abs(rings_a - rings_b) > 0
+        or (total_ring_atoms_a - mcs_ring_atoms_a) >= 4
+        or (total_ring_atoms_b - sum(1 for idx in match_b if mol_b.GetAtomWithIdx(idx).IsInRing())) >= 4
+    )
+
+    qa = int(Chem.GetFormalCharge(mol_a))
+    qb = int(Chem.GetFormalCharge(mol_b))
+    delta_q = qb - qa
+    requires_coion = abs(delta_q) > 0
+
+    # Check 3D crystallographic waters and cofactor atoms within water_proximity_angstrom of perturbed atoms
+    waters_near_pert = 0
+    cofactor_near_pert = False
+    pert_pts_a: list[tuple[float, float, float]] = []
+    for m, m_match in ((mol_a, match_a), (mol_b, match_b)):
+        if m.GetNumConformers() > 0:
+            conf = m.GetConformer()
+            for idx in range(m.GetNumAtoms()):
+                if idx not in m_match:
+                    pos = conf.GetAtomPosition(idx)
+                    pert_pts_a.append((float(pos.x), float(pos.y), float(pos.z)))
+
+    cutoff2 = float(water_proximity_angstrom) ** 2
+    if pert_pts_a and receptor_pdb and Path(receptor_pdb).is_file():
+        for line in Path(receptor_pdb).read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.startswith(("HETATM", "ATOM")):
+                continue
+            resname = line[17:20].strip().upper()
+            aname = line[12:16].strip().upper()
+            if resname in {"HOH", "WAT", "SOL"} and aname.startswith("O"):
+                try:
+                    wx, wy, wz = float(line[30:38]), float(line[38:46]), float(line[46:54])
+                except ValueError:
+                    continue
+                if any((wx - px) ** 2 + (wy - py) ** 2 + (wz - pz) ** 2 <= cutoff2 for px, py, pz in pert_pts_a):
+                    waters_near_pert += 1
+
+    if pert_pts_a and cofactor_path and Path(cofactor_path).is_file():
+        cof_mol = _load(cofactor_path)
+        if cof_mol is not None and cof_mol.GetNumConformers() > 0:
+            cconf = cof_mol.GetConformer()
+            for idx in range(cof_mol.GetNumAtoms()):
+                cpos = cconf.GetAtomPosition(idx)
+                if any(
+                    (float(cpos.x) - px) ** 2 + (float(cpos.y) - py) ** 2 + (float(cpos.z) - pz) ** 2 <= cutoff2
+                    for px, py, pz in pert_pts_a
+                ):
+                    cofactor_near_pert = True
+                    break
+
+    bridge_recommended = bool(
+        total_pert > int(max_perturbed_heavy) or ring_breaking or max(pert_a, pert_b) > 10
+    )
+
+    bridge_smiles: str | None = None
+    split_edges: list[dict[str, Any]] = []
+    if bridge_recommended and mcs_mol is not None and mcs_atoms >= 4:
+        # Synthesize an intermediate bridge molecule by trimming half of the larger differing
+        # branch back toward the shared MCS core (keeps all MCS atoms + closest half of non-MCS atoms).
+        larger_mol, larger_match = (mol_b, match_b) if pert_b >= pert_a else (mol_a, match_a)
+        non_mcs = [idx for idx in range(larger_mol.GetNumAtoms()) if idx not in larger_match]
+        # BFS order from MCS boundary so we keep the proximal half and drop the distal half
+        dist_from_mcs: dict[int, int] = {idx: 0 for idx in larger_match}
+        frontier = list(larger_match)
+        while frontier:
+            nxt: list[int] = []
+            for cur in frontier:
+                for nb in larger_mol.GetAtomWithIdx(cur).GetNeighbors():
+                    ni = nb.GetIdx()
+                    if ni not in dist_from_mcs:
+                        dist_from_mcs[ni] = dist_from_mcs[cur] + 1
+                        nxt.append(ni)
+            frontier = nxt
+        non_mcs_sorted = sorted(non_mcs, key=lambda i: (dist_from_mcs.get(i, 999), i))
+        # Try keeping half of non-MCS atoms, falling back to pure MCS core if ring cut fails sanitization
+        for keep_n in (max(0, len(non_mcs_sorted) // 2), 0):
+            drop_set = set(non_mcs_sorted[keep_n:])
+            # Never leave a broken half-ring: if any atom of a non-MCS ring is dropped, drop all non-MCS atoms of that ring
+            ring_info = larger_mol.GetRingInfo().AtomRings()
+            changed = True
+            while changed:
+                changed = False
+                for ring in ring_info:
+                    rset = set(ring)
+                    if (rset & drop_set) and not rset.issubset(drop_set | larger_match):
+                        extra = rset - larger_match - drop_set
+                        if extra:
+                            drop_set.update(extra)
+                            changed = True
+            rw = Chem.RWMol(larger_mol)
+            for idx in sorted(drop_set, reverse=True):
+                rw.RemoveAtom(idx)
+            cand = rw.GetMol()
+            try:
+                Chem.SanitizeMol(cand)
+                frags = Chem.GetMolFrags(cand, asMols=True, sanitizeFrags=True)
+                if frags:
+                    main_frag = max(frags, key=lambda fm: fm.GetNumHeavyAtoms())
+                    can_smi = Chem.MolToSmiles(main_frag, isomericSmiles=True, canonical=True)
+                    smi_a = Chem.MolToSmiles(mol_a, isomericSmiles=True, canonical=True)
+                    smi_b = Chem.MolToSmiles(mol_b, isomericSmiles=True, canonical=True)
+                    if can_smi and can_smi not in {smi_a, smi_b}:
+                        bridge_smiles = can_smi
+                        break
+            except Exception:
+                continue
+
+        if bridge_smiles:
+            bridge_id = f"bridge_{from_id}_{to_id}"
+            bm = Chem.MolFromSmiles(bridge_smiles)
+            b_heavy = bm.GetNumHeavyAtoms() if bm is not None else mcs_atoms
+            split_edges = [
+                {
+                    "from_id": from_id,
+                    "to_id": bridge_id,
+                    "est_perturbed_heavy": max(1, abs(heavy_a - b_heavy) + max(0, pert_a - max(0, b_heavy - mcs_atoms))),
+                },
+                {
+                    "from_id": bridge_id,
+                    "to_id": to_id,
+                    "est_perturbed_heavy": max(1, abs(heavy_b - b_heavy) + max(0, pert_b - max(0, b_heavy - mcs_atoms))),
+                },
+            ]
+
+    warnings: list[str] = []
+    if bridge_recommended:
+        warnings.append(
+            f"Hard perturbation ({total_pert} perturbed heavy atoms, ring_breaking={ring_breaking}); bridge split recommended"
+        )
+    if waters_near_pert > 0:
+        warnings.append(f"{waters_near_pert} crystal water(s) within {water_proximity_angstrom:.1f} A of perturbed atoms")
+    if cofactor_near_pert:
+        warnings.append(f"Cofactor within {water_proximity_angstrom:.1f} A of perturbed atoms (must retain in bound leg)")
+    if requires_coion:
+        warnings.append(f"Net charge change delta_q={delta_q:+d} (alchemical co-ion enabled)")
+
+    return {
+        "schema": "md-fep-preflight-bridge/1",
+        "ok": True,
+        "from_id": str(from_id),
+        "to_id": str(to_id),
+        "mcs_heavy_atoms": mcs_atoms,
+        "perturbed_heavy_a": pert_a,
+        "perturbed_heavy_b": pert_b,
+        "total_perturbed_heavy": total_pert,
+        "ring_breaking_detected": bool(ring_breaking),
+        "delta_formal_charge": delta_q,
+        "requires_coion": requires_coion,
+        "waters_within_5A_of_perturbation": waters_near_pert,
+        "cofactor_within_5A_of_perturbation": cofactor_near_pert,
+        "bridge_recommended": bridge_recommended,
+        "bridge_molecule_smiles": bridge_smiles,
+        "recommended_split_edges": split_edges,
+        "warnings": warnings,
+    }
+
+
+def record_fep_calibration_to_ledger(
+    ledger_dir: str | Path,
+    edge_record: Mapping[str, Any],
+    *,
+    protonation_audit: Mapping[str, Any] | None = None,
+    preflight_audit: Mapping[str, Any] | None = None,
+    source: str = "prism_fep_calibration",
+) -> dict[str, Any]:
+    """Persist verified RBFE convergence & L0+ physics calibration metrics into ``md-ledger``.
+
+    Allows downstream RSI policy evolution to distinguish true low binding affinity from
+    unconverged sampling (low overlap / high hysteresis), ligand unbinding drift, or
+    setup defects (missing cofactor / protonation mismatch / LINCS instability).
+    """
+    try:
+        from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+    except ImportError:
+        harness_src = Path(__file__).resolve().parent.parent / "moldarwin" / "src"
+        if str(harness_src) not in sys.path:
+            sys.path.insert(0, str(harness_src))
+        from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+
+    from_id = str(edge_record.get("from_id") or edge_record.get("ligand_a") or "ref")
+    to_id = str(edge_record.get("to_id") or edge_record.get("ligand_b") or edge_record.get("parent_id") or "mut")
+    edge_id = str(edge_record.get("edge_id") or edge_record.get("edge") or f"{from_id}->{to_id}")
+    ddg = edge_record.get("ddg_kcal_mol", edge_record.get("pred_ddg_kcal_mol"))
+    ddg_err = edge_record.get("ddg_err_kcal_mol", edge_record.get("pred_ddg_err_kcal_mol"))
+    overlap = edge_record.get("min_phase_space_overlap", edge_record.get("phase_space_overlap"))
+    hyst = edge_record.get("hysteresis_kcal_mol")
+    l0_plus = edge_record.get("physics_l0_plus_audit") or {}
+    drift_a = l0_plus.get("max_endstate_ligand_drift_angstrom")
+    pocket_waters = l0_plus.get("pocket_water_count_8A")
+    cofactor_present = bool(l0_plus.get("cofactor_present", bool(l0_plus.get("cofactor_resnames"))))
+    coion_applied = bool(l0_plus.get("coion_applied", False))
+    l0_plus_passed = bool(l0_plus.get("passed", True)) if isinstance(l0_plus, Mapping) and l0_plus else True
+    converged = bool(edge_record.get("converged", False))
+
+    # Classify failure mode cleanly for RSI calibration
+    failure_modes: list[str] = []
+    if drift_a is not None and float(drift_a) > 3.5:
+        failure_modes.append("ligand_drift")
+    if (overlap is not None and float(overlap) < DEFAULT_MIN_OVERLAP_THRESHOLD) or (
+        hyst is not None and float(hyst) > DEFAULT_FEP_HYSTERESIS_LIMIT_KCAL
+    ):
+        failure_modes.append("unconverged_sampling")
+    if (isinstance(l0_plus, Mapping) and l0_plus and not l0_plus_passed) or (
+        isinstance(protonation_audit, Mapping) and protonation_audit.get("any_charge_mismatch")
+    ):
+        failure_modes.append("build_defect")
+    failure_mode = ",".join(failure_modes) if failure_modes else "none"
+
+    meta = {
+        "edge_id": edge_id,
+        "from_id": from_id,
+        "to_id": to_id,
+        "ddg_err_kcal_mol": ddg_err,
+        "converged": converged,
+        "l0_plus_passed": l0_plus_passed,
+        "failure_mode": failure_mode,
+        "l0_plus_flags": list(l0_plus.get("flags") or []) if isinstance(l0_plus, Mapping) else [],
+        "protonation_mismatch": bool(protonation_audit.get("any_charge_mismatch"))
+        if isinstance(protonation_audit, Mapping)
+        else False,
+        "bridge_recommended": bool(preflight_audit.get("bridge_recommended"))
+        if isinstance(preflight_audit, Mapping)
+        else False,
+    }
+
+    ledger = WorkspaceLedger(resolve_ledger_dir(ledger_dir=Path(ledger_dir).expanduser()))
+    ledger.init()
+    written = 0
+    metrics_to_write: list[tuple[str, Any]] = [
+        ("fep_ddg_kcal_mol", ddg),
+        ("fep_phase_space_overlap", overlap),
+        ("fep_hysteresis_kcal_mol", hyst),
+        ("fep_bound_ligand_drift_angstrom", drift_a),
+        ("fep_pocket_water_count", pocket_waters),
+        ("fep_cofactor_present", 1 if cofactor_present else 0),
+        ("fep_coion_applied", 1 if coion_applied else 0),
+        ("fep_l0_plus_passed", 1 if (converged and l0_plus_passed) else 0),
+    ]
+    with ledger.batch_write():
+        for endpoint, val in metrics_to_write:
+            if val is None:
+                continue
+            ledger.record_measurement(
+                parent_id=to_id,
+                endpoint=endpoint,
+                value=val,
+                evidence_class="predicted_model",
+                source=source,
+                metadata=meta,
+            )
+            written += 1
+        ledger.append_event(
+            "prism_fep_calibration",
+            {
+                "edge_id": edge_id,
+                "parent_id": to_id,
+                "failure_mode": failure_mode,
+                "converged": converged,
+                "l0_plus_passed": l0_plus_passed,
+                "measurements_written": written,
+            },
+        )
+    return {
+        "ok": True,
+        "edge_id": edge_id,
+        "parent_id": to_id,
+        "failure_mode": failure_mode,
+        "measurements_written": written,
     }
 
 
@@ -3758,6 +4135,10 @@ def extract_fep_edge_readout(
         and topo_ok
     )
 
+    physics_l0_plus_audit: dict[str, Any] | None = None
+    with contextlib.suppress(Exception):
+        physics_l0_plus_audit = audit_fep_physics_l0_plus(root)
+
     return {
         "schema": FEP_EDGE_READOUT_SCHEMA,
         "edge_id": f"{from_id}->{to_id}",
@@ -3772,6 +4153,7 @@ def extract_fep_edge_readout(
         "converged": converged,
         "topology_l0_passed": topo_ok,
         "topology_l0_audit": topology_l0_audit,
+        "physics_l0_plus_audit": physics_l0_plus_audit,
         "estimator": bound["estimator"],
         "ddg_kcal_mol": ddg,
         "ddg_err_kcal_mol": ddg_err,

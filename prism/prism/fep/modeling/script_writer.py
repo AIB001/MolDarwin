@@ -233,7 +233,21 @@ def _write_leg_execution_scripts(
             ;;
     esac
     
-    MDRUN_GPU_ARGS="-nb gpu -bonded gpu ${{UPDATE_FLAG}} {pme_gpu_flag} -pin on"
+    MDRUN_GPU_ARGS="-nb gpu -bonded cpu ${{UPDATE_FLAG}} {pme_gpu_flag} -pin off"
+    CPT_MINUTES="${{PRISM_CPT_MINUTES:-5}}"
+    
+    # Multi-GPU single-edge window pool: PRISM_GPU_IDS="0,1,2" distributes windows across GPUs
+    # while running up to PARALLEL_WINDOWS concurrent windows per GPU.
+    GPU_POOL=()
+    if [ -n "${{PRISM_GPU_IDS:-}}" ]; then
+        IFS=',' read -r -a GPU_POOL <<< "${{PRISM_GPU_IDS}}"
+    elif [ -n "${{PRISM_TARGET_GPU_ID:-}}" ]; then
+        IFS=',' read -r -a GPU_POOL <<< "${{PRISM_TARGET_GPU_ID}}"
+    fi
+    if [ "${{#GPU_POOL[@]}}" -gt 0 ]; then
+        NUM_GPUS="${{#GPU_POOL[@]}}"
+    fi
+    TOTAL_CONCURRENT=$((NUM_GPUS * PARALLEL_WINDOWS))
     
     check_em_short() {{
         local window_dir="$1"
@@ -287,10 +301,9 @@ def _write_leg_execution_scripts(
     
     
     echo "Production mode: standard"
-    echo "Concurrent windows: ${{PARALLEL_WINDOWS}}"
-    echo "Configured GPUs: ${{NUM_GPUS}}"
-    echo "OpenMP threads per GPU: ${{OMP_THREADS}}"
-    echo "CPU affinity: enabled (each GPU gets dedicated CPU cores)"
+    echo "Concurrent windows per GPU: ${{PARALLEL_WINDOWS}}"
+    echo "Configured GPUs: ${{NUM_GPUS}} (total concurrent windows: ${{TOTAL_CONCURRENT}})"
+    echo "OpenMP threads per window: ${{OMP_THREADS}}"
     
     JOB_COUNT=0
     PIDS=()
@@ -305,15 +318,18 @@ def _write_leg_execution_scripts(
             continue
         fi
     
-        if [ "${{PARALLEL_WINDOWS}}" -gt 1 ]; then
+        if [ "${{TOTAL_CONCURRENT}}" -gt 1 ]; then
             running_jobs=$(find "${{LEG_DIR}}" -maxdepth 1 -name ".run_*" -type f 2>/dev/null | wc -l)
-            while [ "${{running_jobs}}" -ge "${{PARALLEL_WINDOWS}}" ]; do
+            while [ "${{running_jobs}}" -ge "${{TOTAL_CONCURRENT}}" ]; do
                 sleep 1
                 running_jobs=$(find "${{LEG_DIR}}" -maxdepth 1 -name ".run_*" -type f 2>/dev/null | wc -l)
             done
         fi
     
-        if [ "${{NUM_GPUS}}" -gt 1 ]; then
+        if [ "${{#GPU_POOL[@]}}" -gt 0 ]; then
+            gpu_idx=$((JOB_COUNT % ${{#GPU_POOL[@]}}))
+            gpu_id="${{GPU_POOL[${{gpu_idx}}]}}"
+        elif [ "${{NUM_GPUS}}" -gt 1 ]; then
             gpu_id=$((JOB_COUNT % NUM_GPUS))
         else
             gpu_id=0
@@ -327,8 +343,7 @@ def _write_leg_execution_scripts(
             local gpu_id="$5"
             local slot_idx="$6"
     
-            export CUDA_VISIBLE_DEVICES="${{PRISM_TARGET_GPU_ID:-${{gpu_id}}}}"
-            local cpu_offset=$(( (gpu_id * PARALLEL_WINDOWS + slot_idx) * OMP_THREADS ))
+            export CUDA_VISIBLE_DEVICES="${{gpu_id}}"
             local em_gpu_args="-pin off"
             if [[ "${{MDRUN_GPU_ARGS}}" == *"-nb gpu"* ]]; then
                 em_gpu_args="-nb gpu -pme cpu -pin off"
@@ -343,11 +358,11 @@ def _write_leg_execution_scripts(
                 echo "  ${{lambda_name}}: lambda-specific EM already completed"
                 if [ -f "${{window_dir}}/npt_short.tpr" ] && [ -f "${{window_dir}}/npt_short.cpt" ]; then
                     echo "  ${{lambda_name}}: resuming NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                    gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpi "${{window_dir}}/npt_short.cpt" ${{MDRUN_NSTEPS_ARG}}
+                    gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" -cpi "${{window_dir}}/npt_short.cpt" ${{MDRUN_NSTEPS_ARG}}
                 else
                     echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
                     gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -maxwarn 20
-                    gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} ${{MDRUN_NSTEPS_ARG}}
+                    gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" ${{MDRUN_NSTEPS_ARG}}
                 fi
             elif [ -f "${{window_dir}}/em_short.tpr" ]; then
                 echo "  ${{lambda_name}}: resuming lambda-specific EM"
@@ -355,10 +370,10 @@ def _write_leg_execution_scripts(
                 check_em_short "${{window_dir}}" "${{lambda_name}}"
                 echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
                 gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -maxwarn 20
-                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} ${{MDRUN_NSTEPS_ARG}}
+                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" ${{MDRUN_NSTEPS_ARG}}
             elif [ -f "${{window_dir}}/npt_short.tpr" ] && [ -f "${{window_dir}}/npt_short.cpt" ]; then
                 echo "  ${{lambda_name}}: resuming NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpi "${{window_dir}}/npt_short.cpt" ${{MDRUN_NSTEPS_ARG}}
+                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" -cpi "${{window_dir}}/npt_short.cpt" ${{MDRUN_NSTEPS_ARG}}
             else
                 echo "  ${{lambda_name}}: starting lambda-specific EM"
                 gmx grompp -f "${{MDP_DIR}}/em_short_${{lambda_idx}}.mdp" -c "${{BUILD_DIR}}/npt.gro" -r "${{BUILD_DIR}}/npt.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/em_short.tpr" -maxwarn 20
@@ -366,7 +381,7 @@ def _write_leg_execution_scripts(
                 check_em_short "${{window_dir}}" "${{lambda_name}}"
                 echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
                 gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -maxwarn 20
-                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} ${{MDRUN_NSTEPS_ARG}}
+                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" ${{MDRUN_NSTEPS_ARG}}
             fi
     
             if [ -f "${{window_dir}}/prod.gro" ]; then
@@ -375,13 +390,13 @@ def _write_leg_execution_scripts(
                 local prod_rc=0
                 if [ -f "${{window_dir}}/prod.tpr" ] && [ -f "${{window_dir}}/prod.cpt" ]; then
                     echo "  ${{lambda_name}}: resuming production on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpi "${{window_dir}}/prod.cpt" ${{MDRUN_NSTEPS_ARG}} || prod_rc=$?
+                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" -cpi "${{window_dir}}/prod.cpt" ${{MDRUN_NSTEPS_ARG}} || prod_rc=$?
                 else
                     echo "  ${{lambda_name}}: starting production on GPU ${{gpu_id}} (slot ${{slot_idx}})"
                     if [ ! -f "${{window_dir}}/prod.tpr" ]; then
                         gmx grompp -f "${{lambda_mdp}}" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -maxwarn 20
                     fi
-                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} ${{MDRUN_NSTEPS_ARG}} || prod_rc=$?
+                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" ${{MDRUN_NSTEPS_ARG}} || prod_rc=$?
                 fi
                 if [ "${{prod_rc}}" -ne 0 ] || [ ! -f "${{window_dir}}/prod.gro" ]; then
                     echo "  ${{lambda_name}}: ⚠ primary prod failed (rc=${{prod_rc}}); self-healing single window at dt=0.002 ps with -bonded cpu"
@@ -389,7 +404,7 @@ def _write_leg_execution_scripts(
                     python3 -c 'import re, sys; from pathlib import Path; src = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"); m = re.search(r"(?im)^\\s*dt\\s*=\\s*([0-9.]+)", src); sc = 2 if (float(m.group(1)) if m else 0.002) >= 0.003 else 1; out = re.sub(r"(?im)^(\\s*dt\\s*=\\s*)[0-9.]+", r"\\g<1>0.002", src); out = re.sub(r"(?im)^(\\s*nsteps\\s*=\\s*)([0-9]+)", lambda x: f"{{x.group(1)}}{{int(x.group(2))*sc}}", out); out = re.sub(r"(?im)^(\\s*nstdhdl\\s*=\\s*)([0-9]+)", lambda x: f"{{x.group(1)}}{{int(x.group(2))*sc}}", out); out = re.sub(r"(?im)^(\\s*nstlist\\s*=\\s*)[0-9]+", r"\\g<1>80", out); out = re.sub(r"(?im)^(\\s*lincs-order\\s*=\\s*)[0-9]+", r"\\g<1>8", out); Path(sys.argv[2]).write_text(out, encoding="utf-8")' "${{lambda_mdp}}" "${{window_dir}}/prod_2fs_fallback.mdp"
                     local safe_gpu_args="${{MDRUN_GPU_ARGS//-bonded gpu/-bonded cpu}}"
                     gmx grompp -f "${{window_dir}}/prod_2fs_fallback.mdp" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -maxwarn 20
-                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{safe_gpu_args}} ${{MDRUN_NSTEPS_ARG}}
+                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{safe_gpu_args}} -cpt "${{CPT_MINUTES}}" ${{MDRUN_NSTEPS_ARG}}
                 fi
             fi
     
@@ -398,8 +413,8 @@ def _write_leg_execution_scripts(
             echo "  ${{lambda_name}}: ✓ Complete"
         }}
     
-        local_slot=$((JOB_COUNT % PARALLEL_WINDOWS))
-        if [ "${{PARALLEL_WINDOWS}}" -gt 1 ]; then
+        local_slot=$((JOB_COUNT % TOTAL_CONCURRENT))
+        if [ "${{TOTAL_CONCURRENT}}" -gt 1 ]; then
             run_window "${{lambda_idx}}" "${{lambda_name}}" "${{lambda_mdp}}" "${{window_dir}}" "${{gpu_id}}" "${{local_slot}}" &
             PIDS+=($!)
             JOB_COUNT=$((JOB_COUNT + 1))
@@ -408,7 +423,7 @@ def _write_leg_execution_scripts(
         fi
     done
     
-    if [ "${{PARALLEL_WINDOWS}}" -gt 1 ]; then
+    if [ "${{TOTAL_CONCURRENT}}" -gt 1 ]; then
         echo "Waiting for all windows to complete..."
         failure=0
         for job_pid in "${{PIDS[@]}}"; do
@@ -454,7 +469,7 @@ def _write_leg_execution_scripts(
             ;;
     esac
     
-    MDRUN_GPU_ARGS="-nb gpu -bonded gpu ${{UPDATE_FLAG}} {pme_gpu_flag} -pin on"
+    MDRUN_GPU_ARGS="-nb gpu -bonded cpu ${{UPDATE_FLAG}} {pme_gpu_flag} -pin off"
     
     check_em_short() {{
         local window_dir="$1"
@@ -553,8 +568,8 @@ def _write_leg_execution_scripts(
     echo "GPU id string: $gpu_ids"
     
     mpirun -oversubscribe -np "${{num_windows}}" \\
-        gmx_mpi mdrun -v -deffnm prod ${{MDRUN_GPU_ARGS}} -replex 1000 \\
-        -multidir "${{window_dirs[@]}}" -gpu_id "${{gpu_ids}}" -pin on -dhdl dhdl \\
+        gmx_mpi mdrun -deffnm prod -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -replex "${{PRISM_REPLEX_STEPS:-250}}" \\
+        -multidir "${{window_dirs[@]}}" -gpu_id "${{gpu_ids}}" -cpt 5 -dhdl dhdl \\
         "${{cpi_args[@]}}" ${{MDRUN_NSTEPS_ARG}}
     """)
 

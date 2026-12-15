@@ -102,7 +102,7 @@ class FEPAnalyzer:
         allow_mock: bool = False,  # For testing without alchemlyb
         skip_bootstrap: bool = False,
         skip_time_convergence: bool = False,
-        bootstrap_n_jobs: int = 1,
+        bootstrap_n_jobs: int = -1,
     ):
         """
         Initialize FEP analyzer
@@ -139,7 +139,12 @@ class FEPAnalyzer:
         self.allow_mock = allow_mock
         self.skip_bootstrap = skip_bootstrap
         self.skip_time_convergence = skip_time_convergence
-        self.bootstrap_n_jobs = bootstrap_n_jobs
+        if bootstrap_n_jobs <= 0:
+            import os
+
+            self.bootstrap_n_jobs = min(8, max(1, os.cpu_count() or 1))
+        else:
+            self.bootstrap_n_jobs = int(bootstrap_n_jobs)
 
         if len(self.bound_dirs) != len(self.unbound_dirs):
             raise ValueError("Number of bound and unbound directories must match")
