@@ -1614,10 +1614,11 @@ def patch_prism_fep_for_hardware(
             txt = sh.read_text(encoding="utf-8", errors="replace")
             new_txt = re.sub(r"MDRUN_GPU_ARGS=.*", f'MDRUN_GPU_ARGS="{flags}"', txt)
             new_txt = re.sub(r"DEFAULT_OMP_THREADS=\d+", f"DEFAULT_OMP_THREADS={eff_omp}", new_txt)
-            new_txt = new_txt.replace(
-                'export CUDA_VISIBLE_DEVICES="${gpu_id}"',
-                'export CUDA_VISIBLE_DEVICES="${PRISM_TARGET_GPU_ID:-${gpu_id}}"',
-            )
+            if "PRISM_GPU_IDS" not in new_txt:
+                new_txt = new_txt.replace(
+                    'export CUDA_VISIBLE_DEVICES="${gpu_id}"',
+                    'export CUDA_VISIBLE_DEVICES="${PRISM_TARGET_GPU_ID:-${gpu_id}}"',
+                )
             new_txt = re.sub(r'\s+-pinoffset "[^"]*" -pinstride 1', "", new_txt)
             new_txt = re.sub(r"\s+-v(?=\s|$)", "", new_txt)
             new_txt = new_txt.replace(
