@@ -87,14 +87,55 @@ class LigandForceFieldMixin:
             else:
                 charge_mode = "bcc"
 
+            # Check optional content-addressed ligand FF cache (avoids duplicate sqm/AM1-BCC runs)
+            bilayer_enabled = bool(self.config.get("membrane", {}).get("enabled", False)) or (
+                os.environ.get("PRISM_BUILD_BILAYER_LIB") == "1"
+            )
+            ff_cache_root = os.environ.get("PRISM_LIGAND_FF_CACHE", "").strip()
+            cache_entry_dir: str | None = None
+            if (
+                ff_cache_root
+                and self.ligand_forcefield in ("gaff", "gaff2", "openff", "opls")
+                and os.path.isfile(ligand_path)
+                and not resp_mol2
+                and not self.gaussian_method
+                and not self.overwrite
+            ):
+                import hashlib
+
+                lig_hash = hashlib.sha256(open(ligand_path, "rb").read()).hexdigest()[:24]
+                cache_key = f"{lig_hash}_{self.ligand_forcefield}_{charge_mode}_{'bilayer' if bilayer_enabled else 'soluble'}"
+                cache_entry_dir = os.path.join(ff_cache_root, cache_key)
+                if os.path.isdir(cache_entry_dir) and os.path.isfile(os.path.join(cache_entry_dir, "LIG.itp")):
+                    cached_dst = os.path.join(temp_output_dir, primary_output_dir)
+                    if os.path.exists(cached_dst):
+                        shutil.rmtree(cached_dst)
+                    shutil.copytree(cache_entry_dir, cached_dst)
+                    print_success(f"  Reused cached {self.ligand_forcefield.upper()} FF ({cache_key})")
+                    temp_ff_dir = cached_dst
+                else:
+                    temp_ff_dir = None
+            else:
+                temp_ff_dir = None
+
             # Generate force field based on type
-            if self.ligand_forcefield == "gaff":
+            if temp_ff_dir is not None:
+                generator = None
+            elif self.ligand_forcefield == "gaff":
                 generator = GAFFForceFieldGenerator(
-                    ligand_path, temp_output_dir, overwrite=self.overwrite, charge_mode=charge_mode
+                    ligand_path,
+                    temp_output_dir,
+                    overwrite=self.overwrite,
+                    charge_mode=charge_mode,
+                    build_bilayer_lib=bilayer_enabled,
                 )
             elif self.ligand_forcefield == "gaff2":
                 generator = GAFF2ForceFieldGenerator(
-                    ligand_path, temp_output_dir, overwrite=self.overwrite, charge_mode=charge_mode
+                    ligand_path,
+                    temp_output_dir,
+                    overwrite=self.overwrite,
+                    charge_mode=charge_mode,
+                    build_bilayer_lib=bilayer_enabled,
                 )
             elif self.ligand_forcefield == "openff":
                 generator = OpenFFForceFieldGenerator(
@@ -183,7 +224,21 @@ class LigandForceFieldMixin:
                     overwrite=self.overwrite,
                 )
 
-            temp_ff_dir = generator.run()
+            if temp_ff_dir is None:
+                temp_ff_dir = generator.run()
+                if cache_entry_dir and os.path.isdir(temp_ff_dir) and os.path.isfile(os.path.join(temp_ff_dir, "LIG.itp")):
+                    try:
+                        os.makedirs(ff_cache_root, exist_ok=True)
+                        tmp_cache = f"{cache_entry_dir}.tmp.{os.getpid()}"
+                        if os.path.exists(tmp_cache):
+                            shutil.rmtree(tmp_cache)
+                        shutil.copytree(temp_ff_dir, tmp_cache)
+                        try:
+                            os.replace(tmp_cache, cache_entry_dir)
+                        except OSError:
+                            shutil.rmtree(tmp_cache, ignore_errors=True)
+                    except OSError:
+                        pass
 
             # Create final directory with proper naming
             # Single ligand: LIG.xxx2gmx (no suffix, backward compatibility)

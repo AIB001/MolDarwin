@@ -286,12 +286,17 @@ def build_target_bundle(
     files = []
     for path in sorted(root.rglob("*")):
         if path.is_file():
-            content = path.read_bytes()
+            digest = hashlib.sha256()
+            size = 0
+            with path.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                    size += len(chunk)
             files.append(
                 {
                     "path": str(path.relative_to(root)),
-                    "bytes": len(content),
-                    "sha256": hashlib.sha256(content).hexdigest(),
+                    "bytes": size,
+                    "sha256": digest.hexdigest(),
                 }
             )
     (root / "manifest.json").write_text(

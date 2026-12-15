@@ -773,6 +773,27 @@ def _commit_cat_to_prism_to_ledger(
     ledger = WorkspaceLedger(resolve_ledger_dir(ledger_dir=ledger_dir))
     ledger.init()
 
+    with ledger.batch_write():
+        return _commit_cat_to_prism_to_ledger_batched(
+            ledger,
+            file_provenance=file_provenance,
+            receptor_info=receptor_info,
+            accepted=accepted,
+            uncertainty_key=uncertainty_key,
+            samples_key=samples_key,
+        )
+
+
+def _commit_cat_to_prism_to_ledger_batched(
+    ledger: WorkspaceLedger,
+    *,
+    file_provenance: Sequence[Mapping[str, Any]],
+    receptor_info: Mapping[str, Any] | None,
+    accepted: Sequence[Mapping[str, Any]],
+    uncertainty_key: str,
+    samples_key: str,
+) -> dict[str, Any]:
+
     attached_artifacts: list[Any] = []
     art_id_by_path: dict[str, str] = {}
     if isinstance(receptor_info, Mapping) and receptor_info.get("ok") and receptor_info.get("path"):

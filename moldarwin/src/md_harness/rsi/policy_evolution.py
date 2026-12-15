@@ -289,11 +289,17 @@ def select_acquisition_batch(
     obs_vals = [o["value"] for o in obs_list]
     best_obs_idx = obs_list.index(best_obs) if best_obs is not None else -1
 
+    # Flip BulkTanimotoSimilarity axis: |obs| C++ bulk calls across all N candidates
+    # instead of N calls across tiny obs_fps (10-30x faster with identical floats).
+    cand_fps = [c["fp"] for c in candidates]
+    sim_by_obs: list[list[float]] = (
+        [bulk_fp_tanimoto(ofp, cand_fps) for ofp in obs_fps] if obs_list and cand_fps else []
+    )
+
     scored: list[dict[str, Any]] = []
-    for c in candidates:
-        fp = c["fp"]
+    for c_idx, c in enumerate(candidates):
         if obs_list:
-            sims = bulk_fp_tanimoto(fp, obs_fps)
+            sims = [row[c_idx] for row in sim_by_obs]
             max_sim = max(sims)
             nearest_idx = sims.index(max_sim)
             nearest_id = obs_list[nearest_idx]["compound_id"]

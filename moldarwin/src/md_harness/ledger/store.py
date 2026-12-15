@@ -89,6 +89,9 @@ class WorkspaceLedger:
 
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).resolve()
+        self._batch_depth: int = 0
+        self._batch_buffers: dict[Path, list[str]] = {}
+        self._jsonl_cache: dict[Path, tuple[int, int, list[dict[str, Any]]]] = {}
 
     @classmethod
     def for_workspace(cls, workspace: str | Path) -> WorkspaceLedger:
@@ -141,6 +144,9 @@ class WorkspaceLedger:
 
     @contextmanager
     def _write_lock(self) -> Iterator[None]:
+        if self._batch_depth > 0:
+            yield
+            return
         self.root.mkdir(parents=True, exist_ok=True)
         with self._lock_path.open("a+", encoding="utf-8") as lock_file:
             if fcntl is not None:
@@ -150,6 +156,43 @@ class WorkspaceLedger:
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    @contextmanager
+    def batch_write(self) -> Iterator[None]:
+        """Coalesce multiple ledger appends under one lock and one ``os.fsync()`` per file."""
+        if self._batch_depth > 0:
+            self._batch_depth += 1
+            try:
+                yield
+            finally:
+                self._batch_depth -= 1
+            return
+        with self._write_lock():
+            self._ensure_files()
+            self._batch_depth = 1
+            self._batch_buffers = {}
+            try:
+                yield
+                for path, lines in self._batch_buffers.items():
+                    if not lines:
+                        continue
+                    with path.open("a", encoding="utf-8") as stream:
+                        stream.writelines(lines)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    try:
+                        st = path.stat()
+                        cached = self._jsonl_cache.get(path)
+                        if cached is not None:
+                            self._jsonl_cache[path] = (st.st_mtime_ns, st.st_size, cached[2])
+                    except OSError:
+                        self._jsonl_cache.pop(path, None)
+            except BaseException:
+                self._jsonl_cache.clear()
+                raise
+            finally:
+                self._batch_buffers.clear()
+                self._batch_depth = 0
 
     def _ensure_files(self) -> bool:
         """Create missing JSONL files and manifest without truncating existing data."""
@@ -171,14 +214,39 @@ class WorkspaceLedger:
 
     def _append_jsonl(self, path: Path, record: dict[str, Any]) -> None:
         line = canonical_json_bytes(record).decode("utf-8") + "\n"
+        if self._batch_depth > 0:
+            # Prime cache before first buffered append so reads inside the batch stay consistent.
+            rows = self._read_jsonl(path)
+            self._batch_buffers.setdefault(path, []).append(line)
+            rows.append(dict(record))
+            return
         with path.open("a", encoding="utf-8") as stream:
             stream.write(line)
             stream.flush()
             os.fsync(stream.fileno())
+        cached = self._jsonl_cache.get(path)
+        if cached is not None:
+            try:
+                st = path.stat()
+                cached_rows = cached[2]
+                cached_rows.append(dict(record))
+                self._jsonl_cache[path] = (st.st_mtime_ns, st.st_size, cached_rows)
+            except OSError:
+                self._jsonl_cache.pop(path, None)
 
     def _read_jsonl(self, path: Path) -> list[dict[str, Any]]:
         if not path.is_file():
             return []
+        if self._batch_depth > 0 and path in self._jsonl_cache:
+            return self._jsonl_cache[path][2]
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return []
+        cached = self._jsonl_cache.get(path)
+        if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+            return cached[2]
         rows: list[dict[str, Any]] = []
         with path.open("r", encoding="utf-8") as stream:
             for lineno, raw in enumerate(stream, start=1):
@@ -192,6 +260,7 @@ class WorkspaceLedger:
                 if not isinstance(item, dict):
                     raise ValueError(f"Expected JSON object in {path}:{lineno}")
                 rows.append(item)
+        self._jsonl_cache[path] = (sig[0], sig[1], rows)
         return rows
 
     def _append_event_unlocked(self, kind: str, payload: dict[str, Any]) -> EventRecord:
@@ -285,22 +354,43 @@ class WorkspaceLedger:
         retirements = self._read_retirements_unlocked()
         if not retirements:
             return raw_rows
+        by_record_id: dict[str, RetirementRecord] = {}
+        by_premise: dict[tuple[str, Any], RetirementRecord] = {}
+        unhashable_premise_rets: list[RetirementRecord] = []
+        for ret in retirements:
+            for mid in ret.retired_measurement_ids:
+                by_record_id.setdefault(mid, ret)
+            if ret.premise_key:
+                try:
+                    by_premise.setdefault((ret.premise_key, ret.premise_value), ret)
+                except TypeError:
+                    unhashable_premise_rets.append(ret)
         materialized: list[MeasurementRecord] = []
         for rec in raw_rows:
             if not rec.is_retired:
-                for ret in retirements:
-                    id_match = rec.record_id in ret.retired_measurement_ids
-                    premise_match = (
-                        ret.premise_key in rec.premise_scope
-                        and rec.premise_scope[ret.premise_key] == ret.premise_value
+                matched = by_record_id.get(rec.record_id)
+                if matched is None and (by_premise or unhashable_premise_rets) and rec.premise_scope:
+                    for pk, pv in rec.premise_scope.items():
+                        try:
+                            matched = by_premise.get((pk, pv))
+                        except TypeError:
+                            matched = None
+                        if matched is not None:
+                            break
+                    if matched is None and unhashable_premise_rets:
+                        for ret in unhashable_premise_rets:
+                            if (
+                                ret.premise_key in rec.premise_scope
+                                and rec.premise_scope[ret.premise_key] == ret.premise_value
+                            ):
+                                matched = ret
+                                break
+                if matched is not None:
+                    rec = rec.with_retirement(
+                        retired_utc=matched.retired_utc,
+                        reason=matched.reason,
+                        superseded_by=matched.superseded_by,
                     )
-                    if id_match or premise_match:
-                        rec = rec.with_retirement(
-                            retired_utc=ret.retired_utc,
-                            reason=ret.reason,
-                            superseded_by=ret.superseded_by,
-                        )
-                        break
             materialized.append(rec)
         return materialized
 
@@ -794,11 +884,15 @@ class WorkspaceLedger:
         ]
 
     def verify_artifacts(self) -> list[dict[str, Any]]:
-        """Verify on-disk SHA-256 integrity of every recorded artifact."""
+        """Verify on-disk SHA-256 integrity of every recorded artifact (deduplicating repeated paths)."""
         results: list[dict[str, Any]] = []
+        digest_cache: dict[Path, str | None] = {}
         for art in self.list_artifacts():
             target = Path(art.path)
-            if not target.is_file():
+            if target not in digest_cache:
+                digest_cache[target] = sha256_file(target) if target.is_file() else None
+            actual = digest_cache[target]
+            if actual is None:
                 results.append(
                     {
                         "artifact_id": art.artifact_id,
@@ -810,7 +904,6 @@ class WorkspaceLedger:
                     }
                 )
                 continue
-            actual = sha256_file(target)
             ok = actual == art.sha256
             results.append(
                 {

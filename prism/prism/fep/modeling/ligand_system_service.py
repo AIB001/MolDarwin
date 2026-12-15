@@ -266,7 +266,11 @@ class LigandOnlySystemBuilder:
                 work_dir=str(model_dir),
             )
         else:
-            box_distance = self.config.get("system", {}).get("box_distance", 1.5)
+            box_cfg = self.config.get("box", {})
+            sys_cfg = self.config.get("system", {})
+            box_shape = box_cfg.get("unbound_shape") or sys_cfg.get("unbound_box_type", "dodecahedron")
+            box_distance = box_cfg.get("unbound_distance") or sys_cfg.get("unbound_box_distance", 1.5)
+            print(f"  Using compact unbound {box_shape} box (d = {box_distance} nm)")
             self.system_builder._run_command(
                 [
                     self.system_builder.gmx_command,
@@ -276,7 +280,7 @@ class LigandOnlySystemBuilder:
                     "-o",
                     str(boxed_gro),
                     "-bt",
-                    "cubic",
+                    str(box_shape),
                     "-d",
                     str(box_distance),
                     "-c",

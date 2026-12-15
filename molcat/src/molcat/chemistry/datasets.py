@@ -214,29 +214,32 @@ def query_record_batches(
     schema: pa.Schema,
     batch_size: int,
 ) -> Iterator[pa.RecordBatch]:
-    """Convert a deterministic SQLite query into bounded Arrow batches."""
+    """Convert a deterministic SQLite query into bounded columnar Arrow batches."""
 
     cursor = connection.execute(query)
+    fields = list(schema)
+    bool_flags = [pa.types.is_boolean(field.type) for field in fields]
     while rows := cursor.fetchmany(batch_size):
-        values: list[dict[str, object]] = []
-        for row in rows:
-            converted: dict[str, object] = {}
-            for field, value in zip(schema, row, strict=True):
-                # SQLite has no native Boolean storage class and returns 0/1
-                # integers for CASE expressions.  Convert only at the exact
-                # Arrow-schema boundary; accepting arbitrary truthy values
-                # would hide a malformed query result.
-                if pa.types.is_boolean(field.type) and value is not None:
-                    if value not in (0, 1, False, True):
+        columns = list(zip(*rows, strict=True))
+        arrays: list[pa.Array] = []
+        for field, is_bool, col_vals in zip(fields, bool_flags, columns, strict=True):
+            if is_bool:
+                converted: list[bool | None] = []
+                for value in col_vals:
+                    if value is None:
+                        converted.append(None)
+                    elif value in (0, 1, False, True):
+                        converted.append(bool(value))
+                    else:
                         raise PluginError(
                             f"SQLite query returned a non-boolean value for {field.name}",
                             code="PLUGIN_QUERY_TYPE_INVALID",
                             context={"field": field.name, "value": str(value)},
                         )
-                    value = bool(value)
-                converted[field.name] = value
-            values.append(converted)
-        yield pa.RecordBatch.from_pylist(values, schema=schema)
+                arrays.append(pa.array(converted, type=field.type))
+            else:
+                arrays.append(pa.array(col_vals, type=field.type))
+        yield pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 
 def write_query_parquet(

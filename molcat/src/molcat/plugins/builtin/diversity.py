@@ -501,6 +501,8 @@ class NativeStreamingLeaderPlugin:
 
         config = _config(self.config_model, request)
 
+        rep_fps: list[Any] = []
+
         def assign(
             fingerprint: Any,
             row: dict[str, Any],
@@ -509,15 +511,18 @@ class NativeStreamingLeaderPlugin:
         ) -> tuple[str, str, bool, float, int]:
             best_id: str | None = None
             best_similarity = -1.0
-            for representative_id, representative_fp in representatives:
-                similarity = float(DataStructs.TanimotoSimilarity(fingerprint, representative_fp))
-                if similarity > best_similarity:
-                    best_id, best_similarity = representative_id, similarity
+            if rep_fps:
+                sims = DataStructs.BulkTanimotoSimilarity(fingerprint, rep_fps)
+                for idx, similarity in enumerate(sims):
+                    if similarity > best_similarity:
+                        best_id = representatives[idx][0]
+                        best_similarity = float(similarity)
             parent_id = row["parent_id"]
             is_representative = best_id is None or best_similarity < config.similarity_threshold
             if is_representative:
                 representative_id = parent_id
                 representatives.append((representative_id, fingerprint))
+                rep_fps.append(fingerprint)
                 best_similarity = 1.0
             else:
                 assert best_id is not None

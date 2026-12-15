@@ -218,7 +218,20 @@ def _tail_text(path: Path, max_lines: int) -> str:
     if max_lines <= 0 or not path.is_file():
         return ""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        chunk_size = 65536
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            pos = handle.tell()
+            buf = bytearray()
+            newlines = 0
+            while pos > 0 and newlines <= max_lines:
+                step = min(chunk_size, pos)
+                pos -= step
+                handle.seek(pos)
+                data = handle.read(step)
+                buf[:0] = data
+                newlines += data.count(b"\n")
+        text = buf.decode("utf-8", errors="replace")
     except OSError:
         return ""
     lines = text.splitlines()

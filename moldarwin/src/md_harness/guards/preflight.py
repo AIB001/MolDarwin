@@ -515,8 +515,8 @@ def inspect_sdf_text(text: str) -> SdfInspection:
     )
 
 
-def inspect_sdf_file(path: str | Path) -> SdfInspection:
-    """Read and inspect an SDF/MOL file on disk."""
+def inspect_sdf_file(path: str | Path, *, max_records: int | None = None) -> SdfInspection:
+    """Read and inspect an SDF/MOL file on disk (streaming up to ``max_records`` when bounded)."""
     file_path = Path(path)
     if not file_path.is_file():
         return SdfInspection(
@@ -530,7 +530,19 @@ def inspect_sdf_file(path: str | Path) -> SdfInspection:
             errors=[f"file does not exist: {file_path}"],
         )
     try:
-        text = file_path.read_text(encoding="utf-8", errors="replace")
+        if max_records is not None and max_records > 0:
+            collected: list[str] = []
+            seen_records = 0
+            with file_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    collected.append(line)
+                    if line.strip() == "$$$$":
+                        seen_records += 1
+                        if seen_records >= max_records:
+                            break
+            text = "".join(collected)
+        else:
+            text = file_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         return SdfInspection(
             ok=False,
@@ -1474,7 +1486,9 @@ def evaluate_pre_tool(
             seen_paths.add(cmd_path)
 
     for origin, sdf_path in sdf_paths_to_check:
-        insp = inspect_sdf_file(sdf_path)
+        # Non-MD/FEP commands only check non-empty/valid syntax on the first record so
+        # multi-hundred-MB screening libraries never stall PreToolUse hooks for seconds.
+        insp = inspect_sdf_file(sdf_path, max_records=None if md_fep else 1)
         if not insp.ok:
             code = (
                 "EMPTY_MOLECULE_INPUT"

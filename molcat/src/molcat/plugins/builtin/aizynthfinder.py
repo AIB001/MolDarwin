@@ -616,6 +616,7 @@ class AiZynthFinderRoutePlugin:
                 config_file=config_file,
                 scratch=scratch,
                 provenance=provenance,
+                default_workers=max(1, int(context.resources.workers)),
             )
             after_dependencies = {name: file_identity(Path(path))
                                   for name, path in sorted(config.dependency_files.items())}
@@ -755,10 +756,12 @@ class AiZynthFinderRoutePlugin:
         config_file: Path,
         scratch: Path,
         provenance: dict[str, Any],
+        default_workers: int = 1,
     ) -> list[dict[str, Any]]:
         """Run ``aizynthcli`` once over the whole shortlist."""
 
-        lanes = config.nproc or 1
+        eff_nproc = config.nproc if config.nproc is not None else max(1, int(default_workers))
+        lanes = eff_nproc
         timeout = math.ceil(len(canonical) / lanes) * config.timeout_per_molecule_seconds
         smiles_file = scratch / "targets.smi"
         output_file = scratch / "results.json"
@@ -781,8 +784,8 @@ class AiZynthFinderRoutePlugin:
             if names:
                 command.append(flag)
                 command.extend(names)
-        if config.nproc is not None:
-            command.extend(["--nproc", str(config.nproc)])
+        if config.nproc is not None or eff_nproc > 1:
+            command.extend(["--nproc", str(eff_nproc)])
 
         provenance["command"] = command
         provenance["timeout_seconds"] = timeout

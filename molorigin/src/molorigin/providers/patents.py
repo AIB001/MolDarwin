@@ -46,7 +46,14 @@ class EPO(Provider):
     }
 
     def token(self):
+        import time
+
         key, secret = (credential(k, self.id) for k in self.env)
+        cache_key = (key, secret)
+        cached = getattr(self, "_token_cache", None)
+        now = time.monotonic()
+        if isinstance(cached, tuple) and len(cached) == 3 and cached[0] == cache_key and now < cached[2]:
+            return cached[1]
         basic = base64.b64encode(f"{key}:{secret}".encode()).decode()
         r = self.request(
             "POST",
@@ -55,7 +62,13 @@ class EPO(Provider):
             headers={"Authorization": "Basic " + basic},
             private=True,
         )
-        return r.data["access_token"]
+        tok = r.data["access_token"]
+        try:
+            ttl = max(60.0, float(r.data.get("expires_in", 900)) - 60.0)
+        except (TypeError, ValueError):
+            ttl = 840.0
+        self._token_cache = (cache_key, tok, now + ttl)
+        return tok
 
     def query(self, operation, params):
         if operation == "search" and params.offset + params.limit > 2000:

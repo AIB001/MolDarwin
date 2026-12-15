@@ -290,32 +290,35 @@ def screen_sdf(
         (root / "request.json").write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
     journal = QueryJournal(quarry, root / "evidence" / "queries", retry_errors=retry_errors)
     keys = sorted(structures)
-    pubchem, pc_status = (
-        lookup_batches(journal, "pubchem", "batch_properties", keys, 100, progress)
-        if config.pubchem
-        else ({}, {})
-    )
-    chembl, ch_status = (
-        lookup_batches(journal, "chembl", "molecules_by_inchikey", keys, 50, progress)
-        if config.chembl
-        else ({}, {})
-    )
-    mappings, uc_status, vendor_rows, library_rows = {}, {}, [], []
-    source_inventory = journal.query("unichem", "sources") if config.unichem else None
-    if config.unichem:
 
-        def lookup(key):
+    def _run_pubchem():
+        if not config.pubchem:
+            return {}, {}
+        return lookup_batches(journal, "pubchem", "batch_properties", keys, 100, progress)
+
+    def _run_chembl():
+        if not config.chembl:
+            return {}, {}
+        return lookup_batches(journal, "chembl", "molecules_by_inchikey", keys, 50, progress)
+
+    def _run_unichem():
+        if not config.unichem:
+            return None, {}, {}
+        inv = journal.query("unichem", "sources")
+        m_map, u_stat = {}, {}
+
+        def _lookup(key):
             return key, journal.query("unichem", "mapping", compound=key, type="inchikey")
 
         with ThreadPoolExecutor(max_workers=config.workers) as pool:
-            for count, (key, response) in enumerate(pool.map(lookup, keys), 1):
+            for count, (key, response) in enumerate(pool.map(_lookup, keys), 1):
                 verified = []
                 for record in result_rows(response):
                     inchi = (record.get("inchi") or {}).get("inchi")
                     if inchi and Chem.InchiToInchiKey(inchi) == key:
                         verified.extend(record.get("sources", []))
-                mappings[key] = verified
-                uc_status[key] = {
+                m_map[key] = verified
+                u_stat[key] = {
                     "status": "exact_match"
                     if verified
                     else "no_exact_match_in_source"
@@ -325,29 +328,48 @@ def screen_sdf(
                 }
                 if count % 50 == 0 or count == len(keys):
                     progress(f"unichem: {count}/{len(keys)} identity keys")
-    cids = sorted({record["CID"] for values in pubchem.values() for record in values})
-    categories = {}
-    for cid in cids:
-        categories[cid] = journal.query("pubchem", "source_categories", cid=cid)
-    mcule, mcule_status = {}, {}
-    # Prefer primary SDF identities. This explicit cap is below anonymous daily quota.
-    selected = sorted({r["inchikey"] for r in rows if r.get("inchikey")})[
-        : config.max_mcule_queries
-    ]
-    for index, key in enumerate(selected, 1):
-        response = journal.query("mcule", "lookup", inchikey=key)
-        mcule[key] = result_rows(response)
-        mcule_status[key] = {
-            "status": "catalog_match"
-            if result_rows(response)
-            else "no_exact_match_in_source"
-            if response["status"] in {"ok", "not_found"}
-            else response["status"],
-            "query_id": response["query_id"],
-        }
-        progress(f"mcule: {index}/{len(selected)} budgeted lookups")
-        if response["status"] in {"rate_limited", "access_denied", "authentication_required"}:
-            break
+        return inv, m_map, u_stat
+
+    def _run_mcule():
+        mc_map, mc_stat = {}, {}
+        selected = sorted({r["inchikey"] for r in rows if r.get("inchikey")})[
+            : config.max_mcule_queries
+        ]
+        for index, key in enumerate(selected, 1):
+            response = journal.query("mcule", "lookup", inchikey=key)
+            mc_map[key] = result_rows(response)
+            mc_stat[key] = {
+                "status": "catalog_match"
+                if result_rows(response)
+                else "no_exact_match_in_source"
+                if response["status"] in {"ok", "not_found"}
+                else response["status"],
+                "query_id": response["query_id"],
+            }
+            progress(f"mcule: {index}/{len(selected)} budgeted lookups")
+            if response["status"] in {"rate_limited", "access_denied", "authentication_required"}:
+                break
+        return mc_map, mc_stat
+
+    # Overlap independent upstream providers concurrently (HttpClient enforces per-source pacing).
+    with ThreadPoolExecutor(max_workers=4) as provider_pool:
+        fut_pc = provider_pool.submit(_run_pubchem)
+        fut_ch = provider_pool.submit(_run_chembl)
+        fut_uc = provider_pool.submit(_run_unichem)
+        fut_mc = provider_pool.submit(_run_mcule)
+        pubchem, pc_status = fut_pc.result()
+        cids = sorted({record["CID"] for values in pubchem.values() for record in values})
+        categories = {}
+        if cids:
+            with ThreadPoolExecutor(max_workers=max(1, config.workers)) as cat_pool:
+                for cid, resp in cat_pool.map(
+                    lambda c: (c, journal.query("pubchem", "source_categories", cid=c)), cids
+                ):
+                    categories[cid] = resp
+        chembl, ch_status = fut_ch.result()
+        source_inventory, mappings, uc_status = fut_uc.result()
+        mcule, mcule_status = fut_mc.result()
+    vendor_rows, library_rows = [], []
     identity_rows = []
     by_key = {}
     for key in keys:

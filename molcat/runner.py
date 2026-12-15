@@ -327,37 +327,47 @@ def cascade_requires_gpu(cascade: Mapping[str, Any]) -> list[str]:
 
 
 def _slice_library(library_path: Path, scratch_path: Path, *, limit: int = 5) -> int:
-    """Copy up to ``limit`` molecules from ``library_path`` into ``scratch_path``."""
-    text = library_path.read_text(encoding="utf-8", errors="replace")
+    """Stream up to ``limit`` molecules from ``library_path`` into ``scratch_path`` without loading the full file."""
     suffix = library_path.suffix.lower()
     scratch_path.parent.mkdir(parents=True, exist_ok=True)
+    cap = max(0, int(limit))
     if suffix in {".sdf", ".mol", ".sd"}:
-        records: list[str] = []
+        selected: list[str] = []
         current: list[str] = []
-        for line in text.splitlines():
-            if line.strip() == "$$$$":
-                if current:
-                    records.append("\n".join(current))
-                    current = []
-            else:
-                current.append(line)
-        if current and "\n".join(current).strip():
-            records.append("\n".join(current))
-        selected = records[: max(0, limit)]
+        with library_path.open("r", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                line = raw_line.rstrip("\r\n")
+                if line.strip() == "$$$$":
+                    if current:
+                        selected.append("\n".join(current))
+                        current = []
+                        if len(selected) >= cap:
+                            break
+                else:
+                    current.append(line)
+        if len(selected) < cap and current and "\n".join(current).strip():
+            selected.append("\n".join(current))
         scratch_path.write_text(
-            "".join(f"{block}\n$$$$\n" for block in selected), encoding="utf-8"
+            "".join(f"{block}\n$$$$\n" for block in selected[:cap]), encoding="utf-8"
         )
-        return len(selected)
+        return len(selected[:cap])
 
-    lines = text.splitlines()
     header: list[str] = []
-    body: list[str] = lines
-    if lines:
-        first = lines[0].lower()
-        if "smiles" in first or "parent_id" in first or "candidate_id" in first:
-            header = [lines[0]]
-            body = lines[1:]
-    data_lines = [line for line in body if line.strip()][: max(0, limit)]
+    data_lines: list[str] = []
+    with library_path.open("r", encoding="utf-8", errors="replace") as handle:
+        first_seen = False
+        for raw_line in handle:
+            line = raw_line.rstrip("\r\n")
+            if not first_seen:
+                first_seen = True
+                lower = line.lower()
+                if "smiles" in lower or "parent_id" in lower or "candidate_id" in lower:
+                    header.append(line)
+                    continue
+            if line.strip():
+                data_lines.append(line)
+                if len(data_lines) >= cap:
+                    break
     scratch_path.write_text(
         "\n".join([*header, *data_lines]) + ("\n" if (header or data_lines) else ""),
         encoding="utf-8",

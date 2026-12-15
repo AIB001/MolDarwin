@@ -339,14 +339,13 @@ def export_structures(quarry, dossier, root, *, max_structures=None, max_total_b
                 aligned = gemmi.Structure()
                 aligned.name = original.name
                 aligned.add_model(original[view["model_index"]].clone())
-                for chain in aligned[0]:
-                    for residue in chain:
-                        for atom in residue:
-                            xyz = (
-                                np.array([atom.pos.x, atom.pos.y, atom.pos.z]) @ rotation
-                                + translation
-                            )
-                            atom.pos = gemmi.Position(*xyz)
+                # kabsch returns row-vector rotation (v @ R + t == R^T @ v + t);
+                # apply in C++ via gemmi.Transform instead of a per-atom Python loop.
+                tr = gemmi.Transform(
+                    gemmi.Mat33(rotation.T.tolist()),
+                    gemmi.Vec3(*[float(c) for c in translation]),
+                )
+                aligned[0].transform_pos_and_adp(tr)
                 folder = aligned_dir / target["accession"] / f"group_{group + 1:02d}"
                 folder.mkdir(parents=True, exist_ok=True)
                 filename = f"{view['pdb_id']}_model{view['model_index'] + 1}.pdb"

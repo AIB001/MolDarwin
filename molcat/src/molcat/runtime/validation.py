@@ -294,23 +294,53 @@ def _encoded_primary_keys(batch: pa.RecordBatch, contract: DataContract) -> list
     ]
 
 
+_IN_MEMORY_PK_LIMIT = 500_000
+
+
+def _tuple_primary_keys(batch: pa.RecordBatch, contract: DataContract) -> list[tuple[Any, ...]]:
+    columns = [batch.column(batch.schema.get_field_index(col)).to_pylist() for col in contract.primary_key]
+    if len(columns) == 1:
+        return [(tuple(_typed_scalar(v)),) for v in columns[0]]
+    return [tuple(tuple(_typed_scalar(v)) for v in row) for row in zip(*columns, strict=True)]
+
+
 def _validate_output_dataset(
     staging_root: Path,
     output: PendingOutput,
     contract: DataContract,
 ) -> int:
-    descriptor, database_name = tempfile.mkstemp(
-        prefix=".molcat-pk-",
-        suffix=".sqlite3",
-        dir=staging_root,
-    )
-    os.close(descriptor)
-    database_path = Path(database_name)
+    """Validate every Parquet file against ``contract`` and enforce global primary-key uniqueness.
+
+    Uses a fast in-memory set for datasets up to ``_IN_MEMORY_PK_LIMIT`` rows and spills to
+    an ephemeral ``journal_mode=OFF; synchronous=OFF`` SQLite table only for massive runs.
+    """
+    database_path: Path | None = None
     connection: sqlite3.Connection | None = None
+    seen_mem: set[tuple[Any, ...]] | None = set()
     total_rows = 0
-    try:
+
+    def _spill_to_sqlite() -> None:
+        nonlocal database_path, connection, seen_mem
+        descriptor, database_name = tempfile.mkstemp(
+            prefix=".molcat-pk-",
+            suffix=".sqlite3",
+            dir=staging_root,
+        )
+        os.close(descriptor)
+        database_path = Path(database_name)
         connection = sqlite3.connect(database_path)
+        connection.execute("PRAGMA journal_mode=OFF")
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("PRAGMA temp_store=MEMORY")
         connection.execute("CREATE TABLE seen (key BLOB PRIMARY KEY) WITHOUT ROWID")
+        if seen_mem:
+            connection.executemany(
+                "INSERT INTO seen(key) VALUES (?)",
+                ((sqlite3.Binary(canonical_json_bytes([list(item) for item in k])),) for k in seen_mem),
+            )
+            seen_mem = None
+
+    try:
         for relative_path in output.file_paths:
             parquet_path = _resolve_staged_parquet(staging_root, relative_path)
             try:
@@ -318,22 +348,39 @@ def _validate_output_dataset(
                 contract.validate_schema(parquet.schema_arrow)
                 for batch in parquet.iter_batches(batch_size=_PARQUET_BATCH_SIZE):
                     contract.validate(batch)
-                    keys = _encoded_primary_keys(batch, contract)
-                    try:
-                        connection.executemany(
-                            "INSERT INTO seen(key) VALUES (?)",
-                            ((sqlite3.Binary(key),) for key in keys),
-                        )
-                    except sqlite3.IntegrityError as error:
-                        raise ContractError(
-                            f"primary key is not globally unique for {contract.id}",
-                            code="CONTRACT_PRIMARY_KEY_DUPLICATE",
-                            context={
-                                "contract_id": contract.id,
-                                "primary_key": list(contract.primary_key),
-                                "file_path": relative_path,
-                            },
-                        ) from error
+                    if seen_mem is not None and total_rows + batch.num_rows <= _IN_MEMORY_PK_LIMIT:
+                        for key_tuple in _tuple_primary_keys(batch, contract):
+                            if key_tuple in seen_mem:
+                                raise ContractError(
+                                    f"primary key is not globally unique for {contract.id}",
+                                    code="CONTRACT_PRIMARY_KEY_DUPLICATE",
+                                    context={
+                                        "contract_id": contract.id,
+                                        "primary_key": list(contract.primary_key),
+                                        "file_path": relative_path,
+                                    },
+                                )
+                            seen_mem.add(key_tuple)
+                    else:
+                        if connection is None:
+                            _spill_to_sqlite()
+                        assert connection is not None
+                        keys = _encoded_primary_keys(batch, contract)
+                        try:
+                            connection.executemany(
+                                "INSERT INTO seen(key) VALUES (?)",
+                                ((sqlite3.Binary(key),) for key in keys),
+                            )
+                        except sqlite3.IntegrityError as error:
+                            raise ContractError(
+                                f"primary key is not globally unique for {contract.id}",
+                                code="CONTRACT_PRIMARY_KEY_DUPLICATE",
+                                context={
+                                    "contract_id": contract.id,
+                                    "primary_key": list(contract.primary_key),
+                                    "file_path": relative_path,
+                                },
+                            ) from error
                     total_rows += batch.num_rows
             except ContractError:
                 raise
@@ -347,12 +394,14 @@ def _validate_output_dataset(
                         "arrow_error": str(error),
                     },
                 ) from error
-        connection.commit()
+        if connection is not None:
+            connection.commit()
     finally:
         if connection is not None:
             connection.close()
-        database_path.unlink(missing_ok=True)
-        Path(f"{database_path}-journal").unlink(missing_ok=True)
+        if database_path is not None:
+            database_path.unlink(missing_ok=True)
+            Path(f"{database_path}-journal").unlink(missing_ok=True)
     return total_rows
 
 

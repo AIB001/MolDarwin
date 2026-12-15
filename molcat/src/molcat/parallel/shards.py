@@ -469,10 +469,24 @@ def run_sharded(
 
     ports = tuple(sorted(output_paths))
     rows_per_shard = min(shard_rows or resources.shard_rows, resources.shard_rows)
+    lanes = resources.devices or ("cpu",)
+    target_parallel = min(max(1, int(resources.workers)), len(lanes))
+    # Adaptive sharding for medium populations (>=256 rows) when multiple lanes/workers
+    # are active: prevents realistic post-triage sets (e.g., 500-20,000 ligands) from
+    # collapsing onto 1 core / 1 GPU due to high static shard ceilings.
+    if not batch_shards and target_parallel > 1:
+        total_input_rows = 0
+        for path in input_files:
+            try:
+                total_input_rows += pq.ParquetFile(path).metadata.num_rows
+            except (OSError, pa.ArrowInvalid):
+                total_input_rows = 0
+                break
+        if total_input_rows >= 256 and total_input_rows <= rows_per_shard:
+            rows_per_shard = max(64, (total_input_rows + target_parallel - 1) // target_parallel)
     ranges = (plan_batch_shards(input_files, rows_per_shard, batch_shards)
               if batch_shards else plan_shards(input_files, rows_per_shard))
     total = len(ranges)
-    lanes = resources.devices or ("cpu",)
 
     staging_root.mkdir(parents=True, exist_ok=True)
     scratch: Path | None = None

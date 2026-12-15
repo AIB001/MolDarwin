@@ -52,7 +52,7 @@ except ImportError:
 class GAFF2ForceFieldGenerator(GAFFForceFieldGenerator):
     """GAFF2 force field generator wrapper - extends GAFF with gaff2 atom types"""
 
-    def __init__(self, ligand_path, output_dir, overwrite=False, charge_mode="bcc"):
+    def __init__(self, ligand_path, output_dir, overwrite=False, charge_mode="bcc", build_bilayer_lib=False):
         """
         Initialize GAFF2 force field generator.
 
@@ -67,8 +67,10 @@ class GAFF2ForceFieldGenerator(GAFFForceFieldGenerator):
         charge_mode : str
             Charge calculation method: 'bcc' for AM1-BCC (default), 'gas' for fast
             gas-phase charges (useful when RESP charges will be applied later)
+        build_bilayer_lib : bool
+            Whether to generate AMBER frcmod/lib files for PACKMOL-Memgen bilayer embedding.
         """
-        super().__init__(ligand_path, output_dir, overwrite, charge_mode)
+        super().__init__(ligand_path, output_dir, overwrite, charge_mode, build_bilayer_lib=build_bilayer_lib)
 
         # Override the print message to show GAFF2
         print(f"\n{'='*60}")
@@ -110,11 +112,9 @@ class GAFF2ForceFieldGenerator(GAFFForceFieldGenerator):
             lig_dir = self.standardize_to_LIG(ff_files)
             print_success("  Converted to GROMACS format")
 
-            # Build the AMBER ligand library (frcmod + lib) for bilayer embedding.
-            # run() is fully overridden here, so this call cannot be inherited from
-            # GAFFForceFieldGenerator.run(); the method itself is inherited and picks
-            # up gaff2 via _get_atom_type_flag()/_get_leaprc(). Never fatal.
-            self.generate_amber_ligand_library()
+            # Build the AMBER ligand library (frcmod + lib) only when bilayer embedding is requested.
+            if self.build_bilayer_lib or os.environ.get("PRISM_BUILD_BILAYER_LIB") == "1":
+                self.generate_amber_ligand_library()
 
             # Cleanup
             self.cleanup_temp_files()

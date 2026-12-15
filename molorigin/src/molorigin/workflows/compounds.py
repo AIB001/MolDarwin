@@ -122,18 +122,44 @@ def prepare_molecule(molecule, *, experimental=False, seed=20260919):
     return prepared, note
 
 
-def experimental_ligands(candidate, dossier, structure_root):
+def experimental_ligands(candidate, dossier, structure_root, *, structure_cache=None):
     import gemmi
     from rdkit import Chem
     from rdkit.Chem import AllChem
 
     smiles, _, _ = candidate_structure(candidate, dossier)
-    ccds = [i["record_id"] for i in candidate.get("identities", []) if i.get("source") == "rcsb"]
+    ccds = {i["record_id"] for i in candidate.get("identities", []) if i.get("source") == "rcsb"}
     if not smiles or not ccds:
         return
     template = Chem.MolFromSmiles(smiles)
+    if template is None:
+        return
+    template_ik = Chem.MolToInchiKey(template)
+
+    # Filter candidate mmCIF files via dossier nonpolymer_entities when present so we do
+    # not parse every PDB on disk for every candidate.
+    nonpolymer = dossier.get("nonpolymer_entities") if isinstance(dossier, dict) else None
+    matching_pdbs: set[str] | None = None
+    if isinstance(nonpolymer, list) and nonpolymer:
+        matched: set[str] = set()
+        for ent in nonpolymer:
+            if not isinstance(ent, dict):
+                continue
+            comp_id = ent.get("comp_id") or ent.get("ccd_id") or ent.get("chem_comp_id")
+            pdb_id = ent.get("pdb_id") or ent.get("entry_id")
+            if comp_id in ccds and isinstance(pdb_id, str) and pdb_id.strip():
+                matched.add(pdb_id.strip().upper())
+        if matched:
+            matching_pdbs = matched
+
+    cache = structure_cache if structure_cache is not None else {}
     for source in sorted((structure_root / "source_mmcif").glob("*.cif")):
-        structure = gemmi.read_structure(str(source))
+        if matching_pdbs is not None and source.stem.upper() not in matching_pdbs:
+            continue
+        structure = cache.get(source)
+        if structure is None:
+            structure = gemmi.read_structure(str(source))
+            cache[source] = structure
         for model_index, model in enumerate(structure):
             for chain in model:
                 for residue in chain:
@@ -159,7 +185,7 @@ def experimental_ligands(candidate, dossier, structure_root):
                         continue
                     try:
                         mol = AllChem.AssignBondOrdersFromTemplate(template, mol)
-                        if Chem.MolToInchiKey(Chem.RemoveHs(mol)) != Chem.MolToInchiKey(template):
+                        if Chem.MolToInchiKey(Chem.RemoveHs(mol)) != template_ik:
                             raise ValueError(
                                 "Repaired pose does not match source chemical identity"
                             )
@@ -194,6 +220,7 @@ def export_compounds(
     for folder in ["source_3d", "sdf", "raw_queries"]:
         (root / folder).mkdir(parents=True, exist_ok=True)
     rows, purchases, sdf_index, queries = [], [], [], []
+    _mmcif_cache = {}
     purchase_calls = 0
     for candidate in reviewed["candidates"]:
         candidate_id = candidate["candidate_id"]
@@ -297,7 +324,9 @@ def export_compounds(
             row["sdf_status"] = "not_prepared_modality_or_size"
             continue
         poses = []
-        for molecule, info in experimental_ligands(candidate, dossier, structure_root):
+        for molecule, info in experimental_ligands(
+            candidate, dossier, structure_root, structure_cache=_mmcif_cache
+        ):
             if molecule is None:
                 sdf_index.append({"candidate_id": candidate_id, "status": "pose_error", **info})
             else:

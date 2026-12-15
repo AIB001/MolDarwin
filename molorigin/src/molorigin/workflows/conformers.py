@@ -82,10 +82,12 @@ def saved_result_valid(root, row):
 
 def export_inventory_conformers(inventory_path, output_dir, *, workers=2, progress=None):
     """Generate labeled 3D files, reusing only a matching immutable input request."""
+    import os
     from rdkit import Chem, rdBase
 
-    if not 1 <= workers <= 4:
-        raise ValueError("workers must be between 1 and 4")
+    max_workers = max(4, min(32, os.cpu_count() or 4))
+    if not 1 <= workers <= max_workers:
+        raise ValueError(f"workers must be between 1 and {max_workers}")
     if Path(inventory_path).stat().st_size > 100_000_000:
         raise ValueError("Inventory exceeds the 100 MB budget")
     source = json.loads(Path(inventory_path).read_text(encoding="utf-8"))
@@ -111,8 +113,9 @@ def export_inventory_conformers(inventory_path, output_dir, *, workers=2, progre
         request.write_text(json.dumps(spec, indent=2) + "\n")
     pending = [r for r in rows if not saved_result_valid(root, r)]
     progress = progress or (lambda message: None)
+    chunk = max(1, min(16, len(pending) // max(1, workers * 4))) if pending else 1
     with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
-        for index, result in enumerate(pool.map(_conformer, pending), 1):
+        for index, result in enumerate(pool.map(_conformer, pending, chunksize=chunk), 1):
             label = file_label(result["compound_id"])
             if result["status"] == "prepared":
                 molecule = Chem.MolFromMolBlock(result.pop("molblock"), removeHs=False)

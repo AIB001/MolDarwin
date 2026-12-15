@@ -9,7 +9,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from md_harness.guards.delivery_audit import evaluate_stop
 from md_harness.guards.preflight import evaluate_pre_tool, inspect_sdf_file
 
 
@@ -260,6 +259,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "stop":
+            from md_harness.guards.delivery_audit import evaluate_stop
+
             payload = _read_json_input(args.input)
             spec = _load_optional_json_file(args.spec, "--spec") or {}
             if args.evidence_first:

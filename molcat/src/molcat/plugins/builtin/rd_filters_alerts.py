@@ -276,6 +276,7 @@ class _Rule:
     description: str
     smarts: str
     maximum: int
+    pattern: Any = None
 
 
 def _parse_rules(payload: bytes) -> tuple[dict[str, _Rule], dict[str, int]]:
@@ -343,14 +344,15 @@ def _parse_rules(payload: bytes) -> tuple[dict[str, _Rule], dict[str, int]]:
                 code="RD_FILTERS_ALERTS_UNPARSEABLE",
                 context={"line": line_number},
             )
-        if Chem.MolFromSmarts(smarts) is None:
+        compiled = Chem.MolFromSmarts(smarts)
+        if compiled is None:
             raise PluginError(
                 f"rd_filters rule {rule_id} has a SMARTS this RDKit cannot compile",
                 code="RD_FILTERS_ALERTS_SMARTS_INVALID",
                 hint="The vendored table compiles cleanly; check for local edits.",
                 context={"rule_id": rule_id, "rule_set": rule_set},
             )
-        rules[rule_id] = _Rule(rule_set, description, smarts, maximum)
+        rules[rule_id] = _Rule(rule_set, description, smarts, maximum, compiled)
         sizes[rule_set] = sizes.get(rule_set, 0) + 1
 
     if not rules:
@@ -362,18 +364,9 @@ def _parse_rules(payload: bytes) -> tuple[dict[str, _Rule], dict[str, int]]:
 
 
 def _compile_catalog(rules: dict[str, _Rule], enabled: frozenset[str]) -> Any:
-    """Compile the enabled rules into one RDKit ``FilterCatalog``.
+    """Compile the enabled rules into one RDKit ``FilterCatalog`` without redundant SMARTS parses."""
 
-    One catalog rather than one per set: ``GetMatches`` is a single C++ call
-    whose cost is dominated by the substructure search, and each entry is named
-    for its rule id, so which set matched is recovered without a second pass
-    over the molecule.
-
-    Upstream fires a rule when ``len(GetSubstructMatches(patt)) > max``.  A
-    ``SmartsMatcher`` with ``minCount = max + 1`` is exactly that test, applied
-    inside RDKit rather than in Python.
-    """
-
+    from rdkit import Chem
     from rdkit.Chem import FilterCatalog
 
     catalog = FilterCatalog.FilterCatalog()
@@ -381,14 +374,40 @@ def _compile_catalog(rules: dict[str, _Rule], enabled: frozenset[str]) -> Any:
         rule = rules[rule_id]
         if rule.rule_set not in enabled:
             continue
-        matcher = FilterCatalog.SmartsMatcher(rule_id, rule.smarts, rule.maximum + 1)
+        pattern = rule.pattern if rule.pattern is not None else Chem.MolFromSmarts(rule.smarts)
+        if pattern is None:
+            raise PluginError(
+                f"rd_filters rule {rule_id} has a SMARTS this RDKit cannot compile",
+                code="RD_FILTERS_ALERTS_SMARTS_INVALID",
+                hint="The vendored table compiles cleanly; check for local edits.",
+                context={"rule_id": rule_id, "rule_set": rule_set},
+            )
+        matcher = FilterCatalog.SmartsMatcher(rule_id, pattern, rule.maximum + 1)
         catalog.AddEntry(FilterCatalog.FilterCatalogEntry(rule_id, matcher))
     return catalog
 
 
+@cache
 def _reason_code(rule_set: str, description: str) -> str:
     digest = hashlib.sha256(f"{rule_set}|{description}".encode()).hexdigest().upper()
     return f"RD_FILTERS_ALERT_{rule_set.upper()}_{digest}"
+
+
+@cache
+def _alert_detail_json(rule_set: str, description: str, action_value: str) -> str:
+    return json.dumps(
+        {
+            "action": action_value,
+            "alert": description,
+            "collection": "rd_filters",
+            "interpretation": "substructure triage flag; not experimental proof",
+            "rule_set": rule_set,
+        },
+        ensure_ascii=True,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 @cache
@@ -547,22 +566,7 @@ def _run_shard(task: ShardTask) -> ShardOutcome:
                                 "outcome": action.value.upper(),
                                 "reason_code": _reason_code(rule_set, description),
                                 "rule_id": policy_id,
-                                "detail": json.dumps(
-                                    {
-                                        "action": action.value,
-                                        "alert": description,
-                                        "collection": "rd_filters",
-                                        "interpretation": (
-                                            "substructure triage flag; not "
-                                            "experimental proof"
-                                        ),
-                                        "rule_set": rule_set,
-                                    },
-                                    ensure_ascii=True,
-                                    allow_nan=False,
-                                    sort_keys=True,
-                                    separators=(",", ":"),
-                                ),
+                                "detail": _alert_detail_json(rule_set, description, action.value),
                             }
                         )
                         decision_count += 1

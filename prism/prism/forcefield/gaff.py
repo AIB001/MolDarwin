@@ -59,7 +59,7 @@ class GAFFForceFieldGenerator(ForceFieldGeneratorBase):
     #: into the chain-ID column and silently corrupts downstream residue parsing.
     _RESNAME_PATTERN = re.compile(r"^[A-Z0-9]{1,3}$")
 
-    def __init__(self, ligand_path, output_dir, overwrite=False, charge_mode="bcc"):
+    def __init__(self, ligand_path, output_dir, overwrite=False, charge_mode="bcc", build_bilayer_lib=False):
         """
         Initialize GAFF force field generator.
 
@@ -74,9 +74,12 @@ class GAFFForceFieldGenerator(ForceFieldGeneratorBase):
         charge_mode : str
             Charge calculation method: 'bcc' for AM1-BCC (default), 'gas' for fast
             gas-phase charges (useful when RESP charges will be applied later)
+        build_bilayer_lib : bool
+            Whether to generate AMBER frcmod/lib files for PACKMOL-Memgen bilayer embedding.
         """
         super().__init__(ligand_path, output_dir, overwrite)
         self.charge_mode = charge_mode
+        self.build_bilayer_lib = bool(build_bilayer_lib)
 
         # Check if RDKit is available
         self.rdkit_available = self._check_rdkit()
@@ -165,10 +168,9 @@ class GAFFForceFieldGenerator(ForceFieldGeneratorBase):
             lig_dir = self.standardize_to_LIG(ff_files)
             print_success("  Converted to GROMACS format")
 
-            # Build the AMBER ligand library (frcmod + lib) used to embed the
-            # ligand in a lipid bilayer. Must run before cleanup_temp_files(),
-            # which deletes the forcefield/ intermediates it reads. Never fatal.
-            self.generate_amber_ligand_library()
+            # Build the AMBER ligand library (frcmod + lib) only when bilayer embedding is requested.
+            if self.build_bilayer_lib or os.environ.get("PRISM_BUILD_BILAYER_LIB") == "1":
+                self.generate_amber_ligand_library()
 
             # Cleanup
             self.cleanup_temp_files()

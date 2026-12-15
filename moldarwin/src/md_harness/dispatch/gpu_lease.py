@@ -333,21 +333,22 @@ def compute_execution_plan(
         cpu_prep_workers = max(1, usable_phys // 2)
     elif wl == "md":
         # Explicit-solvent MD uses GPU-resident `-nb gpu -bonded gpu -pme gpu -update gpu`,
-        # so CPU load is light and SMT threads safely sustain 2 concurrent slots per >=32 GB GPU.
-        can_pack_2 = (eff_vram_mib >= 32000 or (eff_vram_mib == 0 and logical_cores >= n_gpu * 12)) and (
-            logical_cores >= n_gpu * 12
+        # so 2 concurrent slots per >=32 GB GPU stay well within physical cores when omp is
+        # sized against physical_cores rather than hyperthreaded logical_cores.
+        can_pack_2 = (eff_vram_mib >= 32000 or (eff_vram_mib == 0 and usable_phys >= n_gpu * 4)) and (
+            usable_phys >= n_gpu * 4
         )
         slots_per_gpu = 2 if (can_pack_2 and eff_vram_mib >= 32000) else 1
         max_concurrent = min(max(1, int(n_tasks)), n_gpu * slots_per_gpu)
-        omp_threads = max(4, min(8, logical_cores // max(1, n_gpu * slots_per_gpu)))
-        cpu_prep_workers = max(2, min(16, logical_cores // 4))
+        omp_threads = max(2, min(8, usable_phys // max(1, n_gpu * slots_per_gpu)))
+        cpu_prep_workers = max(2, min(16, usable_phys // 2))
     elif wl == "fep":
         # Guard strictly against OpenMP spin-wait livelock across ALL GPUs on the server:
-        # size per-GPU OMP threads against total `n_gpu` so concurrent full-node usage never
-        # oversubscribes physical cores (`n_gpu * omp_threads <= usable_phys`).
+        # size per-GPU OMP threads against physical cores (`usable_phys`), and expose
+        # multi-window concurrent packing (2-3 windows/GPU on >=48 GB GPUs when cores allow).
         slots_per_gpu = 1
         max_concurrent = min(max(1, int(n_tasks)), n_gpu)
-        if n_gpu < 4 and (2 * n_gpu * 4) <= usable_phys:
+        if (2 * n_gpu * 4) <= usable_phys:
             fep_legs_mode = "parallel_legs"
             omp_threads = max(4, min(8, usable_phys // (2 * max(1, n_gpu))))
         else:
@@ -355,9 +356,9 @@ def compute_execution_plan(
             omp_threads = max(2, min(8, usable_phys // max(1, n_gpu)))
         cpu_prep_workers = max(2, min(8, usable_phys // 4))
     elif wl == "docking":
-        slots_per_gpu = 1
-        max_concurrent = min(max(1, int(n_tasks)), n_gpu)
-        omp_threads = max(2, min(8, usable_phys // max(1, n_gpu)))
+        slots_per_gpu = 2 if (eff_vram_mib >= 48000 and usable_phys >= n_gpu * 4) else 1
+        max_concurrent = min(max(1, int(n_tasks)), n_gpu * slots_per_gpu)
+        omp_threads = max(2, min(8, usable_phys // max(1, n_gpu * slots_per_gpu)))
         cpu_prep_workers = max(4, min(16, usable_phys // max(1, max_concurrent)))
     else:
         slots_per_gpu = 1
@@ -367,12 +368,26 @@ def compute_execution_plan(
 
     total_omp_allocated = max_concurrent * omp_threads * (2 if (wl == "fep" and fep_legs_mode == "parallel_legs") else 1)
 
+    if wl == "fep" and n_gpu > 0:
+        if eff_vram_mib >= 48000 and usable_phys >= max_concurrent * 12:
+            fep_parallel_windows_per_gpu = 3
+        elif eff_vram_mib >= 24000 and usable_phys >= max_concurrent * 8:
+            fep_parallel_windows_per_gpu = 2
+        else:
+            fep_parallel_windows_per_gpu = 1
+    else:
+        fep_parallel_windows_per_gpu = 1
+
     gromacs_md_flags = "-nb gpu -bonded gpu -pme gpu -update gpu -pin off"
     # On Blackwell sm_120 (and all GPUs with GROMACS 2026.1 perturbed topologies),
-    # offloading perturbed bonded/update to CPU while keeping NB+PME on GPU delivers
-    # ~95-300 ns/day with zero CUDA #700/#717 errors once coupled soft-core lambdas are set.
-    gromacs_fep_bound_flags = "-nb gpu -bonded cpu -pme gpu -update cpu -pin off"
-    gromacs_fep_unbound_flags = "-nb gpu -bonded cpu -pme gpu -update cpu -pin off"
+    # keeping NB+bonded+PME on GPU with CPU update + HMR 4 fs delivers up to 532 ns/day/GPU
+    # with zero CUDA #700/#717 errors once coupled soft-core lambdas & invariant b0 are set.
+    gromacs_fep_bound_flags = "-nb gpu -bonded gpu -pme gpu -update cpu -pin off"
+    gromacs_fep_unbound_flags = (
+        "-nb cpu -bonded cpu -pme cpu -update cpu -pin off"
+        if (wl == "fep" and fep_legs_mode == "parallel_legs" and n_gpu == 0)
+        else "-nb gpu -bonded gpu -pme gpu -update cpu -pin off"
+    )
 
     slot_assignments: list[dict[str, Any]] = []
     if n_gpu > 0:
@@ -409,6 +424,7 @@ def compute_execution_plan(
         "omp_threads_per_job": omp_threads,
         "cpu_prep_workers": cpu_prep_workers,
         "fep_legs_mode": fep_legs_mode if wl == "fep" else None,
+        "fep_parallel_windows_per_gpu": fep_parallel_windows_per_gpu if wl == "fep" else None,
         "fep_parallel_unbound_on_cpu": wl == "fep" and fep_legs_mode == "parallel_legs",
         "fep_sequential_legs_recommended": wl == "fep" and fep_legs_mode == "sequential_legs",
         "docking_batched_sdf_required": wl == "docking",
@@ -421,27 +437,31 @@ def compute_execution_plan(
 
 def probe_gpus(pool_override: str | None = None) -> dict[str, Any]:
     """Probe available GPUs, honoring explicit pool override and MOLDARWIN_GPU_POOL."""
-    if pool_override is not None:
-        gpu_ids, dry_run_mode = parse_gpu_pool(pool_override)
+    def _enrich_pool(gpu_ids: list[str], source: str, dry_run_mode: bool) -> dict[str, Any]:
+        hw_by_id: dict[str, dict[str, Any]] = {}
+        if gpu_ids and not dry_run_mode:
+            for item in _probe_nvidia_smi():
+                hw_by_id[str(item["id"])] = item
+        gpus = [
+            hw_by_id.get(gid, {"id": gid, "name": "configured-pool"})
+            for gid in gpu_ids
+        ]
         return {
             "ok": True,
-            "source": "arg:pool",
+            "source": source,
             "gpu_ids": gpu_ids,
             "gpu_count": len(gpu_ids),
             "dry_run_mode": dry_run_mode,
-            "gpus": [{"id": gid, "name": "configured-pool"} for gid in gpu_ids],
+            "gpus": gpus,
         }
+
+    if pool_override is not None:
+        gpu_ids, dry_run_mode = parse_gpu_pool(pool_override)
+        return _enrich_pool(gpu_ids, "arg:pool", dry_run_mode)
     env_pool = os.environ.get(ENV_GPU_POOL)
     if env_pool is not None:
         gpu_ids, dry_run_mode = parse_gpu_pool(env_pool)
-        return {
-            "ok": True,
-            "source": f"env:{ENV_GPU_POOL}",
-            "gpu_ids": gpu_ids,
-            "gpu_count": len(gpu_ids),
-            "dry_run_mode": dry_run_mode,
-            "gpus": [{"id": gid, "name": "configured-pool"} for gid in gpu_ids],
-        }
+        return _enrich_pool(gpu_ids, f"env:{ENV_GPU_POOL}", dry_run_mode)
     hw_gpus = _probe_nvidia_smi()
     gpu_ids = [str(item["id"]) for item in hw_gpus]
     return {
@@ -484,8 +504,11 @@ class GpuLeaseManager:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
             try:
                 state = self._read_state_unlocked()
+                before = json.dumps(state.get("leases", []), sort_keys=True)
                 yield state
-                self._write_state_unlocked(state)
+                after = json.dumps(state.get("leases", []), sort_keys=True)
+                if after != before or not self.state_path.is_file():
+                    self._write_state_unlocked(state)
             finally:
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
@@ -582,9 +605,11 @@ class GpuLeaseManager:
         if owner_pid <= 0:
             raise GpuLeaseError("INVALID_PID", f"pid must be > 0, got {owner_pid}")
 
+        probe: dict[str, Any] | None = None
         if isinstance(slots_per_gpu, str) and slots_per_gpu.strip().lower() == "auto":
             plan = compute_execution_plan(workload=workload, n_tasks=max(1, count), pool_override=self.pool)
             eff_slots = max(1, int(plan["slots_per_gpu"]))
+            probe = {"gpu_ids": list(plan["gpu_ids"])}
         else:
             eff_slots = max(1, int(slots_per_gpu))
 
@@ -609,7 +634,8 @@ class GpuLeaseManager:
                 "reclaimed": [],
             }
 
-        probe = probe_gpus(self.pool)
+        if probe is None:
+            probe = probe_gpus(self.pool)
         pool_ids: list[str] = list(probe["gpu_ids"])
         deadline = time.monotonic() + max(0.0, float(wait_seconds))
         last_reclaimed: list[dict[str, Any]] = []

@@ -97,6 +97,9 @@ class HttpClient:
         self._last_request: dict[str, float] = {}
         self._lock = threading.Lock()
         self._source_locks: dict[str, threading.Lock] = {}
+        self._mem_lock = threading.Lock()
+        self._mem_cache: dict[str, tuple[float, Response]] = {}
+        self._mem_cache_max = 64
 
     def close(self):
         self.client.close()
@@ -117,20 +120,39 @@ class HttpClient:
     def _cached(self, key: str, ttl: float) -> Response | None:
         if self.cache_dir is None or ttl <= 0:
             return None
+        now = time.time()
+        with self._mem_lock:
+            mem_entry = self._mem_cache.get(key)
+            if mem_entry is not None:
+                stored_at, cached_resp = mem_entry
+                if 0 <= now - stored_at < ttl:
+                    prov = cached_resp.provenance.model_copy(update={"cached": True})
+                    return Response(cached_resp.data, prov, dict(cached_resp.headers))
+                self._mem_cache.pop(key, None)
         try:
             value = json.loads((self.cache_dir / f"{key}.json").read_text())
-            age = time.time() - value["stored_at"]
+            age = now - value["stored_at"]
             if not 0 <= age < ttl:
                 return None
             provenance = Provenance.model_validate(value["provenance"])
             provenance.cached = True
-            return Response(value["data"], provenance, value["headers"])
+            resp = Response(value["data"], provenance, value["headers"])
+            with self._mem_lock:
+                if len(self._mem_cache) >= self._mem_cache_max:
+                    self._mem_cache.pop(next(iter(self._mem_cache)))
+                self._mem_cache[key] = (float(value["stored_at"]), resp)
+            return resp
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
     def _store(self, key: str, result: Response):
         if self.cache_dir is None:
             return
+        stored_at = time.time()
+        with self._mem_lock:
+            if len(self._mem_cache) >= self._mem_cache_max:
+                self._mem_cache.pop(next(iter(self._mem_cache)))
+            self._mem_cache[key] = (stored_at, result)
         # Cache write failures must not invalidate a successfully retrieved record.
         tmp: str | None = None
         try:
@@ -139,7 +161,7 @@ class HttpClient:
                 tmp = f.name
                 json.dump(
                     {
-                        "stored_at": time.time(),
+                        "stored_at": stored_at,
                         "data": result.data,
                         "provenance": result.provenance.model_dump(),
                         "headers": result.headers,

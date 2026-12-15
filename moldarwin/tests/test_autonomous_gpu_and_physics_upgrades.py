@@ -50,15 +50,17 @@ def test_blackwell_detection_and_multi_slot_plan() -> None:
         assert md_plan["blackwell_detected"] is True
         assert md_plan["slots_per_gpu"] == 2
         assert md_plan["max_concurrent_jobs"] == 16
-        assert md_plan["omp_threads_per_job"] == 6
+        assert md_plan["omp_threads_per_job"] * 16 <= 48
+        assert md_plan["cpu_oversubscription_guarded"] is True
         assert "-pin off" in md_plan["gromacs_md_flags"]
 
         fep_plan = compute_execution_plan(workload="fep", n_tasks=6, cpu_count_override=96)
         assert fep_plan["slots_per_gpu"] == 1
         assert fep_plan["fep_sequential_legs_recommended"] is True
         assert fep_plan["omp_threads_per_job"] * 8 <= 48
-        assert "-bonded cpu -pme gpu -update cpu -pin off" in fep_plan["gromacs_fep_bound_flags"]
-        assert "-bonded cpu -pme gpu -update cpu -pin off" in fep_plan["gromacs_fep_unbound_flags"]
+        assert "-bonded gpu -pme gpu -update cpu -pin off" in fep_plan["gromacs_fep_bound_flags"]
+        assert "-bonded gpu -pme gpu -update cpu -pin off" in fep_plan["gromacs_fep_unbound_flags"]
+        assert fep_plan["fep_parallel_windows_per_gpu"] >= 1
 
         dock_plan = compute_execution_plan(workload="docking", n_tasks=4, cpu_count_override=96)
         assert dock_plan["docking_batched_sdf_required"] is True
@@ -225,20 +227,50 @@ def test_enforce_invariant_vanishing_bond_lengths_and_scurve_fep_patch(tmp_path:
         encoding="utf-8",
     )
 
+    # 1. Default fast HMR 4 fs mode restores constraints=h-bonds, native 1.0 nm cutoff, nstdhdl=250
     pinfo = patch_prism_fep_for_hardware(fep_root, prod_ns=0.30, n_windows=21, blackwell_override=True)
     assert pinfo["schedule_mode"] == "scurve"
-    assert pinfo["min_cutoff_nm"] == 1.4
-    assert pinfo["nsteps_per_window"] == 600000
+    assert pinfo["min_cutoff_nm"] == 1.0
+    assert pinfo["hmr_enabled"] is True
+    assert pinfo["dt_ps"] == 0.004
+    assert pinfo["nsteps_per_window"] == 75000
     nvt_txt = (mdps_dir / "nvt.mdp").read_text(encoding="utf-8")
-    assert "dt = 0.0005" in nvt_txt
-    assert "rcoulomb = 1.40" in nvt_txt
-    assert "rvdw = 1.40" in nvt_txt
+    assert "constraints = h-bonds" in nvt_txt
+    assert "dt = 0.002" in nvt_txt
+    assert "rcoulomb = 1.00" in nvt_txt
+    assert "rvdw = 1.00" in nvt_txt
     prod20 = (mdps_dir / "prod_20.mdp").read_text(encoding="utf-8")
     assert "init-lambda-state = 20" in prod20
     assert "0.0000 0.0062 0.0245" in prod20
     assert "0.9755 0.9938 1.0000" in prod20
-    assert "dt = 0.0005" in prod20
-    assert "nsteps = 600000" in prod20
+    assert "dt = 0.004" in prod20
+    assert "nsteps = 75000" in prod20
+    assert "nstdhdl = 250" in prod20
+    assert "nstxout-compressed = 0" in prod20
+
+    # 2. Explicit legacy unconstrained mode preserves 0.5 fs + 1.4 nm safety fallback
+    (mdps_dir / "prod_00.mdp").write_text(
+        "dt = 0.001\nnsteps = 100000\ninit-lambda-state = 0\nrcoulomb = 1.0\nrvdw = 1.0\n"
+        "constraints = none\ncoul-lambdas = 0 1\nvdw-lambdas = 0 1\nbonded-lambdas = 0 1\nmass-lambdas = 0 1\n",
+        encoding="utf-8",
+    )
+    (mdps_dir / "prod_20.mdp").unlink()
+    pinfo_legacy = patch_prism_fep_for_hardware(
+        fep_root,
+        prod_ns=0.30,
+        n_windows=21,
+        blackwell_override=True,
+        hmr=False,
+        restore_hbond_constraints=False,
+        min_cutoff_nm=1.4,
+        bonded_gpu=False,
+    )
+    assert pinfo_legacy["min_cutoff_nm"] == 1.4
+    assert pinfo_legacy["nsteps_per_window"] == 600000
+    prod20_legacy = (mdps_dir / "prod_20.mdp").read_text(encoding="utf-8")
+    assert "dt = 0.0005" in prod20_legacy
+    assert "rcoulomb = 1.40" in prod20_legacy
+    assert "nsteps = 600000" in prod20_legacy
 
 
 def test_verifier_auto_ledger_and_adaptive_conformal_and_open_llm_gate(

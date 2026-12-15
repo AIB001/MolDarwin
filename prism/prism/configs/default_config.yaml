@@ -9,8 +9,8 @@ general:
 
 # Box settings
 box:
-  distance: 1.5  # Distance from protein to box edge (nm)
-  shape: cubic  # Box shape: cubic, dodecahedron, octahedron
+  distance: 1.2  # Distance from protein to box edge (nm)
+  shape: dodecahedron  # Box shape: cubic, dodecahedron, octahedron
   center: true  # Center the protein in the box
 
 # Simulation parameters

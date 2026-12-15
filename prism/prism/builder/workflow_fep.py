@@ -9,6 +9,7 @@ MD systems, generating hybrid topology via atom mapping, and creating the
 FEP scaffold.
 """
 
+import hashlib
 import os
 import shutil
 from pathlib import Path
@@ -106,27 +107,49 @@ class FEPWorkflowMixin:
             print_success(f"Bound system built: {bound_system_dir}")
             print(f"  Reference ligand FF: {ref_ff_dir}")
 
-            # Phase 2: Build unbound system (ligand only) with same box size as bound
+            # Generate mutant ligand FF before Phase 2 so we can detect net charge change (Δq)
+            # and reuse cached/already-built FFs without duplicate sqm AM1-BCC runs.
+            mut_ff_output = os.path.join(fep_output, "_build/mutant_ligand_ff")
+            self._generate_mutant_ligand_ff(self.mutant_ligand, mut_ff_output)
+            mut_ff_dir = self._resolve_generated_ligand_ff_dir(mut_ff_output)
+
+            # Phase 2: Build unbound system (ligand in water)
+            # Reuse ref_ff_dir (zero duplicate sqm!) and use compact dodecahedron box for
+            # neutral perturbations (|Δq| < 1e-3); keep matched cubic box only for charge-changing
+            # perturbations or explicit fep.match_unbound_box=True.
             print_step(2, 5, "Building unbound system (ligand in water)")
             unbound_output = os.path.join(fep_output, "_build/unbound_md")
 
-            # Read bound system box size
-            bound_conf = os.path.join(bound_system_dir, "solv_ions.gro")
-            box_size = self._read_box_size(bound_conf)
-            print(f"  Using bound system box size: {box_size[0]:.3f} x {box_size[1]:.3f} x {box_size[2]:.3f} nm")
+            q_ref = self._net_itp_charge(ref_ff_dir)
+            q_mut = self._net_itp_charge(mut_ff_dir)
+            delta_q = abs(q_ref - q_mut) if (q_ref is not None and q_mut is not None) else 0.0
+            match_unbound_cfg = self.config.get("fep", {}).get("match_unbound_box", "auto")
+            force_same_box = (
+                match_unbound_cfg is True
+                or (match_unbound_cfg == "auto" and delta_q >= 1e-3)
+            )
+            if force_same_box:
+                bound_conf = os.path.join(bound_system_dir, "solv_ions.gro")
+                box_size = self._read_box_size(bound_conf)
+                print(
+                    f"  Using bound-matched box size (|Δq|={delta_q:.3f}): "
+                    f"{box_size[0]:.3f} x {box_size[1]:.3f} x {box_size[2]:.3f} nm"
+                )
+            else:
+                box_size = None
+                print(f"  Neutral perturbation (|Δq|={delta_q:.3f}): using compact unbound solvent box")
 
-            self._build_standard_system(unbound_output, use_protein=False, box_size=box_size)
+            self._build_standard_system(
+                unbound_output,
+                use_protein=False,
+                box_size=box_size,
+                existing_ligand_ff_dir=ref_ff_dir,
+            )
             unbound_system_dir = os.path.join(unbound_output, "GMX_PROLIG_MD")
             print_success(f"Unbound system built: {unbound_system_dir}")
 
             # Phase 3: Generate hybrid topology via service
             print_step(3, 5, "Generating hybrid topology via atom mapping")
-
-            # ref_ff_dir was saved in Phase 1
-            # Generate mutant ligand FF in _build directory
-            mut_ff_output = os.path.join(fep_output, "_build/mutant_ligand_ff")
-            self._generate_mutant_ligand_ff(self.mutant_ligand, mut_ff_output)
-            mut_ff_dir = self._resolve_generated_ligand_ff_dir(mut_ff_output)
 
             # Build hybrid topology using HybridBuildService
             from ..fep.modeling.hybrid_service import HybridBuildService
@@ -287,7 +310,41 @@ class FEPWorkflowMixin:
             box_line = lines[-1].strip().split()
             return tuple(float(x) for x in box_line[:3])
 
-    def _build_standard_system(self, output_dir: str, use_protein: bool, box_size: tuple = None):
+    @staticmethod
+    def _net_itp_charge(ff_dir: str | Path) -> float | None:
+        """Sum atomic partial charges in ``LIG.itp`` to detect charge-changing perturbations."""
+        ff_path = Path(ff_dir)
+        itp_candidates = [ff_path / "LIG.itp", *sorted(ff_path.glob("*.itp"))]
+        itp_file = next((p for p in itp_candidates if p.is_file() and "atomtypes" not in p.name.lower()), None)
+        if itp_file is None:
+            return None
+        in_atoms = False
+        total_q = 0.0
+        n_atoms = 0
+        for raw in itp_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if not s or s.startswith(";") or s.startswith("#"):
+                continue
+            if s.startswith("["):
+                in_atoms = s.strip("[] ").lower() == "atoms"
+                continue
+            if in_atoms:
+                cols = raw.split(";", 1)[0].split()
+                if len(cols) >= 7:
+                    try:
+                        total_q += float(cols[6])
+                        n_atoms += 1
+                    except ValueError:
+                        pass
+        return total_q if n_atoms > 0 else None
+
+    def _build_standard_system(
+        self,
+        output_dir: str,
+        use_protein: bool,
+        box_size: tuple = None,
+        existing_ligand_ff_dir: str | None = None,
+    ):
         """Build standard MD system (bound or unbound)"""
         os.makedirs(output_dir, exist_ok=True)
 
@@ -322,8 +379,12 @@ class FEPWorkflowMixin:
                 # Normal protein+ligand system
                 self.run_normal()
             else:
-                # Ligand-only system: skip protein processing
-                self._build_ligand_only_system(output_dir, box_size=box_size)
+                # Ligand-only system: skip protein processing and reuse reference FF when available
+                self._build_ligand_only_system(
+                    output_dir,
+                    box_size=box_size,
+                    existing_ligand_ff_dir=existing_ligand_ff_dir,
+                )
         finally:
             # Restore shared builder state even if the temporary build fails.
             self.fep_mode = original_fep
@@ -335,7 +396,12 @@ class FEPWorkflowMixin:
             self.system_builder.model_dir = Path(original_output) / "GMX_PROLIG_MD"
             self.mdp_generator.output_dir = original_output
 
-    def _build_ligand_only_system(self, output_dir: str, box_size: tuple = None):
+    def _build_ligand_only_system(
+        self,
+        output_dir: str,
+        box_size: tuple = None,
+        existing_ligand_ff_dir: str | None = None,
+    ):
         """Build ligand-only system (no protein) for unbound FEP leg.
 
         Parameters
@@ -344,14 +410,21 @@ class FEPWorkflowMixin:
             Output directory for the system.
         box_size : tuple, optional
             Box size (x, y, z) in nm. If provided, uses this exact box size.
-            If None, uses box_distance parameter to create box around ligand.
+            If None, uses compact unbound dodecahedron box around the ligand.
+        existing_ligand_ff_dir : str, optional
+            Pre-generated ligand force-field directory (reused from bound leg to avoid
+            redundant sqm/AM1-BCC parameterization).
         """
-        print_step(1, 5, "Generating ligand force field for unbound system")
-
-        original_output = self.output_dir
-        self.output_dir = output_dir
-        self.generate_ligand_forcefield()
-        self.output_dir = original_output
+        if existing_ligand_ff_dir and os.path.isdir(existing_ligand_ff_dir):
+            print_step(1, 5, f"Reusing bound-leg ligand force field: {existing_ligand_ff_dir}")
+            ligand_ff_dir = existing_ligand_ff_dir
+        else:
+            print_step(1, 5, "Generating ligand force field for unbound system")
+            original_output = self.output_dir
+            self.output_dir = output_dir
+            self.generate_ligand_forcefield()
+            self.output_dir = original_output
+            ligand_ff_dir = self.lig_ff_dirs[0]
 
         from ..fep.modeling import LigandOnlySystemBuilder
 
@@ -364,7 +437,7 @@ class FEPWorkflowMixin:
             config=self.config,
             cgenff_supplement_builder=getattr(self.system_builder, "_build_cgenff_parameter_supplement", None),
         )
-        ligand_builder.build(output_dir=output_dir, ligand_ff_dir=self.lig_ff_dirs[0], box_size=box_size)
+        ligand_builder.build(output_dir=output_dir, ligand_ff_dir=ligand_ff_dir, box_size=box_size)
 
     def _resolve_generated_ligand_ff_dir(self, output_dir: str) -> str:
         """Return the generated ligand force-field directory for the current ligand FF."""

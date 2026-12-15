@@ -325,9 +325,14 @@ def _write_leg_execution_scripts(
             local lambda_mdp="$3"
             local window_dir="$4"
             local gpu_id="$5"
+            local slot_idx="$6"
     
-            export CUDA_VISIBLE_DEVICES="${{gpu_id}}"
-            local cpu_offset=$((gpu_id * OMP_THREADS))
+            export CUDA_VISIBLE_DEVICES="${{PRISM_TARGET_GPU_ID:-${{gpu_id}}}}"
+            local cpu_offset=$(( (gpu_id * PARALLEL_WINDOWS + slot_idx) * OMP_THREADS ))
+            local em_gpu_args="-pin off"
+            if [[ "${{MDRUN_GPU_ARGS}}" == *"-nb gpu"* ]]; then
+                em_gpu_args="-nb gpu -pme cpu -pin off"
+            fi
 
             echo "$$" > "${{LEG_DIR}}/.run_${{lambda_idx}}"
             trap 'rm -f "${{LEG_DIR}}/.run_${{lambda_idx}}"' EXIT
@@ -337,44 +342,44 @@ def _write_leg_execution_scripts(
             elif [ -f "${{window_dir}}/em_short.gro" ]; then
                 echo "  ${{lambda_name}}: lambda-specific EM already completed"
                 if [ -f "${{window_dir}}/npt_short.tpr" ] && [ -f "${{window_dir}}/npt_short.cpt" ]; then
-                    echo "  ${{lambda_name}}: resuming NPT short on GPU ${{gpu_id}} (CPUs ${{cpu_offset}}-$((cpu_offset + OMP_THREADS - 1)))"
-                    gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -pinoffset "${{cpu_offset}}" -pinstride 1 -cpi "${{window_dir}}/npt_short.cpt" -v ${{MDRUN_NSTEPS_ARG}}
+                    echo "  ${{lambda_name}}: resuming NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
+                    gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpi "${{window_dir}}/npt_short.cpt" ${{MDRUN_NSTEPS_ARG}}
                 else
-                    echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (CPUs ${{cpu_offset}}-$((cpu_offset + OMP_THREADS - 1)))"
+                    echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
                     gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -maxwarn 20
-                    gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -pinoffset "${{cpu_offset}}" -pinstride 1 -v ${{MDRUN_NSTEPS_ARG}}
+                    gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} ${{MDRUN_NSTEPS_ARG}}
                 fi
             elif [ -f "${{window_dir}}/em_short.tpr" ]; then
                 echo "  ${{lambda_name}}: resuming lambda-specific EM"
-                gmx mdrun -deffnm "${{window_dir}}/em_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" -v
+                gmx mdrun -deffnm "${{window_dir}}/em_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{em_gpu_args}}
                 check_em_short "${{window_dir}}" "${{lambda_name}}"
-                echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (CPUs ${{cpu_offset}}-$((cpu_offset + OMP_THREADS - 1)))"
+                echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
                 gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -maxwarn 20
-                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -pinoffset "${{cpu_offset}}" -pinstride 1 -v ${{MDRUN_NSTEPS_ARG}}
+                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} ${{MDRUN_NSTEPS_ARG}}
             elif [ -f "${{window_dir}}/npt_short.tpr" ] && [ -f "${{window_dir}}/npt_short.cpt" ]; then
-                echo "  ${{lambda_name}}: resuming NPT short on GPU ${{gpu_id}} (CPUs ${{cpu_offset}}-$((cpu_offset + OMP_THREADS - 1)))"
-                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -pinoffset "${{cpu_offset}}" -pinstride 1 -cpi "${{window_dir}}/npt_short.cpt" -v ${{MDRUN_NSTEPS_ARG}}
+                echo "  ${{lambda_name}}: resuming NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
+                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpi "${{window_dir}}/npt_short.cpt" ${{MDRUN_NSTEPS_ARG}}
             else
                 echo "  ${{lambda_name}}: starting lambda-specific EM"
                 gmx grompp -f "${{MDP_DIR}}/em_short_${{lambda_idx}}.mdp" -c "${{BUILD_DIR}}/npt.gro" -r "${{BUILD_DIR}}/npt.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/em_short.tpr" -maxwarn 20
-                gmx mdrun -deffnm "${{window_dir}}/em_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" -v
+                gmx mdrun -deffnm "${{window_dir}}/em_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{em_gpu_args}}
                 check_em_short "${{window_dir}}" "${{lambda_name}}"
-                echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (CPUs ${{cpu_offset}}-$((cpu_offset + OMP_THREADS - 1)))"
+                echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
                 gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -maxwarn 20
-                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -pinoffset "${{cpu_offset}}" -pinstride 1 -v ${{MDRUN_NSTEPS_ARG}}
+                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} ${{MDRUN_NSTEPS_ARG}}
             fi
     
             if [ -f "${{window_dir}}/prod.gro" ]; then
                 echo "  ${{lambda_name}}: production already completed"
             elif [ -f "${{window_dir}}/prod.tpr" ] && [ -f "${{window_dir}}/prod.cpt" ]; then
-                echo "  ${{lambda_name}}: resuming production on GPU ${{gpu_id}} (CPUs ${{cpu_offset}}-$((cpu_offset + OMP_THREADS - 1)))"
-                gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -pinoffset "${{cpu_offset}}" -pinstride 1 -cpi "${{window_dir}}/prod.cpt" -v ${{MDRUN_NSTEPS_ARG}}
+                echo "  ${{lambda_name}}: resuming production on GPU ${{gpu_id}} (slot ${{slot_idx}})"
+                gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpi "${{window_dir}}/prod.cpt" ${{MDRUN_NSTEPS_ARG}}
             else
-                echo "  ${{lambda_name}}: starting production on GPU ${{gpu_id}} (CPUs ${{cpu_offset}}-$((cpu_offset + OMP_THREADS - 1)))"
+                echo "  ${{lambda_name}}: starting production on GPU ${{gpu_id}} (slot ${{slot_idx}})"
                 if [ ! -f "${{window_dir}}/prod.tpr" ]; then
                     gmx grompp -f "${{lambda_mdp}}" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -maxwarn 20
                 fi
-                gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -pinoffset "${{cpu_offset}}" -pinstride 1 -v ${{MDRUN_NSTEPS_ARG}}
+                gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} ${{MDRUN_NSTEPS_ARG}}
             fi
     
             rm -f "${{LEG_DIR}}/.run_${{lambda_idx}}"
@@ -382,12 +387,13 @@ def _write_leg_execution_scripts(
             echo "  ${{lambda_name}}: ✓ Complete"
         }}
     
+        local_slot=$((JOB_COUNT % PARALLEL_WINDOWS))
         if [ "${{PARALLEL_WINDOWS}}" -gt 1 ]; then
-            run_window "${{lambda_idx}}" "${{lambda_name}}" "${{lambda_mdp}}" "${{window_dir}}" "${{gpu_id}}" &
+            run_window "${{lambda_idx}}" "${{lambda_name}}" "${{lambda_mdp}}" "${{window_dir}}" "${{gpu_id}}" "${{local_slot}}" &
             PIDS+=($!)
             JOB_COUNT=$((JOB_COUNT + 1))
         else
-            run_window "${{lambda_idx}}" "${{lambda_name}}" "${{lambda_mdp}}" "${{window_dir}}" "${{gpu_id}}"
+            run_window "${{lambda_idx}}" "${{lambda_name}}" "${{lambda_mdp}}" "${{window_dir}}" "${{gpu_id}}" 0
         fi
     done
     

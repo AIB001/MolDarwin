@@ -57,6 +57,8 @@ def catalog_view(molecule: Any) -> Any:
     a copy; the caller's molecule is never modified.
     """
 
+    if not any(atom.GetAtomicNum() == 16 for atom in molecule.GetAtoms()):
+        return molecule
     matches = molecule.GetSubstructMatches(_SULFUR_IV_OXIDE)
     if not matches:
         return molecule

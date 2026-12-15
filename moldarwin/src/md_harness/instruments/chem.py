@@ -476,6 +476,7 @@ def profile_molecules(
     ref_fp = None
     ref_scaf = None
     ref_scaf_fp = None
+    ref_scaf_smi = ""
     if reference_smiles:
         ref_mol = _resolve_reference_mol(rdk, reference_smiles)
         if ref_mol is None:
@@ -484,6 +485,7 @@ def profile_molecules(
         ref_scaf = _safe_murcko_mol(rdk, ref_mol)
         if ref_scaf is not None and ref_scaf.GetNumAtoms() > 0:
             ref_scaf_fp = allchem.GetMorganFingerprintAsBitVect(ref_scaf, 2, nBits=2048)
+            ref_scaf_smi = chem.MolToSmiles(ref_scaf, canonical=True)
 
     profiles: list[dict[str, Any]] = []
     for raw_smi in smiles_list:
@@ -538,15 +540,22 @@ def profile_molecules(
                 "morgan_r2_tanimoto": round(float(ds.TanimotoSimilarity(fp, ref_fp)), 4),
             }
             if ref_scaf is not None and ref_scaf_fp is not None and scaf is not None and scaf.GetNumAtoms() > 0:
-                scaf_fp = allchem.GetMorganFingerprintAsBitVect(scaf, 2, nBits=2048)
-                sim["scaffold_tanimoto"] = round(float(ds.TanimotoSimilarity(scaf_fp, ref_scaf_fp)), 4)
-                if rdfmcs is not None:
-                    mcs = rdfmcs.FindMCS([ref_scaf, scaf], timeout=1)
-                    ref_n = max(ref_scaf.GetNumAtoms(), 1)
-                    max_n = max(ref_scaf.GetNumAtoms(), scaf.GetNumAtoms(), 1)
-                    sim["scaffold_mcs_atoms"] = int(mcs.numAtoms)
-                    sim["scaffold_mcs_coverage"] = round(mcs.numAtoms / ref_n, 4)
-                    sim["scaffold_mcs_max_ratio"] = round(mcs.numAtoms / max_n, 4)
+                if scaf_smi and scaf_smi == ref_scaf_smi:
+                    sim["scaffold_tanimoto"] = 1.0
+                    ref_n = int(ref_scaf.GetNumAtoms())
+                    sim["scaffold_mcs_atoms"] = ref_n
+                    sim["scaffold_mcs_coverage"] = 1.0
+                    sim["scaffold_mcs_max_ratio"] = 1.0
+                else:
+                    scaf_fp = allchem.GetMorganFingerprintAsBitVect(scaf, 2, nBits=2048)
+                    sim["scaffold_tanimoto"] = round(float(ds.TanimotoSimilarity(scaf_fp, ref_scaf_fp)), 4)
+                    if rdfmcs is not None:
+                        mcs = rdfmcs.FindMCS([ref_scaf, scaf], timeout=1)
+                        ref_n = max(ref_scaf.GetNumAtoms(), 1)
+                        max_n = max(ref_scaf.GetNumAtoms(), scaf.GetNumAtoms(), 1)
+                        sim["scaffold_mcs_atoms"] = int(mcs.numAtoms)
+                        sim["scaffold_mcs_coverage"] = round(mcs.numAtoms / ref_n, 4)
+                        sim["scaffold_mcs_max_ratio"] = round(mcs.numAtoms / max_n, 4)
             else:
                 sim["scaffold_tanimoto"] = 0.0
                 sim["scaffold_mcs_atoms"] = 0

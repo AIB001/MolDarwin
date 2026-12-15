@@ -184,8 +184,18 @@ def _extract_ligand_mol2(ligands_sdf: Path, lig_id: str, out_dir: Path) -> Path:
     return mol2_path
 
 
-def _patch_fep_for_blackwell(fep_root: Path, *, window_ns: float, n_windows: int, omp_threads: int) -> dict[str, Any]:
-    """Delegate FEP hardware hardening & Blackwell sm_120 adaptation natively to MolDarwin PRISM."""
+def _patch_fep_for_blackwell(
+    fep_root: Path,
+    *,
+    window_ns: float,
+    n_windows: int,
+    omp_threads: int,
+    hmr: bool = True,
+    cutoff_nm: float = 1.0,
+    nstdhdl: int = 250,
+    parallel_windows: int = 1,
+) -> dict[str, Any]:
+    """Delegate FEP hardware hardening & Blackwell sm_120 acceleration natively to MolDarwin PRISM."""
     mol_lab = Path(os.environ.get("MOL_LAB_ROOT", "/data3/zx/mol-lab-vnext"))
     if str(mol_lab) not in sys.path:
         sys.path.insert(0, str(mol_lab))
@@ -197,6 +207,11 @@ def _patch_fep_for_blackwell(fep_root: Path, *, window_ns: float, n_windows: int
         n_windows=n_windows,
         omp_threads=omp_threads,
         unbound_on_cpu=False,
+        hmr=hmr,
+        min_cutoff_nm=cutoff_nm,
+        nstdhdl=nstdhdl,
+        bonded_gpu=True,
+        parallel_windows=parallel_windows,
     )
 
 
@@ -216,6 +231,11 @@ def run_fep_edge(
     ledger_dir: Path,
     exp_ddg: float,
     parallel_legs: bool = False,
+    hmr: bool = True,
+    cutoff_nm: float = 1.0,
+    nstdhdl: int = 250,
+    parallel_windows: int = 3,
+    ff_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     edge_dir.mkdir(parents=True, exist_ok=True)
     fep_root = edge_dir / "GMX_PROLIG_FEP"
@@ -226,11 +246,13 @@ def run_fep_edge(
     env["PRISM_TARGET_GPU_ID"] = str(gpu_id)
     env["PRISM_GPU_ID"] = "0"
     env["PRISM_NUM_GPUS"] = "1"
-    env["PRISM_PARALLEL_WINDOWS"] = "1"
+    env["PRISM_PARALLEL_WINDOWS"] = str(max(1, int(parallel_windows)))
     env["PRISM_OMP_THREADS"] = str(omp_threads)
     env["PRISM_MDRUN_UPDATE_MODE"] = "cpu"
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
+    if ff_cache_dir is not None:
+        env["PRISM_LIGAND_FF_CACHE"] = str(ff_cache_dir)
 
     # Step 1: Build PRISM FEP scaffold (skip if already built; cap OpenMP during sqm/antechamber)
     if not (fep_root / "bound" / "repeat1" / "run_prod_standard.sh").exists():
@@ -250,15 +272,24 @@ def run_fep_edge(
             log_path=edge_dir / "prism_fep_build.log",
         )
 
+    active_cutoff = float(cutoff_nm)
     patch_info = _patch_fep_for_blackwell(
-        fep_root, window_ns=window_ns, n_windows=n_windows, omp_threads=omp_threads
+        fep_root,
+        window_ns=window_ns,
+        n_windows=n_windows,
+        omp_threads=omp_threads,
+        hmr=hmr,
+        cutoff_nm=active_cutoff,
+        nstdhdl=nstdhdl,
+        parallel_windows=parallel_windows,
     )
 
-    # Step 2: Run legs cleanly (default sequential per GPU to prevent 2*N_GPU OpenMP CPU
-    # oversubscription on multi-GPU hosts; --parallel-legs enables dual-leg concurrency on 1-2 GPU runs).
+    # Step 2: Run legs cleanly with automatic cutoff escalation (1.0 -> 1.2 -> 1.4 nm)
+    # only if an extra-large ligand triggers a grompp excluded-atom > cutoff error.
     import concurrent.futures
 
     def _run_leg(leg: str) -> None:
+        nonlocal patch_info, active_cutoff
         leg_dir = fep_root / leg / "repeat1"
         done_xvg = [
             p for p in leg_dir.glob("window_*/prod.log")
@@ -269,19 +300,39 @@ def run_fep_edge(
             if leg == "unbound" and patch_info.get("unbound_on_cpu"):
                 leg_env["CUDA_VISIBLE_DEVICES"] = ""
                 leg_env["PRISM_TARGET_GPU_ID"] = ""
-            if not (leg_dir / "build" / "npt.gro").exists() and (leg_dir / "run_build_equil.sh").exists():
-                _run(
-                    ["bash", str(leg_dir / "run_build_equil.sh")],
-                    env=leg_env,
-                    cwd=leg_dir,
-                    log_path=edge_dir / f"fep_{leg}_equil.log",
-                )
-            _run(
-                ["bash", str(leg_dir / "run_prod_standard.sh")],
-                env=leg_env,
-                cwd=leg_dir,
-                log_path=edge_dir / f"fep_{leg}_run.log",
-            )
+            for next_cutoff in (active_cutoff, 1.2, 1.4):
+                if next_cutoff > active_cutoff:
+                    active_cutoff = next_cutoff
+                    patch_info = _patch_fep_for_blackwell(
+                        fep_root,
+                        window_ns=window_ns,
+                        n_windows=n_windows,
+                        omp_threads=omp_threads,
+                        hmr=hmr,
+                        cutoff_nm=active_cutoff,
+                        nstdhdl=nstdhdl,
+                        parallel_windows=parallel_windows,
+                    )
+                try:
+                    if not (leg_dir / "build" / "npt.gro").exists() and (leg_dir / "run_build_equil.sh").exists():
+                        _run(
+                            ["bash", str(leg_dir / "run_build_equil.sh")],
+                            env=leg_env,
+                            cwd=leg_dir,
+                            log_path=edge_dir / f"fep_{leg}_equil.log",
+                        )
+                    _run(
+                        ["bash", str(leg_dir / "run_prod_standard.sh")],
+                        env=leg_env,
+                        cwd=leg_dir,
+                        log_path=edge_dir / f"fep_{leg}_run.log",
+                    )
+                    break
+                except RuntimeError as exc:
+                    err_txt = str(exc).lower()
+                    if "excluded" in err_txt and "half the shortest box" not in err_txt and next_cutoff < 1.4:
+                        continue
+                    raise
 
     if parallel_legs:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -376,7 +427,11 @@ def main() -> int:
     parser.add_argument("--window-ns", type=float, default=0.5, help="Production time per lambda window (ns)")
     parser.add_argument("--n-windows", type=int, default=21, help="Coupled soft-core lambda windows (default 21 => dLambda=0.05)")
     parser.add_argument("--max-edges", type=int, default=None, help="Optional edge cap (e.g. 1 for smoke test)")
-    parser.add_argument("--omp-threads", type=int, default=5)
+    parser.add_argument("--omp-threads", type=int, default=4)
+    parser.add_argument("--parallel-windows", type=int, default=3, help="Concurrent lambda windows per GPU (default 3 on >=48 GB GPUs)")
+    parser.add_argument("--cutoff-nm", type=float, default=1.0, help="Initial nonbonded cutoff (auto-escalates 1.0->1.2->1.4 on grompp exclusion error)")
+    parser.add_argument("--nstdhdl", type=int, default=250, help="dH/dlambda stride during production (default 250 = 1.0 ps at 4 fs)")
+    parser.add_argument("--no-hmr", action="store_true", help="Disable HMR 4 fs and revert to 2 fs integration")
     parser.add_argument("--parallel-legs", action="store_true", help="Run unbound and bound legs concurrently on the same GPU (best for <=2 GPUs)")
     parser.add_argument("--edges", nargs="*", help="Optional explicit edges A:B B:C C:A")
     args = parser.parse_args()
@@ -404,6 +459,7 @@ def main() -> int:
     needed_ligs = sorted({x for a, b in chosen for x in (a, b)})
     mol2_map = {lid: _extract_ligand_mol2(ligands_sdf, lid, prep_dir) for lid in needed_ligs}
 
+    ff_cache_dir = prep_dir / "_ligand_ff_cache"
     results: list[dict[str, Any]] = []
     for lig_a, lig_b in chosen:
         exp_ddg = exp_dg[lig_b] - exp_dg[lig_a]
@@ -422,6 +478,11 @@ def main() -> int:
             ledger_dir=ledger_dir,
             exp_ddg=exp_ddg,
             parallel_legs=bool(args.parallel_legs),
+            hmr=not bool(args.no_hmr),
+            cutoff_nm=float(args.cutoff_nm),
+            nstdhdl=int(args.nstdhdl),
+            parallel_windows=int(args.parallel_windows),
+            ff_cache_dir=ff_cache_dir,
         )
         results.append(res)
 
