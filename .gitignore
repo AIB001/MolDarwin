@@ -50,7 +50,8 @@ mol-lab-vault/
 nohup.out
 #*#
 step*.pdb
-core.*
+core.[0-9]*
+!**/core.py
 
 # Read-only upstream reference & lossless historical archives
 etalon/
