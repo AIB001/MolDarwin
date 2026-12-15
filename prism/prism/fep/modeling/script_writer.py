@@ -386,24 +386,7 @@ def _write_leg_execution_scripts(
                 if [ "${{prod_rc}}" -ne 0 ] || [ ! -f "${{window_dir}}/prod.gro" ]; then
                     echo "  ${{lambda_name}}: ⚠ primary prod failed (rc=${{prod_rc}}); self-healing single window at dt=0.002 ps with -bonded cpu"
                     rm -f "${{window_dir}}/prod.cpt" "${{window_dir}}/prod_prev.cpt" "${{window_dir}}/prod.tpr" "${{window_dir}}/prod.dhdl.xvg" "${{window_dir}}"/step*.pdb
-                    python3 - "${{lambda_mdp}}" "${{window_dir}}/prod_2fs_fallback.mdp" <<'PYFALLBACK'
-import re, sys
-from pathlib import Path
-src = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-m_dt = re.search(r"(?im)^\\s*dt\\s*=\\s*([0-9.]+)", src)
-old_dt = float(m_dt.group(1)) if m_dt else 0.002
-scale = 2 if old_dt >= 0.003 else 1
-def _scale_int(text, key):
-    def _r(m):
-        return f"{{m.group(1)}}{{int(m.group(2)) * scale}}"
-    return re.sub(rf"(?im)^(\\s*{{key}}\\s*=\\s*)([0-9]+)", _r, text)
-out = re.sub(r"(?im)^(\\s*dt\\s*=\\s*)[0-9.]+", r"\\g<1>0.002", src)
-out = _scale_int(out, "nsteps")
-out = _scale_int(out, "nstdhdl")
-out = re.sub(r"(?im)^(\\s*nstlist\\s*=\\s*)[0-9]+", r"\\g<1>80", out)
-out = re.sub(r"(?im)^(\\s*lincs-order\\s*=\\s*)[0-9]+", r"\\g<1>8", out)
-Path(sys.argv[2]).write_text(out, encoding="utf-8")
-PYFALLBACK
+                    python3 -c 'import re, sys; from pathlib import Path; src = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"); m = re.search(r"(?im)^\\s*dt\\s*=\\s*([0-9.]+)", src); sc = 2 if (float(m.group(1)) if m else 0.002) >= 0.003 else 1; out = re.sub(r"(?im)^(\\s*dt\\s*=\\s*)[0-9.]+", r"\\g<1>0.002", src); out = re.sub(r"(?im)^(\\s*nsteps\\s*=\\s*)([0-9]+)", lambda x: f"{{x.group(1)}}{{int(x.group(2))*sc}}", out); out = re.sub(r"(?im)^(\\s*nstdhdl\\s*=\\s*)([0-9]+)", lambda x: f"{{x.group(1)}}{{int(x.group(2))*sc}}", out); out = re.sub(r"(?im)^(\\s*nstlist\\s*=\\s*)[0-9]+", r"\\g<1>80", out); out = re.sub(r"(?im)^(\\s*lincs-order\\s*=\\s*)[0-9]+", r"\\g<1>8", out); Path(sys.argv[2]).write_text(out, encoding="utf-8")' "${{lambda_mdp}}" "${{window_dir}}/prod_2fs_fallback.mdp"
                     local safe_gpu_args="${{MDRUN_GPU_ARGS//-bonded gpu/-bonded cpu}}"
                     gmx grompp -f "${{window_dir}}/prod_2fs_fallback.mdp" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -maxwarn 20
                     gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{safe_gpu_args}} ${{MDRUN_NSTEPS_ARG}}

@@ -358,3 +358,24 @@ def test_prune_overlapping_solvent_preserves_water_on_state_b_dummy_atom(tmp_pat
     assert "3SOL" not in conf_txt  # water overlapping real C1 pruned!
 
 
+def test_generated_fep_run_prod_standard_passes_bash_syntax_check(tmp_path: Path) -> None:
+    import subprocess
+    from prism.fep.modeling.script_writer import _write_leg_execution_scripts
+
+    _write_leg_execution_scripts(
+        leg_dir=tmp_path,
+        execution_mode="standard",
+        use_gpu_pme=True,
+        update_mode="cpu",
+        num_gpus=1,
+        parallel_windows=3,
+        omp_threads=4,
+    )
+    for name in ("run_prod_standard.sh", "run_prod_repex.sh"):
+        sh = tmp_path / name
+        assert sh.is_file()
+        proc = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+        assert proc.returncode == 0, f"bash -n failed on {name}:\n{proc.stderr}"
+
+
+
