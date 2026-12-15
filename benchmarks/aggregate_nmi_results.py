@@ -350,12 +350,17 @@ def collect_tier3(runs_root: Path) -> dict[str, Any]:
 def collect_tier4(runs_root: Path) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for label, p in [
+        ("tier4a_prism_empowered_rsi_v3_soft", runs_root / "tier4_prism_empowered_rsi_v3_soft" / "prism_empowered_rsi_summary.json"),
         ("tier4a_prism_empowered_rsi_v2", runs_root / "tier4_prism_empowered_rsi_v2" / "prism_empowered_rsi_summary.json"),
         ("tier4a_prism_empowered_rsi_v1", runs_root / "tier4_prism_empowered_rsi_v1" / "prism_empowered_rsi_summary.json"),
         ("tier4a_prism_skill_agent_eval_v3", runs_root / "tier4_prism_skill_agent_eval_v3" / "prism_skill_agent_summary.json"),
         ("tier4a_prism_skill_agent_eval_v3_s1", runs_root / "tier4_prism_skill_agent_eval_v3_s1" / "prism_skill_agent_summary.json"),
         ("tier4a_prism_skill_agent_eval_v3_sonnet5", runs_root / "tier4_prism_skill_agent_eval_v3_sonnet5" / "prism_skill_agent_summary.json"),
         ("tier4a_prism_skill_agent_eval_v3_sonnet5_s1", runs_root / "tier4_prism_skill_agent_eval_v3_sonnet5_s1" / "prism_skill_agent_summary.json"),
+        ("tier4a_prism_skill_agent_eval_v3_soft_opus5_s0", runs_root / "tier4_prism_skill_agent_eval_v3_soft_opus5_s0" / "prism_skill_agent_summary.json"),
+        ("tier4a_prism_skill_agent_eval_v3_soft_opus5_s1", runs_root / "tier4_prism_skill_agent_eval_v3_soft_opus5_s1" / "prism_skill_agent_summary.json"),
+        ("tier4a_prism_skill_agent_eval_v3_soft_sonnet5_s0", runs_root / "tier4_prism_skill_agent_eval_v3_soft_sonnet5_s0" / "prism_skill_agent_summary.json"),
+        ("tier4a_prism_skill_agent_eval_v3_soft_sonnet5_s1", runs_root / "tier4_prism_skill_agent_eval_v3_soft_sonnet5_s1" / "prism_skill_agent_summary.json"),
         ("tier4a_prism_skill_agent_eval_v2", runs_root / "tier4_prism_skill_agent_eval_v2" / "prism_skill_agent_summary.json"),
         ("tier4a_prism_skill_agent_eval_v1", runs_root / "tier4_prism_skill_agent_eval_v1" / "prism_skill_agent_summary.json"),
         ("tier4a_7arm_blind_v2", runs_root / "tier4_physics_rsi_7arm_v2" / "tier4_evolution_summary.json"),

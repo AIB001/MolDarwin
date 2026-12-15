@@ -1192,8 +1192,8 @@ def _build_l1_prism_wiki_entry(
                 "md_ligand_rmsd_angstrom > 3.5 A or md_contact_occupancy < 0.30."
             ),
             compiled_guidance=(
-                "Audit 3D pocket anchor conservation via `md-complex interactions` (buried contact recall >= 0.80) "
-                "and escalate borderline poses to MD."
+                "Use `md-complex` contact recall (<0.80) to escalate poses to MD; "
+                "never hard-veto a top L2 lead on static contacts without MD."
             ),
             evidence_refs=evidence_refs,
         )
@@ -1217,8 +1217,8 @@ def _build_l1_prism_wiki_entry(
                 "or fep_dg_kcal_mol > 0.0 kcal/mol."
             ),
             compiled_guidance=(
-                "Guard polar desolvation balance with `md-chem profile` (cLogP/TPSA) and confirm top leads "
-                "with converged, high-overlap alchemical FEP."
+                "Use `md-chem profile` (cLogP/TPSA) as a soft tie-breaker among L2 leads, "
+                "not a rigid cutoff; confirm top leads with MD/RBFE."
             ),
             evidence_refs=evidence_refs,
         )
@@ -1240,8 +1240,8 @@ def _build_l1_prism_wiki_entry(
                 "strain_kcal_mol >= 4.5 kcal/mol paired with pose unbinding or unfavorable FEP ddG."
             ),
             compiled_guidance=(
-                "Enforce a conformational strain ceiling (strain_kcal_mol <= 4.5 kcal/mol vs scaffold baseline) "
-                "before spending high-fidelity MD/FEP."
+                "Treat high docked strain (vs series median) as an MD-escalation flag; "
+                "never hard-veto a top L2 lead on a fixed strain cutoff."
             ),
             evidence_refs=evidence_refs,
         )
@@ -1284,8 +1284,8 @@ def _build_l1_prism_wiki_entry(
             "0.03 <= phase_space_overlap < 0.08 or fep_hysteresis_kcal_mol >= 1.0 kcal/mol."
         ),
         compiled_guidance=(
-            "Treat borderline overlap (0.03..0.08) RBFE edges as uncertain (`md-chem mmp` intermediates/windows); "
-            "never hard-override consensus."
+            "Treat RBFE edges with overlap 0.03..0.08 or hysteresis >0.8 kcal/mol as uncertain; "
+            "never hard-override strong L2 consensus."
         ),
         evidence_refs=evidence_refs,
     )
@@ -1814,7 +1814,7 @@ def calibrate_uncertainty_router_from_physics(
         # Non-negative reliability weighting with mild Bayesian shrinkage strictly across
         # positively correlated engines (r > 0); anti-correlated engines (r <= 0) receive 0.0
         # so broken scorers are eliminated while valid multi-engine diversity is preserved.
-        prior_strength = 0.08
+        prior_strength = 0.015
         pos_rhos = {k: r for k, r in engine_rhos.items() if r > 0.0}
         if pos_rhos:
             raw_w = {
