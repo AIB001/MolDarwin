@@ -241,6 +241,56 @@ def run_fep_edge(
     fep_root = edge_dir / "GMX_PROLIG_FEP"
     t0 = time.monotonic()
 
+    # Fast-path resume: if this edge already completed with a converged summary,
+    # reuse it directly without touching its MDPs/ITPs or re-running GROMACS.
+    summary_out = edge_dir / "prism_fep_summary.json"
+    if summary_out.is_file():
+        try:
+            existing_summary = json.loads(summary_out.read_text(encoding="utf-8"))
+            existing_entries = (
+                existing_summary.get("fep_results")
+                or existing_summary.get("fep")
+                or existing_summary.get("results")
+                or existing_summary.get("records")
+                or []
+            )
+            rec0 = existing_entries[0] if isinstance(existing_entries, list) and existing_entries else existing_summary
+            if bool(rec0.get("converged", False)) and (
+                rec0.get("ddg_kcal_mol", rec0.get("delta_delta_g_kcal_mol")) is not None
+            ):
+                ddg_pred = rec0.get("ddg_kcal_mol", rec0.get("delta_delta_g_kcal_mol"))
+                ddg_err = rec0.get("ddg_err_kcal_mol", rec0.get("ddg_std_kcal_mol"))
+                hyst = rec0.get("hysteresis_kcal_mol")
+                overlap = rec0.get("min_phase_space_overlap", rec0.get("phase_space_overlap"))
+                topo_audit = rec0.get("topology_l0_audit")
+                topo_ok = True if not isinstance(topo_audit, dict) else bool(topo_audit.get("passed", True))
+                abs_err = round(abs(float(ddg_pred) - exp_ddg), 4)
+                l0_pass = (
+                    topo_ok
+                    and (hyst is None or float(hyst) <= 1.5)
+                    and (overlap is None or float(overlap) >= 0.03)
+                )
+                return {
+                    "edge": f"{lig_a_id}->{lig_b_id}",
+                    "from_id": lig_a_id,
+                    "to_id": lig_b_id,
+                    "exp_ddg_kcal_mol": round(exp_ddg, 4),
+                    "pred_ddg_kcal_mol": round(float(ddg_pred), 4),
+                    "pred_ddg_err_kcal_mol": round(float(ddg_err), 4) if ddg_err is not None else None,
+                    "abs_error_kcal_mol": abs_err,
+                    "hysteresis_kcal_mol": hyst,
+                    "min_phase_space_overlap": overlap,
+                    "topology_l0_passed": topo_ok,
+                    "topology_l0_audit": topo_audit,
+                    "converged": True,
+                    "l0_passed": l0_pass,
+                    "wall_s": 0.0,
+                    "resumed_from_summary": True,
+                    "summary_path": str(summary_out),
+                }
+        except Exception:
+            pass
+
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     env["PRISM_TARGET_GPU_ID"] = str(gpu_id)

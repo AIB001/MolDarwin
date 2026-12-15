@@ -78,8 +78,8 @@ class ConfigurationManager:
                 },
             },
             "box": {
-                "distance": 1.5,  # nm
-                "shape": "cubic",  # cubic, dodecahedron, octahedron
+                "distance": 1.2,  # nm
+                "shape": "dodecahedron",  # cubic, dodecahedron, octahedron
                 "center": True,
             },
             "simulation": {

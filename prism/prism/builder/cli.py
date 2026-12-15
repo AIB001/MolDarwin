@@ -281,14 +281,14 @@ Example usage:
     # Box options
     box_group = parser.add_argument_group("Box options")
     box_group.add_argument(
-        "--box-distance", "-d", type=float, default=1.5, help="Distance from protein to box edge in nm (default: 1.5)"
+        "--box-distance", "-d", type=float, default=1.2, help="Distance from protein to box edge in nm (default: 1.2)"
     )
     box_group.add_argument(
         "--box-shape",
         "-bs",
         choices=["cubic", "dodecahedron", "octahedron"],
-        default="cubic",
-        help="Box shape (default: cubic)",
+        default="dodecahedron",
+        help="Box shape (default: dodecahedron)",
     )
     box_group.add_argument("--no-center", action="store_true", help="Don't center protein in box")
 
@@ -1057,9 +1057,9 @@ pressure_coupling:
         config_overrides.setdefault("general", {})["gmx_command"] = args.gmx_command
 
     # Box overrides
-    if args.box_distance != 1.5:
+    if args.box_distance != 1.2:
         config_overrides.setdefault("box", {})["distance"] = args.box_distance
-    if args.box_shape != "cubic":
+    if args.box_shape != "dodecahedron":
         config_overrides.setdefault("box", {})["shape"] = args.box_shape
     if args.no_center:
         config_overrides.setdefault("box", {})["center"] = False
