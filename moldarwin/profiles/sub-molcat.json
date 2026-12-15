@@ -4,7 +4,8 @@
   "role": "subagent",
   "summary": "MolCat pillar subagent for hierarchical library triage, contract-checked screening cascades, and 3D handoff export.",
   "skills": [
-    "pillars/molcat"
+    "pillars/molcat",
+    "methods/molcat-cascade-design"
   ],
   "cli_tools": [
     "molcat",

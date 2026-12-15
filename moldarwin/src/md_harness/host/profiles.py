@@ -331,9 +331,13 @@ def validate_profile(profile: ProfileSpec, repo_root: Path | str | None = None) 
         if profile.subagents:
             errors.append(f"{profile.name}: subagent profile must not declare nested subagents")
         pillar_skills = [rel for rel in profile.skills if rel.startswith("pillars/")]
-        if len(profile.skills) != 1 or len(pillar_skills) != 1:
+        disallowed = [
+            rel for rel in profile.skills if not rel.startswith(("pillars/", "methods/"))
+        ]
+        if len(pillar_skills) != 1 or disallowed:
             errors.append(
-                f"{profile.name}: subagent profile must mount exactly one pillars/* skill"
+                f"{profile.name}: subagent profile must mount exactly one pillars/* skill "
+                f"and optional methods/* skills only"
             )
 
     if profile.subagents and profile.role != "lead":

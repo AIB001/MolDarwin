@@ -53,12 +53,15 @@ from molcat.backends.preflight import (
     preflight_engine_paths,
 )
 from molcat.cascade import (
+    INTENT_PRESETS,
     LibraryConfig,
     LibraryFormat,
     LoweredCascade,
     ScreeningConfig,
     TargetConfig,
     TierMode,
+    build_intent_cascade,
+    dump_cascade_json,
     load_screening_config,
     lower_cascade,
 )
@@ -501,6 +504,75 @@ def build_parser() -> argparse.ArgumentParser:
     )
     validate.add_argument("config", type=Path)
     validate.add_argument("--json", action="store_true", dest="json_output")
+
+    init_cascade = commands.add_parser(
+        "init-cascade",
+        help="Generate a validated intent-driven screening cascade JSON from a preset and overrides",
+    )
+    init_cascade.add_argument(
+        "--preset",
+        choices=tuple(INTENT_PRESETS.keys()),
+        default="balanced",
+        help="Medicinal-chemistry screening profile preset (default: balanced)",
+    )
+    init_cascade.add_argument(
+        "--set",
+        action="append",
+        dest="overrides",
+        default=[],
+        metavar="TARGET.KEY=VALUE",
+        help="Override a criterion setting, gate threshold, tier mode, or finalize parameter (repeatable)",
+    )
+    init_cascade.add_argument(
+        "--enable",
+        action="append",
+        dest="enable_items",
+        default=[],
+        metavar="ID",
+        help="Explicitly require/enable an optional backend or criterion; fails closed if unavailable (repeatable)",
+    )
+    init_cascade.add_argument(
+        "--disable",
+        action="append",
+        dest="disable_items",
+        default=[],
+        metavar="ID",
+        help="Remove a tier or criterion cleanly from the cascade (repeatable)",
+    )
+    init_cascade.add_argument(
+        "--no-docking",
+        action="store_true",
+        help="Strip 3D conformer, docking, redock, and post-docking metric tiers for fast 2D triage",
+    )
+    init_cascade.add_argument(
+        "--no-redock",
+        action="store_true",
+        help="Omit independent redock consistency validation when docking is enabled",
+    )
+    init_cascade.add_argument(
+        "--target-count",
+        type=int,
+        default=None,
+        help="Override finalize.target_count shortlist cap",
+    )
+    init_cascade.add_argument(
+        "--name",
+        default=None,
+        help="Custom cascade name written to config metadata",
+    )
+    init_cascade.add_argument(
+        "--output",
+        "-o",
+        type=Path,
+        default=None,
+        help="Write the generated CascadeConfig JSON atomically to PATH",
+    )
+    init_cascade.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace an existing file at --output",
+    )
+    init_cascade.add_argument("--json", action="store_true", dest="json_output")
 
     audit = commands.add_parser("audit-scores", help="Summarize existing local score rows offline")
     audit.add_argument("rows", type=Path, help="JSON array of candidate scores")
@@ -984,6 +1056,73 @@ def _serve_config(destination: Path, *, port: int) -> int:
         server.shutdown()
     saved = len(server.saves)
     print(f"Stopped. Wrote {server.destination} {saved} time{'' if saved == 1 else 's'}.")
+    return 0
+
+
+def _init_cascade(
+    *,
+    preset: str,
+    overrides: Sequence[str],
+    enable_items: Sequence[str],
+    disable_items: Sequence[str],
+    no_docking: bool,
+    no_redock: bool,
+    target_count: int | None,
+    name: str | None,
+    output: Path | None,
+    overwrite: bool,
+    as_json: bool,
+) -> int:
+    cascade, summary = build_intent_cascade(
+        preset=preset,
+        overrides=overrides,
+        enable=enable_items,
+        disable=disable_items,
+        include_docking=not no_docking,
+        include_redock=not no_redock,
+        target_count=target_count,
+        name=name,
+    )
+    rendered = dump_cascade_json(cascade) + "\n"
+    if output is not None:
+        try:
+            written = atomic_write_bytes(
+                output.expanduser(),
+                rendered.encode("utf-8"),
+                overwrite=overwrite,
+            )
+        except DestinationExistsError as error:
+            raise PipelineError(
+                f"cascade output already exists: {output}",
+                code="CLI_OUTPUT_EXISTS",
+                hint="Pass --overwrite to replace the existing cascade file.",
+                context={"path": str(output)},
+            ) from error
+        summary = dict(summary)
+        summary["output_path"] = str(written)
+
+    if as_json:
+        payload: dict[str, Any] = {"ok": True, **summary}
+        if output is None:
+            payload["cascade"] = cascade.model_dump(mode="json")
+        _json_dump(payload, sys.stdout)
+        return 0
+
+    if output is None:
+        sys.stdout.write(rendered)
+        return 0
+
+    print(
+        f"Wrote {summary['preset']} cascade ({summary['tier_count']} tiers, "
+        f"{summary['criterion_count']} criteria) to {summary['output_path']}"
+    )
+    for tier in summary["active_tiers"]:
+        crit_ids = ", ".join(item["id"] for item in tier["criteria"])
+        print(f"  - {tier['id']} [{tier['mode']}]: {crit_ids}")
+    if summary["unavailable_optional_backends"]:
+        print("Unavailable optional backends for this preset (not active):")
+        for missing in summary["unavailable_optional_backends"]:
+            print(f"  - {missing['id']}: {missing['reason']} ({missing['hint']})")
     return 0
 
 
@@ -2877,6 +3016,20 @@ def _dispatch_canonical(arguments: argparse.Namespace) -> int:
         )
     if arguments.command == "validate":
         return _validate(arguments.config, as_json=arguments.json_output)
+    if arguments.command == "init-cascade":
+        return _init_cascade(
+            preset=arguments.preset,
+            overrides=arguments.overrides,
+            enable_items=arguments.enable_items,
+            disable_items=arguments.disable_items,
+            no_docking=arguments.no_docking,
+            no_redock=arguments.no_redock,
+            target_count=arguments.target_count,
+            name=arguments.name,
+            output=arguments.output,
+            overwrite=arguments.overwrite,
+            as_json=arguments.json_output,
+        )
     if arguments.command == "plugins":
         return _plugins(as_json=arguments.json_output)
     if arguments.command == "cite":

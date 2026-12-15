@@ -61,8 +61,9 @@ def test_list_profiles_and_doctor_pass(capsys: pytest.CaptureFixture[str]) -> No
 def test_all_skills_under_line_budget_and_smdd_free() -> None:
     root = find_repo_root()
     skill_files = sorted((root / "skills").rglob("SKILL.md"))
-    assert len(skill_files) == 12
+    assert len(skill_files) == 13
     assert root / "skills/meta/review-memory/SKILL.md" in skill_files
+    assert root / "skills/methods/molcat-cascade-design/SKILL.md" in skill_files
     for sf in skill_files:
         text = sf.read_text(encoding="utf-8")
         meta, body = parse_skill_frontmatter(text)
@@ -172,7 +173,7 @@ def test_lead_e2e_mounts_orchestration_and_agents_without_rsi(tmp_path: Path) ->
 def test_pillar_and_rsi_profiles_are_strictly_isolated(tmp_path: Path) -> None:
     expected = {
         "sub-molorigin": ["molorigin-pillar"],
-        "sub-molcat": ["molcat-pillar"],
+        "sub-molcat": ["molcat-pillar", "molcat-cascade-design"],
         "sub-prism": ["prism-pillar"],
         "rsi-reviewer": ["offline-evolution-review"],
     }
