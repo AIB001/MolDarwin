@@ -1338,7 +1338,7 @@ def patch_prism_fep_for_hardware(
     hmr: bool = True,
     h_mass_amu: float = 3.024,
     restore_hbond_constraints: bool = True,
-    bonded_gpu: bool = True,
+    bonded_gpu: bool = False,
     nstdhdl: int = 250,
     parallel_windows: int | None = None,
     drop_fep_xtc: bool = True,

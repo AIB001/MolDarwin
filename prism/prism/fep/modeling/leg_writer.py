@@ -426,8 +426,34 @@ class LegWriter:
             except ValueError:
                 parsed.append(None)
 
+        # Identify state-A dummy atoms (typeA starts with DUM_) from hybrid.itp.
+        # At lambda=0 these atoms have zero LJ/Coulomb interactions; excluding them
+        # from clash pruning preserves conserved crystal waters sitting in the
+        # appearing-substituent subpocket so soft-core lambda=0->1 captures the true
+        # water-displacement free-energy penalty (e.g. TNKS2 5-Cl water displacement).
+        state_a_dummy_names: set[str] = set()
+        hyb_itp = self.output_dir / "common" / "hybrid" / "hybrid.itp"
+        if hyb_itp.is_file():
+            in_atoms = False
+            for raw_itp in hyb_itp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                st = raw_itp.strip()
+                if not st or st.startswith((";", "#")):
+                    continue
+                if st.startswith("["):
+                    in_atoms = st.strip("[] ").lower() == "atoms"
+                    continue
+                if in_atoms:
+                    cols = st.split(";", 1)[0].split()
+                    if len(cols) >= 5 and cols[1].startswith("DUM_"):
+                        state_a_dummy_names.add(cols[4])
+
         hybrid_heavy = [
-            a for a in parsed if a and a["resname"] == self.molecule_name and not a["atomname"].startswith("H")
+            a
+            for a in parsed
+            if a
+            and a["resname"] == self.molecule_name
+            and not a["atomname"].startswith("H")
+            and a["atomname"] not in state_a_dummy_names
         ]
         if not hybrid_heavy:
             return 0

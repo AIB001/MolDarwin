@@ -323,3 +323,38 @@ def test_prune_overlapping_solvent_handles_crystal_and_bulk_sol_blocks(tmp_path:
     sol_lines = [ln.strip() for ln in top_txt.splitlines() if ln.strip().startswith("SOL")]
     assert len(sol_lines) == 1 and sol_lines[0].endswith("1")
 
+
+def test_prune_overlapping_solvent_preserves_water_on_state_b_dummy_atom(tmp_path: Path) -> None:
+    from prism.fep.modeling.leg_writer import LegWriter
+
+    hyb_dir = tmp_path / "common" / "hybrid"
+    hyb_dir.mkdir(parents=True)
+    (hyb_dir / "hybrid.itp").write_text(
+        "[ moleculetype ]\nHYB 3\n[ atoms ]\n"
+        "1 ca 1 LIG C1 1 -0.06 12.011 ca 0.13 12.011\n"
+        "2 DUM_cl 1 LIG CLB 1 0.00 35.453 cl -0.05 35.453\n",
+        encoding="utf-8",
+    )
+    conf = tmp_path / "conf.gro"
+    top = tmp_path / "topol.top"
+    # Water 3 overlaps ONLY state-A dummy CLB (at 2.000) -> MUST BE PRESERVED!
+    # Water 4 overlaps real state-A atom C1 (at 1.000) -> MUST BE PRUNED!
+    conf.write_text(
+        "Test dummy-aware pruning\n"
+        "4\n"
+        "    1HYB     C1    1   1.000   1.000   1.000\n"
+        "    1HYB    CLB    2   2.000   1.000   1.000\n"
+        "    2SOL     OW    3   2.050   1.000   1.000\n"
+        "    3SOL     OW    4   1.050   1.000   1.000\n"
+        "   6.00000   6.00000   6.00000\n",
+        encoding="utf-8",
+    )
+    top.write_text("[ molecules ]\nHYB 1\nSOL 2\n", encoding="utf-8")
+    writer = LegWriter(output_dir=tmp_path, molecule_name="HYB")
+    removed = writer.prune_overlapping_solvent(conf, top, clash_cutoff_nm=0.23)
+    assert removed == 1
+    conf_txt = conf.read_text(encoding="utf-8")
+    assert "2SOL" in conf_txt  # crystal water on CLB (DUM_cl) preserved!
+    assert "3SOL" not in conf_txt  # water overlapping real C1 pruned!
+
+

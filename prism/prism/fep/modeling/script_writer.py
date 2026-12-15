@@ -371,15 +371,43 @@ def _write_leg_execution_scripts(
     
             if [ -f "${{window_dir}}/prod.gro" ]; then
                 echo "  ${{lambda_name}}: production already completed"
-            elif [ -f "${{window_dir}}/prod.tpr" ] && [ -f "${{window_dir}}/prod.cpt" ]; then
-                echo "  ${{lambda_name}}: resuming production on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpi "${{window_dir}}/prod.cpt" ${{MDRUN_NSTEPS_ARG}}
             else
-                echo "  ${{lambda_name}}: starting production on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                if [ ! -f "${{window_dir}}/prod.tpr" ]; then
-                    gmx grompp -f "${{lambda_mdp}}" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -maxwarn 20
+                local prod_rc=0
+                if [ -f "${{window_dir}}/prod.tpr" ] && [ -f "${{window_dir}}/prod.cpt" ]; then
+                    echo "  ${{lambda_name}}: resuming production on GPU ${{gpu_id}} (slot ${{slot_idx}})"
+                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpi "${{window_dir}}/prod.cpt" ${{MDRUN_NSTEPS_ARG}} || prod_rc=$?
+                else
+                    echo "  ${{lambda_name}}: starting production on GPU ${{gpu_id}} (slot ${{slot_idx}})"
+                    if [ ! -f "${{window_dir}}/prod.tpr" ]; then
+                        gmx grompp -f "${{lambda_mdp}}" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -maxwarn 20
+                    fi
+                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} ${{MDRUN_NSTEPS_ARG}} || prod_rc=$?
                 fi
-                gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} ${{MDRUN_NSTEPS_ARG}}
+                if [ "${{prod_rc}}" -ne 0 ] || [ ! -f "${{window_dir}}/prod.gro" ]; then
+                    echo "  ${{lambda_name}}: ⚠ primary prod failed (rc=${{prod_rc}}); self-healing single window at dt=0.002 ps with -bonded cpu"
+                    rm -f "${{window_dir}}/prod.cpt" "${{window_dir}}/prod_prev.cpt" "${{window_dir}}/prod.tpr" "${{window_dir}}/prod.dhdl.xvg" "${{window_dir}}"/step*.pdb
+                    python3 - "${{lambda_mdp}}" "${{window_dir}}/prod_2fs_fallback.mdp" <<'PYFALLBACK'
+import re, sys
+from pathlib import Path
+src = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+m_dt = re.search(r"(?im)^\\s*dt\\s*=\\s*([0-9.]+)", src)
+old_dt = float(m_dt.group(1)) if m_dt else 0.002
+scale = 2 if old_dt >= 0.003 else 1
+def _scale_int(text, key):
+    def _r(m):
+        return f"{{m.group(1)}}{{int(m.group(2)) * scale}}"
+    return re.sub(rf"(?im)^(\\s*{{key}}\\s*=\\s*)([0-9]+)", _r, text)
+out = re.sub(r"(?im)^(\\s*dt\\s*=\\s*)[0-9.]+", r"\\g<1>0.002", src)
+out = _scale_int(out, "nsteps")
+out = _scale_int(out, "nstdhdl")
+out = re.sub(r"(?im)^(\\s*nstlist\\s*=\\s*)[0-9]+", r"\\g<1>80", out)
+out = re.sub(r"(?im)^(\\s*lincs-order\\s*=\\s*)[0-9]+", r"\\g<1>8", out)
+Path(sys.argv[2]).write_text(out, encoding="utf-8")
+PYFALLBACK
+                    local safe_gpu_args="${{MDRUN_GPU_ARGS//-bonded gpu/-bonded cpu}}"
+                    gmx grompp -f "${{window_dir}}/prod_2fs_fallback.mdp" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -maxwarn 20
+                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{safe_gpu_args}} ${{MDRUN_NSTEPS_ARG}}
+                fi
             fi
     
             rm -f "${{LEG_DIR}}/.run_${{lambda_idx}}"

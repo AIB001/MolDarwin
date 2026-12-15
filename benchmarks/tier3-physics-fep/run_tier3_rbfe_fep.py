@@ -236,7 +236,7 @@ def _patch_fep_for_blackwell(
         hmr=hmr,
         min_cutoff_nm=cutoff_nm,
         nstdhdl=nstdhdl,
-        bonded_gpu=True,
+        bonded_gpu=False,
         parallel_windows=parallel_windows,
         vdw_potential_switch=vdw_potential_switch,
         adaptive_windows=adaptive_windows,

@@ -58,8 +58,8 @@ def test_blackwell_detection_and_multi_slot_plan() -> None:
         assert fep_plan["slots_per_gpu"] == 1
         assert fep_plan["fep_sequential_legs_recommended"] is True
         assert fep_plan["omp_threads_per_job"] * 8 <= 48
-        assert "-bonded gpu -pme gpu -update cpu -pin off" in fep_plan["gromacs_fep_bound_flags"]
-        assert "-bonded gpu -pme gpu -update cpu -pin off" in fep_plan["gromacs_fep_unbound_flags"]
+        assert "-bonded cpu -pme gpu -update cpu -pin off" in fep_plan["gromacs_fep_bound_flags"]
+        assert "-bonded cpu -pme gpu -update cpu -pin off" in fep_plan["gromacs_fep_unbound_flags"]
         assert fep_plan["fep_parallel_windows_per_gpu"] >= 1
 
         dock_plan = compute_execution_plan(workload="docking", n_tasks=4, cpu_count_override=96)

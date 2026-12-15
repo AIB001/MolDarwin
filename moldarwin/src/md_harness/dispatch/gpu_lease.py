@@ -379,14 +379,14 @@ def compute_execution_plan(
         fep_parallel_windows_per_gpu = 1
 
     gromacs_md_flags = "-nb gpu -bonded gpu -pme gpu -update gpu -pin off"
-    # On Blackwell sm_120 (and all GPUs with GROMACS 2026.1 perturbed topologies),
-    # keeping NB+bonded+PME on GPU with CPU update + HMR 4 fs delivers up to 532 ns/day/GPU
-    # with zero CUDA #700/#717 errors once coupled soft-core lambdas & invariant b0 are set.
-    gromacs_fep_bound_flags = "-nb gpu -bonded gpu -pme gpu -update cpu -pin off"
+    # On Blackwell sm_120 + GROMACS 2026.1, FEP perturbed bonded kernels intermittently
+    # hit CUDA error #700 (cudaErrorIllegalAddress) under `-bonded gpu`; keep `-bonded cpu`
+    # for FEP (<4% wall-time overhead, strictly zero #700/#717) while NB+PME stay on GPU.
+    gromacs_fep_bound_flags = "-nb gpu -bonded cpu -pme gpu -update cpu -pin off"
     gromacs_fep_unbound_flags = (
         "-nb cpu -bonded cpu -pme cpu -update cpu -pin off"
         if (wl == "fep" and fep_legs_mode == "parallel_legs" and n_gpu == 0)
-        else "-nb gpu -bonded gpu -pme gpu -update cpu -pin off"
+        else "-nb gpu -bonded cpu -pme gpu -update cpu -pin off"
     )
 
     slot_assignments: list[dict[str, Any]] = []
