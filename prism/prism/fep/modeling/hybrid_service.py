@@ -71,6 +71,10 @@ class HybridBuildService:
                 if pdbs:
                     return pdbs[0]
             elif source.exists():
+                # SDF files lack explicit atom names; prefer prepared LIG.gro when available
+                # so atom names and indices stay aligned with LIG.itp (e.g. OpenFF builds).
+                if source.suffix.lower() in {".sdf", ".mol"} and fallback_path.is_file() and fallback_path.suffix.lower() == ".gro":
+                    return fallback_path
                 return source
         return fallback_path
 

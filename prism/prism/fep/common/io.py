@@ -132,6 +132,9 @@ def _load_structure_coordinates(
         line.startswith("ATOM") or line.startswith("HETATM") or line.startswith("REMARK") for line in header_lines
     )
     is_mol2 = any(line.startswith("@<TRIPOS>MOLECULE") for line in header_lines)
+    is_sdf = str(structure_file).lower().endswith((".sdf", ".mol")) or any(
+        "V2000" in line or "V3000" in line for line in header_lines[:6]
+    )
 
     if is_pdb:
         with open(structure_file, "r") as handle:
@@ -192,6 +195,32 @@ def _load_structure_coordinates(
                 coords_by_id[atom_id] = coord
                 coords_by_name[atom_name] = coord
                 elements_by_id[atom_id] = element_symbol
+        return coords_by_id, coords_by_name, elements_by_id
+
+    if is_sdf:
+        with open(structure_file, "r", encoding="utf-8", errors="ignore") as handle:
+            lines = handle.read().splitlines()
+        if len(lines) >= 4:
+            try:
+                n_atoms = int(lines[3][0:3].strip())
+            except ValueError:
+                n_atoms = 0
+            elem_counts: Dict[str, int] = {}
+            for idx, line in enumerate(lines[4 : 4 + n_atoms], start=1):
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                try:
+                    x, y, z = angstrom_xyz_to_nm(float(parts[0]), float(parts[1]), float(parts[2]))
+                except ValueError:
+                    continue
+                elem = normalize_element_symbol(parts[3]) or parts[3]
+                elem_counts[elem] = elem_counts.get(elem, 0) + 1
+                aname = f"{elem}{elem_counts[elem]}"
+                coord = np.array([x, y, z])
+                coords_by_id[idx] = coord
+                coords_by_name[aname] = coord
+                elements_by_id[idx] = elem
         return coords_by_id, coords_by_name, elements_by_id
 
     with open(structure_file, "r") as handle:

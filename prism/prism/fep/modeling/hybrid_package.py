@@ -773,6 +773,32 @@ class HybridPackageBuilder:
         if gro_path is None or not gro_path.exists():
             return {}, {}, None
 
+        if gro_path.suffix.lower() in {".sdf", ".mol"}:
+            lines = gro_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            coords_by_name: Dict[str, list[Dict[str, float]]] = {}
+            coords_by_index: Dict[int, Dict[str, float]] = {}
+            if len(lines) >= 4:
+                try:
+                    natoms = int(lines[3][0:3].strip())
+                except ValueError:
+                    natoms = 0
+                elem_counts: Dict[str, int] = {}
+                for idx, raw in enumerate(lines[4 : 4 + natoms], start=1):
+                    parts = raw.split()
+                    if len(parts) < 4:
+                        continue
+                    try:
+                        x, y, z = angstrom_xyz_to_nm(float(parts[0]), float(parts[1]), float(parts[2]))
+                    except ValueError:
+                        continue
+                    elem = parts[3]
+                    elem_counts[elem] = elem_counts.get(elem, 0) + 1
+                    aname = f"{elem}{elem_counts[elem]}"
+                    entry = {"x": x, "y": y, "z": z}
+                    coords_by_name.setdefault(aname, []).append(entry)
+                    coords_by_index[idx] = entry
+            return coords_by_name, coords_by_index, None
+
         # Try MOL2 first (preserves full atom names)
         # Check in same directory as GRO
         mol2_path = gro_path.with_suffix(".mol2")
