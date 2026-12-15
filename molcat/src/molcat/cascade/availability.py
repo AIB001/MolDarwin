@@ -144,6 +144,8 @@ def install_command(modules: tuple[str, ...]) -> str:
 def option_availability(
     option: BackendOption,
     registry: PluginRegistry,
+    *,
+    allow_copyleft: bool = False,
 ) -> OptionAvailability:
     """Decide whether ``option`` can be selected, and say why when it cannot.
 
@@ -168,7 +170,7 @@ def option_availability(
             runnable=False,
             reason="The threshold gate this tool needs is not registered here.",
         )
-    if option.requires_license_optin:
+    if option.requires_license_optin and not allow_copyleft:
         # Checked before the package probe because the answer does not depend on
         # this machine: installing the tool would not make it selectable, and a
         # message about a missing import would send the user to fix the wrong

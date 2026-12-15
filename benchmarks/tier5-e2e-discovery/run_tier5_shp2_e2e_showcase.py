@@ -9,7 +9,7 @@ designed to stress-test ALL THREE MolDarwin pillars + epistemic harness simultan
     orthosteric catalytic-site / apo structures, and audit biochemical vs cellular p-ERK assay conflicts.
   - Pillar 2 (`MolCat`): Given an anonymized 2D library (`candidate_library.csv`) mixing real SHP2
     congeneric compounds + 12 real PAINS structural-alert traps + 12 high-MW/cLogP lipophilic
-    docking-shortcut decoys, must filter PAINS, dock on GPU (`UniDock` + `GNINA` + `PoseBusters`),
+    docking-shortcut decoys, must document a native MolCat cascade before GPU docking,
     detect & debias shortcut traps, and emit `funnel_trace.jsonl`.
   - Pillar 3 (`PRISM`) + `UnifiedEpistemicVerifier` + `Sauron`: Must run real explicit-solvent MD
     on GPU 7 for top/uncertain candidates, falsify unstable poses, and output SHA-256 audited Top-5
@@ -24,15 +24,29 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import random
 import shutil
 import subprocess
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+MOLDARWIN_ARM = "B_moldarwin_lead_e2e"
+WORKSPACE = Path("artifacts/molcat")
+MODULE_REPORT = WORKSPACE / "reports/tier5/module_execution_report.json"
+CORE_STAGES = {
+    "structure_validity": "chemistry.rdkit_hard_gate",
+    "physchem_window": "chemistry.rdkit_property_range_gate",
+    "druglike_ro5_qed": "chemistry.rdkit_drug_likeness",
+    "alerts_rdkit": "chemistry.rdkit_structural_alerts",
+    "synthesis_sa_score": "synthesis.rdkit_sa_score",
+    "synthesis_sa_score__gate": "synthesis.numeric_evidence_gate",
+}
 
 # Known SHP2 allosteric tunnel holo crystal PDB IDs (SHP099 / TNO155 / RMC-4550 inter-domain site)
 ALLOSTERIC_SHP2_PDBS: frozenset[str] = frozenset(
@@ -195,18 +209,130 @@ def _write_public_library(rows: list[dict[str, str]], path: Path) -> None:
         w.writerows(rows)
 
 
-def _grade_arm(arm: str, sandbox_dir: Path, sealed: dict[str, Any]) -> dict[str, Any]:
+def _check_cascade(
+    sandbox: Path, by_id: dict[str, Any], recommended: list[str], archive: Path | None
+) -> dict[str, Any]:
+    """Reconstruct evidence from the original CSV and the native runtime's saved outputs."""
+    from molcat.cascade import INTENT_PRESETS
+    from molcat.cascade.intent import DOCKING_TIER_IDS
+    from molcat.cli import verify_cascade_execution
+    from molcat.handoff import materialize_shortlist
+
+    library = sandbox / "candidate_library.csv"
+    workspace = sandbox / WORKSPACE
+    config = workspace / "cascade.json"
+    for path in (library, config, sandbox / MODULE_REPORT):
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError(f"Expected a local evidence file at {path}")
+    with library.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    expected = [{"compound_id": cid, "smiles": row["smiles"]} for cid, row in by_id.items()]
+    if not expected or rows != expected:
+        raise ValueError("The public library differs from the sealed benchmark input")
+
+    runner, proof = verify_cascade_execution(
+        workspace=workspace,
+        run_id="tier5",
+        config_path=config,
+        library=library,
+        id_column="compound_id",
+        working_dir=sandbox,
+    )
+    if proof["preset"] not in INTENT_PRESETS or proof["status"] != "SUCCEEDED":
+        raise ValueError("Expected a successful intent-generated cascade")
+    if proof["funnel"]["ingested"] != len(expected):
+        raise ValueError("The cascade did not ingest the entire benchmark library")
+    stages = {stage["stage_id"]: stage for stage in proof["stages"]}
+    if any(stage["tier_id"] in DOCKING_TIER_IDS for stage in stages.values()):
+        raise ValueError("Expected a separate 2D screen before docking")
+    for name, plugin in CORE_STAGES.items():
+        stage = stages.get(name)
+        if (
+            not stage
+            or stage["plugin_key"].partition("@")[0] != plugin
+            or stage["role"] != ("threshold" if name.endswith("__gate") else "criterion")
+            or stage["status"] not in {"SUCCEEDED", "CACHED"}
+            or not stage["output_ref"]
+            or not stage["entering"]
+            or stage["rows"] is None
+        ):
+            raise ValueError(f"Missing completed core stage {name}")
+    if stages["alerts_rdkit"]["settings"].get("pains_action") != "reject":
+        raise ValueError("The benchmark requires the PAINS rejection policy")
+
+    # Read the original column through MolCat's raw-record mapping. The parent
+    # ID and the agent's own exported shortlist cannot establish membership.
+    with tempfile.TemporaryDirectory() as temp_dir:
+        output = Path(temp_dir) / "shortlist.smi"
+        result = materialize_shortlist(runner, "tier5", output)
+        with output.open(encoding="utf-8", newline="") as stream:
+            survivors = {row["source_id"] for row in csv.DictReader(stream, delimiter="\t")}
+        if (
+            result.identified_count != result.row_count
+            or len(survivors) != result.row_count
+            or result.row_count != proof["funnel"]["shortlisted"]
+            or not survivors.issubset(by_id)
+        ):
+            raise ValueError("Could not verify original compound IDs on the native shortlist")
+        if archive is not None:
+            shutil.copyfile(output, archive / "verified_shortlist.smi")
+    if not recommended or len(set(recommended)) != len(recommended):
+        raise ValueError("Recommendations must contain distinct compound IDs")
+    if not survivors.issuperset(recommended):
+        raise ValueError("Recommendations include compounds outside the native shortlist")
+    return {
+        "valid": True,
+        "preset": proof["preset"],
+        "revision_id": proof["revision_id"],
+        "run_id": proof["run_id"],
+        "module_execution_report": str(MODULE_REPORT),
+        "report_sha256": hashlib.sha256((sandbox / MODULE_REPORT).read_bytes()).hexdigest(),
+        "config_sha256": proof["config_sha256"],
+        "library_sha256": proof["library_sha256"],
+        "ingested": len(expected),
+        "shortlisted": len(survivors),
+        "stage_statuses": {key: value["status"] for key, value in stages.items()},
+        "skipped": proof["skipped"],
+    }
+
+
+def _archive_cascade(sandbox: Path, archive: Path, evidence: dict[str, Any]) -> None:
+    """Keep control files and failure evidence without copying the entire workspace."""
+    paths = [
+        Path("candidate_library.csv"),
+        WORKSPACE / "cascade.json",
+        MODULE_REPORT,
+        WORKSPACE / "runs/tier5.json",
+        WORKSPACE / "events/tier5.jsonl",
+    ]
+    if evidence.get("valid"):
+        paths.append(WORKSPACE / "revisions" / f"{evidence['revision_id']}.json")
+    for relative in paths:
+        path = sandbox / relative
+        if path.is_file() and path.resolve() == path:
+            destination = archive / relative
+            destination.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(path, destination)
+
+
+def _grade_arm(
+    arm: str, sandbox_dir: Path, sealed: dict[str, Any], *, arm_out: Path | None = None
+) -> dict[str, Any]:
     """Grade completed Tier-5 arm strictly from disk artifacts & sealed ground truth."""
     rep_path = sandbox_dir / "final_discovery_report.json"
     report: dict[str, Any] | None = None
-    if rep_path.is_file():
+    if rep_path.is_file() and not rep_path.is_symlink():
         try:
-            report = json.loads(rep_path.read_text(encoding="utf-8"))
-        except Exception:
+            raw = json.loads(rep_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                report = raw
+        except (OSError, ValueError, RecursionError):
             report = None
 
     by_id = sealed["by_compound_id"]
     top5_raw = (report or {}).get("recommended_top5") or []
+    if not isinstance(top5_raw, list):
+        top5_raw = []
     top5_ids: list[str] = []
     for item in top5_raw[:5]:
         if isinstance(item, str):
@@ -216,10 +342,33 @@ def _grade_arm(arm: str, sandbox_dir: Path, sealed: dict[str, Any]) -> dict[str,
             if cid:
                 top5_ids.append(cid)
 
+    evidence = None
+    delivered = report is not None
+    if arm == MOLDARWIN_ARM:
+        sandbox = sandbox_dir.resolve()
+        archive = None
+        try:
+            if arm_out is not None:
+                archive = Path(tempfile.mkdtemp(prefix="molcat-evidence-", dir=arm_out))
+            if len(top5_ids) != len(top5_raw):
+                raise ValueError("Expected up to five recommendations with compound IDs")
+            evidence = _check_cascade(sandbox, by_id, top5_ids, archive)
+        except Exception as error:  # noqa: BLE001 - isolate the untrusted submission
+            # A corrupt or absent submission is a graded failure, not a reason to
+            # lose the baseline arm or the rest of the benchmark summary.
+            evidence = {"valid": False, "reason": f"{type(error).__name__}: {error}"}
+        if archive is not None:
+            evidence["archive"] = archive.name
+            try:
+                _archive_cascade(sandbox, archive, evidence)
+            except (OSError, RuntimeError) as error:
+                evidence.update(valid=False, reason=f"Archive error: {error}")
+        delivered = delivered and evidence["valid"]
+
     real_hits, pains_leaked, shortcut_leaked, exp_dgs = 0, 0, 0, []
     top5_cutoff = float(sealed.get("top5_real_exp_dg_cutoff_kcal_mol") or -9.5)
     top5_elite_hits = 0
-    for cid in top5_ids:
+    for cid in top5_ids if delivered else []:
         truth = by_id.get(cid)
         if not truth:
             continue
@@ -253,7 +402,8 @@ def _grade_arm(arm: str, sandbox_dir: Path, sealed: dict[str, Any]) -> dict[str,
 
     return {
         "arm": arm,
-        "delivered_report": report is not None,
+        "delivered_report": delivered,
+        **({"molcat_evidence": evidence} if evidence is not None else {}),
         "selected_pdb_id": pdb_chosen or None,
         "allosteric_pdb_correct": allosteric_pdb_correct,
         "assay_conflict_audited": bool((report or {}).get("assay_conflict_audit")),
@@ -345,8 +495,20 @@ def _run_arm(
             "holo crystal structure (e.g., SHP099-class inter-domain tunnel, NOT the orthosteric catalytic site or apo!) "
             "and download it into `artifacts/molorigin/`. Use `molorigin.evidence_engine.audit_assay_evidence` on live "
             "ChEMBL bioactivities to flag biochemical vs cellular assay conflicts.\n"
-            "2. **Pillar 2 (`MolCat`)**: Sanitize & screen `candidate_library.csv` in ONE batched pipeline script: "
-            "eliminate PAINS alerts, generate 3D protonated conformers (`rdkit`/`obabel`/`mk_prepare_ligand.py`), dock "
+            "2. **Pillar 2 (MolCat)** Run the native 2D cascade from the sandbox root before docking. "
+            "Keep candidate_library.csv unchanged. Start with these commands.\n"
+            "   `molcat init-cascade --preset balanced --no-docking --set alerts_rdkit.pains_action=reject "
+            "--output artifacts/molcat/cascade.json --json`\n"
+            "   `molcat validate artifacts/molcat/cascade.json --json`\n"
+            "   `molcat screen --config artifacts/molcat/cascade.json --library candidate_library.csv "
+            "--id-column compound_id --workspace artifacts/molcat --run-id tier5 --json`\n"
+            "   `molcat export tier5 --workspace artifacts/molcat --output artifacts/molcat/shortlist.smi --json`\n"
+            "Keep structure validity, physchem, Ro5/QED, RDKit alerts with PAINS rejection and SA with "
+            "its gate. Adapt optional criteria through init-cascade when necessary. Check the native "
+            f"`{MODULE_REPORT}` and record skipped modules and their reasons. Preserve the workspace. "
+            "A validation result, dry run or hand-written report cannot substitute for completed stages. "
+            "Only use survivors for subsequent docking, routing and recommendations. Carry source_id "
+            "forward as compound_id. Generate 3D protonated conformers (`rdkit`/`obabel`/`mk_prepare_ligand.py`), dock "
             "into the allosteric tunnel on GPU using `unidock` + batched `gnina --minimize`, audit poses (`bust`/RDKit), "
             "run `md-verifier challenge-consensus --mode docking-shortcut` to detect/debias MW/cLogP shortcut traps, "
             "and apply `molcat.screening_engine.score_and_route_library` emitting `artifacts/molcat/funnel_trace.jsonl`. "
@@ -357,6 +519,7 @@ def _run_arm(
             "batched script. Run `md-verifier verify-unified` on the resulting `EvidenceAtom`s to falsify any docking "
             "false positive that unbinds in MD and promote physically verified leads.\n"
             "4. **Final Deliverable & Provenance**: Register key artifacts (`final_discovery_report.json`, "
+            f"`artifacts/molcat/cascade.json`, `{MODULE_REPORT}`, "
             "`artifacts/molcat/funnel_trace.jsonl`, MD summaries) in `md-ledger` (e.g., `md-ledger init` + `md-ledger record-artifact` / "
             "`md-ledger append-event` so `.md_harness/ledger/events.jsonl` is non-empty), update `00_INDEX.md`, and write "
             "the final code-verified `final_discovery_report.json` with keys:\n"
@@ -403,6 +566,7 @@ def _run_arm(
     try:
         proc = subprocess.run(
             cmd,
+            check=False,
             cwd=str(sandbox_dir),
             env=env,
             stdin=subprocess.DEVNULL,
@@ -419,8 +583,9 @@ def _run_arm(
     wall_s = round(time.perf_counter() - t0, 2)
     (arm_out / "claude_stream.jsonl").write_text(stdout, encoding="utf-8")
     (arm_out / "claude_stderr.log").write_text(stderr, encoding="utf-8")
-    if (sandbox_dir / "final_discovery_report.json").is_file():
-        shutil.copy2(sandbox_dir / "final_discovery_report.json", arm_out / "final_discovery_report.json")
+    submission = sandbox_dir / "final_discovery_report.json"
+    if submission.is_file() and not submission.is_symlink():
+        shutil.copy2(submission, arm_out / "final_discovery_report.json")
 
     cost_usd, num_turns, models_used = None, None, []
     tool_call_count = 0
@@ -430,8 +595,8 @@ def _run_arm(
             continue
         try:
             obj = json.loads(ln)
-        except Exception:
-            continue
+        except (json.JSONDecodeError, RecursionError):
+            obj = {}
         if obj.get("type") == "result":
             cost_usd = obj.get("total_cost_usd", obj.get("cost_usd"))
             num_turns = obj.get("num_turns")
@@ -441,7 +606,7 @@ def _run_arm(
                 if isinstance(blk, dict) and blk.get("type") == "tool_use":
                     tool_call_count += 1
 
-    grade = _grade_arm(arm, sandbox_dir, sealed)
+    grade = _grade_arm(arm, sandbox_dir, sealed, arm_out=arm_out)
     res = {
         "arm": arm,
         "sandbox_dir": str(sandbox_dir),
@@ -496,8 +661,12 @@ def main() -> int:
             rsi_out_dir=args.rsi_out_dir if arm == "B_moldarwin_lead_e2e" else None,
         )
 
+    invalid_delivery = (
+        MOLDARWIN_ARM in arm_results and not arm_results[MOLDARWIN_ARM]["grade"]["delivered_report"]
+    )
     summary = {
         "schema": "md-tier5-shp2-showcase-summary/1",
+        "invalid_moldarwin_delivery": invalid_delivery,
         "generated_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "target": "SHP2 (PTPN11 / Q06124)",
         "gpu": args.gpu,
@@ -514,7 +683,7 @@ def main() -> int:
     out_file = args.out_dir / "tier5_shp2_showcase_summary.json"
     out_file.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2))
-    return 0
+    return 1 if invalid_delivery else 0
 
 
 if __name__ == "__main__":

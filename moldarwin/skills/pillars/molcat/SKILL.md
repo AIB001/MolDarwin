@@ -19,7 +19,7 @@ You operate strictly within the **MolCat** library triage and screening boundary
 - Execute declarative multi-tier cascades synthesized with `molcat init-cascade` (following `molcat-cascade-design` to map natural-language ADMET/QED/alert/synthesis/affinity requirements onto presets and `--set` thresholds), validate with `molcat validate`, and run `molcat screen` / `molcat export`; apply property-shortcut debiasing **conditionally** when `md-verifier challenge-consensus --mode docking_shortcut` flags `challenged: true`, and keep Top-K PoseBusters re-ranking symmetric (never artificially pushing failed Top-K poses below un-audited library tails).
 - **Never invent 3D poses from 2D SMILES**: distinguish 2D structure registration from genuine 3D receptor-bound conformers.
 - Record docking scores (Uni-Dock, KarmaDock, GNINA) and predicted ADMET endpoints in `md-ledger` strictly as `predicted_model` evidence, never as experimental binding claims; pass any available L2 `router_calibration.json` into `md-bridge cat-to-prism` so learned engine weights & conformal thresholds apply automatically.
-- Track stage-by-stage attrition counts so the Lead can diagnose overly aggressive or broken filters.
+- Track stage-by-stage attrition from the native module execution report. A dry run or a call to `score_and_route_library` cannot establish that the screening modules executed. Route only the exported survivors and preserve their original source IDs.
 
 ## 3. Cross-Pillar Handoff
 
@@ -28,7 +28,7 @@ You operate strictly within the **MolCat** library triage and screening boundary
 
 ## 4. Receipt Contract
 
-- Return a compact `md-subagent-receipt/1` JSON (`<=3072` bytes UTF-8) with shortlist artifact paths, SHA-256 digests, attrition metrics, any skipped/failed backend warnings, and `trace_path`.
+- Return a compact `md-subagent-receipt/1` JSON (`<=3072` bytes UTF-8) with the shortlist and `module_execution_report.json` paths, SHA-256 digests, attrition metrics, skipped or failed backend warnings and `trace_path`.
 
 ## Optional handoff review
 
