@@ -55,7 +55,9 @@ def test_all_presets_compile_and_roundtrip(preset: str, tmp_path: Path) -> None:
 def test_preset_threshold_strictness_monotonicity() -> None:
     registry = create_builtin_registry()
     cascades = {
-        name: _criterion_map(build_intent_cascade(preset=name, include_docking=False, registry=registry)[0])
+        name: _criterion_map(
+            build_intent_cascade(preset=name, include_docking=False, registry=registry)[0]
+        )
         for name in ("cns", "oral-admet", "synth-first", "balanced", "affinity-first")
     }
 
@@ -139,7 +141,9 @@ def test_overrides_toggles_and_cascade_dependencies() -> None:
     assert _criterion_map(c2)["synthesis_sa_score"].gate.settings["maximum"] == 4.2
 
 
-def test_fail_closed_errors_and_unavailable_backend_reporting() -> None:
+def test_fail_closed_errors_and_unavailable_backend_reporting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     registry = create_builtin_registry()
 
     with pytest.raises(ConfigError) as exc_preset:
@@ -154,15 +158,21 @@ def test_fail_closed_errors_and_unavailable_backend_reporting() -> None:
         build_intent_cascade(overrides=("no_such_criterion.maximum=1.0",), registry=registry)
     assert exc_target.value.code == "INTENT_UNKNOWN_TARGET"
 
-    # Explicit --enable on an uninstalled optional backend fails closed
+    # Force a missing executable even on machines with the optional backend installed.
+    monkeypatch.setenv("MOLCAT_AIZYNTHFINDER_EXECUTABLE", str(tmp_path / "missing"))
     with pytest.raises(ConfigError) as exc_backend:
         build_intent_cascade(enable=("aizynthfinder",), registry=registry)
     assert exc_backend.value.code == "INTENT_BACKEND_UNAVAILABLE"
 
     # Preset reports unprovisioned optional backends transparently in summary & metadata
-    cascade, summary = build_intent_cascade(preset="oral-admet", include_docking=False, registry=registry)
+    cascade, summary = build_intent_cascade(
+        preset="oral-admet", include_docking=False, registry=registry
+    )
     assert isinstance(summary["unavailable_optional_backends"], list)
-    assert cascade.metadata["unavailable_optional_backends"] == summary["unavailable_optional_backends"]
+    assert (
+        cascade.metadata["unavailable_optional_backends"]
+        == summary["unavailable_optional_backends"]
+    )
 
 
 def test_cli_init_validate_and_end_to_end_screen(
@@ -300,5 +310,5 @@ def test_cli_init_validate_and_end_to_end_screen(
         for line in shortlist_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    # Clean oral drugs (ibuprofen, naproxen, celecoxib) should survive; alerts/huge/invalid/complex dropped
+    # Expect at least two of the clean oral drug examples to survive.
     assert 2 <= len(exported_lines) <= 5

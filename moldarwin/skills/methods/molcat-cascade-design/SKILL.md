@@ -36,16 +36,10 @@ Pick the closest preset first, then refine individual criteria with repeatable `
 
 ## 3. Mandatory 4-Step Workflow
 
-1. **Probe host backends**: Run `molcat doctor --json` and inspect `unavailable_optional_backends` in `init-cascade --json`.
-2. **Author the cascade**:
-   ```bash
-   molcat init-cascade --preset <preset> \
-     --set druglike_ro5_qed.minimum_qed=0.60 \
-     --set synthesis_sa_score.maximum=3.5 \
-     --output cascade.json --json
-   ```
-3. **Validate before screening**: Run `molcat validate cascade.json --json` to confirm compilation, asset digests, and engine paths.
-4. **Screen & audit attrition**: Run `molcat screen --config cascade.json --library <path> ...`, then inspect stage-by-stage survival via `molcat decisions <run_id> --json`.
+1. **Check availability** with `molcat doctor --json`. Use repeatable `--enable` options for required catalogue criteria or backend IDs. Supply their settings with `--set`. Explicit requests require local dependencies and assets. The host never downloads them automatically.
+2. **Generate the plan** with `molcat init-cascade --preset <preset> --output cascade.json --json`. Add the requested options and check the returned `active_tiers`, `intent_enabled`, `intent_disabled` and `unavailable_optional_backends`. Use `--no-docking` when the current step is 2D only. For a required route search, explicitly request `aizynthfinder` and provide its configured executable and configuration file. A preset recommendation alone does not schedule a route search.
+3. **Validate the plan** with `molcat validate cascade.json --json`. Inspect backend, asset and engine diagnostics even when `valid` is true. That field describes configuration validity. If the task explicitly authorizes copyleft backends, pass the opt-in flag separately at generation, validation and execution.
+4. **Verify execution** after `molcat screen --config cascade.json --library <path> --workspace <workspace> --run-id <id> --json`. Preserve the source ID column with `--id-column` when available. Read the returned `module_execution_report`, verify the run and revision, and record its digest. Distinguish cached, succeeded, skipped, pending and failed stages. Inspect the threshold and tier decision stages to identify filters that actually removed records. Forward only the exported survivors. Use `molcat decisions <id> --workspace <workspace> --json` for detailed attrition.
 
 ## 4. Scientific & Epistemic Guardrails
 

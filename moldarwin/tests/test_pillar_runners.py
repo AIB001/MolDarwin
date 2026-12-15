@@ -433,7 +433,7 @@ def test_molorigin_http_budget_seal_and_grounding_probe(
 def test_molcat_gsr_funnel_validation_tags_and_rejects() -> None:
     runner_mod = _load_module("molcat_runner_funnel", MOL_LAB_ROOT / "molcat" / "runner.py")
 
-    compiled = runner_mod.compile_filter_spec_to_cascade(
+    compiled = runner_mod.inspect_legacy_filter_spec(
         {
             "name": "gsr",
             "tiers": [

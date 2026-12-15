@@ -16,8 +16,10 @@ import argparse
 import contextvars
 import json
 import sys
+import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TextIO
@@ -29,6 +31,7 @@ from molcat.artifacts import (
     ArtifactDatasetRef,
     ArtifactIntegrityError,
     canonical_json_bytes,
+    sha256_file,
 )
 from molcat.assets import (
     AssetSpec,
@@ -66,7 +69,8 @@ from molcat.cascade import (
     lower_cascade,
 )
 from molcat.cascade.citations import render_citations, uncited_options
-from molcat.cascade.funnel import build_funnel
+from molcat.cascade.execution import execution_report, publish_report, report_path
+from molcat.cascade.funnel import FunnelReport, build_funnel
 from molcat.cascade.library import reader_settings
 from molcat.cascade.target import docking_requirements, merge_target, resolve_target
 from molcat.config import PipelineConfig
@@ -502,13 +506,15 @@ def build_parser() -> argparse.ArgumentParser:
         "validate",
         help="Strictly parse and compile a JSON/YAML pipeline",
     )
+    _license_parser_options(validate)
     validate.add_argument("config", type=Path)
     validate.add_argument("--json", action="store_true", dest="json_output")
 
     init_cascade = commands.add_parser(
         "init-cascade",
-        help="Generate a validated intent-driven screening cascade JSON from a preset and overrides",
+        help="Generate a validated cascade JSON from a preset and overrides",
     )
+    _license_parser_options(init_cascade)
     init_cascade.add_argument(
         "--preset",
         choices=tuple(INTENT_PRESETS.keys()),
@@ -521,7 +527,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="overrides",
         default=[],
         metavar="TARGET.KEY=VALUE",
-        help="Override a criterion setting, gate threshold, tier mode, or finalize parameter (repeatable)",
+        help="Override a setting, gate threshold, tier mode or finalize parameter (repeatable)",
     )
     init_cascade.add_argument(
         "--enable",
@@ -529,7 +535,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="enable_items",
         default=[],
         metavar="ID",
-        help="Explicitly require/enable an optional backend or criterion; fails closed if unavailable (repeatable)",
+        help="Insert or require a catalogue criterion, option ID or plugin reference (repeatable)",
     )
     init_cascade.add_argument(
         "--disable",
@@ -542,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
     init_cascade.add_argument(
         "--no-docking",
         action="store_true",
-        help="Strip 3D conformer, docking, redock, and post-docking metric tiers for fast 2D triage",
+        help="Remove conformer, docking, redock and post-docking tiers",
     )
     init_cascade.add_argument(
         "--no-redock",
@@ -564,7 +570,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--prism-feedback",
         type=Path,
         default=None,
-        help="Optional PRISM->MolCat handoff or dmta_feedback JSON to tighten cascade constraints from MD/FEP readouts",
+        help=(
+            "Optional PRISM->MolCat handoff or dmta_feedback JSON to tighten cascade "
+            "constraints from MD/FEP readouts"
+        ),
     )
     init_cascade.add_argument(
         "--output",
@@ -1070,6 +1079,7 @@ def _init_cascade(
     preset: str,
     overrides: Sequence[str],
     enable_items: Sequence[str],
+    allow_copyleft: bool,
     disable_items: Sequence[str],
     no_docking: bool,
     no_redock: bool,
@@ -1084,6 +1094,7 @@ def _init_cascade(
         preset=preset,
         overrides=overrides,
         enable=enable_items,
+        allow_copyleft=allow_copyleft,
         disable=disable_items,
         include_docking=not no_docking,
         include_redock=not no_redock,
@@ -1134,7 +1145,7 @@ def _init_cascade(
     return 0
 
 
-def _validate(config_path: Path, *, as_json: bool) -> int:
+def _validate(config_path: Path, *, as_json: bool, allow_copyleft: bool = False) -> int:
     screening = load_screening_config(config_path)
     registry = create_builtin_registry()
     placeholder_library = False
@@ -1191,7 +1202,9 @@ def _validate(config_path: Path, *, as_json: bool) -> int:
     # of validating on the machine that will not run the cascade.
     backend_detail: str | None = None
     try:
-        installed = preflight_backends(compiled.stages)
+        installed = preflight_backends(
+            compiled.stages, policy=_probe_policy(allow_copyleft=allow_copyleft)
+        )
         backend_note: str | None = None
     except PluginError as error:
         installed = ()
@@ -2185,14 +2198,69 @@ def _screen(
         permitted_licenses=permitted,
         environment=environment,
     )
-    result = runner.run(pipeline, run_id=run_id, resume=resume, force=force)
-
     funnel = None
-    if lowered is not None and screening.cascade is not None:
-        funnel = build_funnel(lowered, screening.cascade, result, runner.store)
+    report_fields: dict[str, str] = {}
+    # Some installed predictors print progress bars to stdout. The caller of
+    # --json must receive exactly one document, even with those backends active.
+    progress = redirect_stdout(sys.stderr) if as_json else nullcontext()
+    cascade = screening.cascade
+    if lowered is None or cascade is None:
+        with progress:
+            result = runner.run(pipeline, run_id=run_id, resume=resume, force=force)
+    else:
+        selected = _checked_run_id(run_id if run_id is not None else f"run-{uuid.uuid4().hex}")
+        path = report_path(runner.workspace, selected)
+        source = library.expanduser()
+        config_digest = sha256_file(config_path.expanduser())
+        library_digest = sha256_file(source) if source.is_file() else None
+        if resume and path.is_file():
+            previous = json.loads(path.read_bytes())
+            if (
+                not isinstance(previous, dict)
+                or previous.get("config_sha256") != config_digest
+                or previous.get("library_sha256") != library_digest
+            ):
+                raise PipelineError(
+                    "cascade or library changed since this run", code="CASCADE_INPUT_CHANGED"
+                )
+
+        def record(state: RunState) -> tuple[FunnelReport, dict[str, str]]:
+            summary = build_funnel(lowered, cascade, state, runner.store)
+            report = execution_report(
+                cascade,
+                lowered,
+                state,
+                summary,
+                runner.store,
+                config_sha256=config_digest,
+                library_sha256=library_digest,
+            )
+            return summary, publish_report(runner.workspace, report)
+
+        try:
+            with progress:
+                result = runner.run(pipeline, run_id=selected, resume=resume, force=force)
+        except MolCatError as error:
+            # The executor persists FAILED before raising. Preserve the original
+            # error even if the failure itself made the workspace unreadable.
+            try:
+                failed = runner.load_run(selected)
+                if (
+                    failed.status is RunStatus.FAILED
+                    and failed.revision_id == compiled.revision_id
+                    and failed.error == error.to_info()
+                ):
+                    _, references = record(failed)
+                    error.context.update(references)
+            except (OSError, ValueError, MolCatError, RuntimeError, KeyError) as report_error:
+                error.context["report_error"] = str(report_error)
+            raise
+        funnel, report_fields = record(result)
+
     if as_json:
         payload = result.model_dump(mode="json")
         payload["config_kind"] = screening.kind
+        payload.update(report_fields)
         if funnel is not None:
             payload["funnel"] = funnel.as_dict()
         _json_dump(payload, sys.stdout)
@@ -2200,6 +2268,7 @@ def _screen(
         print(funnel.render())
         print()
         print(f"Run {result.run_id}: {result.status.value}")
+        print(f"Module execution report: {report_fields['module_execution_report']}")
         print(f"Export the shortlist with: molcat export {result.run_id}")
     else:
         _print_run_state(result)
@@ -2414,6 +2483,54 @@ def _runner_for_existing_run(
     if verify_checkpoints:
         _verify_compiled_checkpoints(runner, state, compiled.stages)
     return runner, state
+
+
+def verify_cascade_execution(
+    *,
+    workspace: Path,
+    run_id: str,
+    config_path: Path,
+    library: Path,
+    id_column: str,
+    working_dir: Path,
+) -> tuple[LocalRunner, dict[str, Any]]:
+    """Rebuild evidence for a file-based cascade using the verified native checkpoints.
+
+    The verifier uses the caller's expected input and ID column. The recorded
+    spelling of the library path only matters for reproducing the revision.
+    """
+    runner, state = _runner_for_existing_run(workspace, run_id)
+    if state.status is not RunStatus.SUCCEEDED:
+        raise ValueError("the cascade did not complete successfully")
+    saved = report_path(runner.workspace, run_id).read_bytes()
+    report = json.loads(saved)
+    if not isinstance(report, dict) or not isinstance(report.get("library"), str):
+        raise ValueError("invalid module execution report")
+    recorded = Path(report["library"])
+    if (working_dir / recorded).resolve(strict=True) != library.resolve(strict=True):
+        raise ValueError("unexpected cascade library path")
+    screening = load_screening_config(config_path)
+    if screening.cascade is None:
+        raise ValueError("expected a native cascade")
+    pipeline, lowered = _prepare_screen(
+        screening,
+        recorded,
+        runner.plugins,
+        molecule_format="auto",
+        reader={"id_column": id_column},
+    )
+    if lowered is None or runner.compile(pipeline).revision_id != state.revision_id:
+        raise ValueError("cascade does not match the saved revision")
+    expected = execution_report(
+        screening.cascade, lowered, state,
+        build_funnel(lowered, screening.cascade, state, runner.store),
+        runner.store,
+        config_sha256=sha256_file(config_path),
+        library_sha256=sha256_file(library),
+    )
+    if saved != canonical_json_bytes(expected) + b"\n":
+        raise ValueError("module execution report differs from the verified run or inputs")
+    return runner, expected
 
 
 def _verify_compiled_checkpoints(
@@ -3023,12 +3140,15 @@ def _dispatch_canonical(arguments: argparse.Namespace) -> int:
             port=arguments.port,
         )
     if arguments.command == "validate":
-        return _validate(arguments.config, as_json=arguments.json_output)
+        return _validate(
+            arguments.config, as_json=arguments.json_output, allow_copyleft=arguments.allow_copyleft
+        )
     if arguments.command == "init-cascade":
         return _init_cascade(
             preset=arguments.preset,
             overrides=arguments.overrides,
             enable_items=arguments.enable_items,
+            allow_copyleft=arguments.allow_copyleft,
             disable_items=arguments.disable_items,
             no_docking=arguments.no_docking,
             no_redock=arguments.no_redock,
@@ -3242,4 +3362,4 @@ def app(argv: Sequence[str] | None = None) -> int:
     return main(argv)
 
 
-__all__ = ["app", "build_parser", "main"]
+__all__ = ["app", "build_parser", "main", "verify_cascade_execution"]

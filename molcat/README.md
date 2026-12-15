@@ -13,3 +13,29 @@
 - **Install**: `pip install -e ./molcat`
 
 `molcat audit-scores ROWS --json` reads a local JSON array of existing scores with unique `candidate_id` values and emits the native report on stdout. No backend jobs are launched.
+
+## Native cascade and execution evidence
+
+Use an external working directory for a run. The same version 2 JSON works with both the standalone CLI and the MolDarwin runner.
+
+```bash
+molcat init-cascade --preset balanced --no-docking --output cascade.json --json
+molcat validate cascade.json --json
+molcat screen --config cascade.json --library library.csv --id-column id \
+  --workspace workspace --run-id review --json
+molcat export review --workspace workspace --output shortlist.smi --json
+```
+
+Add repeatable `--enable` options during generation. For example, `--enable reference_similarity --set reference_similarity.reference_path=references.csv` inserts an annotation stage. The names can be active criterion IDs, catalogue criteria, option IDs, aliases or unambiguous versioned plugin references. Use the criterion ID or option ID for overrides. Each request is required and appears once in `intent_enabled`. Unsatisfied dependencies, invalid settings and conflicting requests stop generation. Optional omissions and explicit removals appear in `unavailable_optional_backends` and `intent_disabled`. Check the actual stages as well as the preflight diagnostics. Each invocation needs independent permission for copyleft backends.
+
+For a bounded receipt, install the sibling `md-harness` package and run the following command using a fresh run ID. The source entry point `molcat/runner.py` invokes the same implementation.
+
+```bash
+python -m molcat.runner --spec cascade.json --library library.csv \
+  --workspace workspace --run-id review-adapter --extra-arg=--id-column=id \
+  --export-output adapter-shortlist.smi --json
+```
+
+A completed cascade writes `reports/<run_id>/module_execution_report.json` in the workspace. Screen JSON includes the absolute path and SHA-256 digest. The runner checks the report against the CLI result and includes a hashed reference in the receipt. Keep the workspace for independent verification.
+
+The report lists each stage, its effective settings, output reference, row counts and runtime status. Read the separate threshold stage for a gated prediction and the tier decision for parallel criteria. A cache hit has status `CACHED`. Unknown counts stay null. Failed executions retain the reported error and pending stages when durable state is available. Configuration validation and dry runs cannot provide execution evidence. A routing trace alone covers scoring only.
