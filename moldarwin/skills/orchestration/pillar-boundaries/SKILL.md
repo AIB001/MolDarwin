@@ -21,7 +21,7 @@ Always validate artifacts and commit bi-temporal provenance (`--ledger-dir`) whe
 
 - `md-bridge origin-to-cat --ledger-dir L`: converts a MolOrigin bundle into a deterministic MolCat input manifest, commits `literature` evidence, and soft-retires obsolete structures.
 - `md-bridge cat-to-prism --route-uncertainty --ledger-dir L`: hard fail-closed preflight rejecting flat 2D (`z`-spread `< 1e-4` Å) and zero-explicit-H SDFs while splitting candidates via 3-Zone statistical uncertainty (`accept_high_conf`, `escalate_high_fidelity`, `reject_cheap`).
-- Use `md-bridge prism-to-cat --summary prism_summary.json --output feedback.json --ledger-dir L` to preserve qualified MD/FEP evidence and diagnostics. MM/PBSA, PMF and REST2 reports remain diagnostic. Return `feedback.json` to the Lead for review and dispatch. For generation runs, accept only hydrogenated `molecules_h/` outputs.
+- Use `md-bridge prism-to-cat --summary prism_summary.json --output feedback.json --ledger-dir L` to preserve qualified MD/FEP evidence and diagnostics. Keep MM/PBSA scores, PMF profiles and REST2 sampling diagnostics distinct from binding verdicts. Return `feedback.json` to the Lead for review and dispatch. For generation runs, accept only hydrogenated `molecules_h/` outputs.
 - `md-bridge cat-to-origin --ledger-dir L`: packages MolCat shortlists with SHA-256 digests for `molorigin source-sdf` make-vs-buy review.
 - `md-bridge run-campaign`: rechecks supplied candidates against the current feedback and verifies the deliverable. Check `round2_retriage` before reporting results. A fresh MolCat execution needs its own run and module report.
 
@@ -35,7 +35,8 @@ Always validate artifacts and commit bi-temporal provenance (`--ledger-dir`) whe
 
 Ask the PRISM specialist to inspect `prism-runner capabilities --task TASK --json`. State the question, expected evidence and budget. Check equilibration in the selected driver. Request short MD (`pose-check`) first if stability is uncertain. Avoid duplicating relaxation already performed by a method.
 
-- Use `endpoint-score` for a low-cost single-frame MM/PBSA diagnostic or `ensemble-score` for a short trajectory with comparable frame selection.
+- For a medium-cost pass after docking, use MM/PBSA. Choose `endpoint-score` for one equilibrated frame or `ensemble-score` for a short trajectory. Require comparable protocols. Use the resulting shortlist order to allocate more expensive follow-up work.
 - Use `relative-affinity` for a mapped FEP pair. Preserve the reference and edge direction. Use `lambda-exchange` when exchange between compatible lambda windows is required.
+- When relative FEP mapping is in doubt, ask PRISM for `affinity-alternative` with the actual mapping, path, reference and sampling conditions. A reliable mapping favors FEP. If mapping is unreliable, matched paths and comparable reference states allow PMF. Pause for review when these conditions are unresolved.
 - Use `path-profile` for a PMF along a justified coordinate. Review window coverage and overlap. Use `enhanced-sampling` for REST2 conformational exploration and inspect replica mixing.
 - A stable pose supports pose retention only. Endpoint scores, relative energy estimates, profiles and sampling diagnostics answer different questions. Preserve the method and its limits.

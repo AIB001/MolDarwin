@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+from md_harness.mmpbsa import order_survivors
 from md_harness.physics_feedback import candidate_feedback, evidence_item
 from md_harness.verifier.critic import audit_deliverable_evidence
 
@@ -509,10 +510,13 @@ def run_dmta_campaign(
 
     # Stable review ordering only, after applying every veto. Scores stay unchanged.
     survivors.sort(key=lambda s: s["parent_id"] not in priority_ids)
+    scores = (dmta_feedback or {}).get("mmpbsa_scores", [])
+    scored_ids = order_survivors(survivors, priority_ids, scores)
     survivor_ids = [s["parent_id"] for s in survivors]
     campaign["dmta_feedback"] = dmta_feedback
     campaign["round2_retriage"] = {
         "molcat_cascade_executed": False,
+        **({"mmpbsa_scored_ids": scored_ids} if scores else {}),
         "priority_review_ids": [pid for pid in survivor_ids if pid in priority_ids],
         "soft_router_override_ids": [
             pid for pid in survivor_ids if pid in reject_cheap_ids and pid in router_overrides

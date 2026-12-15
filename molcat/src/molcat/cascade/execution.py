@@ -81,6 +81,7 @@ def execution_report(
     stages = []
     exclusion_results: dict[str, Any] = {}
     priority_results: dict[str, Any] = {}
+    mmpbsa_results: dict[str, Any] = {}
     for saved in state.stages:
         origin = origins[saved.stage_id]
         step = counts[saved.stage_id]
@@ -97,6 +98,8 @@ def execution_report(
                 exclusion_results[saved.stage_id] = response.get("parent_exclusions")
             if isinstance(response, dict) and effective.get("priority_parent_ids"):
                 priority_results[saved.stage_id] = response.get("priority_selection")
+            if isinstance(response, dict) and effective.get("mmpbsa_scores"):
+                mmpbsa_results[saved.stage_id] = response.get("mmpbsa_selection")
             if origin.role == "ingest":
                 digest = response.get("source_blob_sha256") if isinstance(response, dict) else None
                 if digest is not None and digest != library_sha256:
@@ -130,6 +133,7 @@ def execution_report(
         ),
         **({"parent_exclusions": exclusion_results} if exclusion_results else {}),
         **({"priority_selection": priority_results} if priority_results else {}),
+        **({"mmpbsa_selection": mmpbsa_results} if mmpbsa_results else {}),
         "stages": stages,
         "skipped": _skipped(cascade),
         "funnel": funnel.as_dict(),

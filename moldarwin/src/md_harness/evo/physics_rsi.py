@@ -52,6 +52,7 @@ from md_harness.evo.wiki import (
 )
 from md_harness.host.profiles import find_repo_root
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+from md_harness.mmpbsa import score_input
 from md_harness.physics_feedback import (
     FEP_HYSTERESIS_LIMIT_KCAL_MOL as FEP_HYSTERESIS_MAX_KCAL_MOL,
 )
@@ -364,6 +365,8 @@ def _record_prism_value(
         diagnostic_only = True
     verified = is_measured_here and provenance_ok and not diagnostic_only
     observation = evidence_item(canon, num, source, meta, verified)
+    if not provenance_ok or acc["control_gate_failed"]:
+        observation.pop("mmpbsa_score_input", None)
     acc["observations"].append(observation)
     if diagnostic_only or not is_measured_here:
         # Diagnostics describe this run. They must not poison an independent valid repeat.
@@ -579,6 +582,7 @@ def _ingest_prism_payload(
     accumulators: dict[tuple[str, str], dict[str, Any]],
     *,
     require_artifact_sha: bool = False,
+    summary_sha256: str | None = None,
     control_failed_override: bool = False,
 ) -> None:
     from md_harness.bridges.prism_to_cat import _evaluate_convergence_gate
@@ -588,7 +592,7 @@ def _ingest_prism_payload(
         raise ValueError(f"Unsuccessful PRISM handoff for {campaign_id}")
     if payload.get("schema") == "md-prism-summary/1" and "results" in payload and payload.get("records") != payload["results"]:
         raise ValueError("Conflicting PRISM result aliases")
-    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    digest = summary_sha256 or hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     report_source = f"prism:{digest[:12]}"
     inherited = dict(payload)
     if isinstance(payload.get("metadata"), Mapping):
@@ -664,6 +668,10 @@ def _ingest_prism_payload(
                 if row.get("producer_tools"):
                     _add_producer_tool(acc, row["producer_tools"])
                 row_meta = dict(row.get("metadata") or {}) if isinstance(row.get("metadata"), Mapping) else {}
+                row_meta.pop("mmpbsa_score_input", None)
+                score = score_input(row, inherited, gate["warnings"], digest)
+                if score is not None:
+                    row_meta["mmpbsa_score_input"] = score
                 row_meta.update(
                     observation_source=report_source, row_index=idx,
                     convergence_warnings=gate["warnings"], kinetic_trap_risk=gate["kinetic_trap"],
@@ -961,6 +969,7 @@ def collect_physics_feedback_bundle(
             campaign_ids.append(cid)
 
     campaign_priorities: dict[str, set[str]] = {}
+    campaign_survivors: dict[str, set[str]] = {}
     seen_campaigns: dict[str, Path] = {}
 
     def blocked_reviews(ledger: WorkspaceLedger, only: str | None = None) -> bool:
@@ -1023,7 +1032,8 @@ def collect_physics_feedback_bundle(
                 ingested_ledgers.add(ledger_dir)
             _ingest_campaign_stages(stages, cid, ledger_dir, accumulators, ctrl_failed)
             if isinstance(report.get("survivor_ids"), list):
-                eligible = set(report["survivor_ids"])
+                campaign_survivors[cid] = set(report["survivor_ids"])
+                eligible = campaign_survivors[cid].copy()
                 review = report.get("round2_retriage") or {}
                 if "priority_review_ids" in review:
                     eligible.intersection_update(review["priority_review_ids"])
@@ -1084,7 +1094,8 @@ def collect_physics_feedback_bundle(
         hp = Path(raw_hp).expanduser().resolve()
         if not hp.is_file():
             raise FileNotFoundError(f"Missing physics handoff: {hp}")
-        payload = json.loads(hp.read_text(encoding="utf-8"))
+        raw_json = hp.read_bytes()
+        payload = json.loads(raw_json)
         if not isinstance(payload, Mapping):
             raise ValueError(f"Invalid physics handoff: {hp}")
         if payload.get("schema") == "md-dmta-campaign/1":
@@ -1100,7 +1111,7 @@ def collect_physics_feedback_bundle(
         ):
             _ingest_cat_to_prism_payload(payload, cid, accumulators)
         else:
-            _ingest_prism_payload(payload, cid, accumulators)
+            _ingest_prism_payload(payload, cid, accumulators, summary_sha256=hashlib.sha256(raw_json).hexdigest())
 
     prism_candidates: list[dict[str, Any]] = []
     admitted_candidates: list[dict[str, Any]] = []
@@ -1111,6 +1122,7 @@ def collect_physics_feedback_bundle(
         rec = _finalize_candidate_record(accumulators[key])
         cid, pid = key
         if cid in campaign_priorities:
+            rec["campaign_survivor"] = pid in campaign_survivors[cid]
             rec["campaign_review_eligible"] = pid in campaign_priorities[cid]
         if not rec["has_prism_observation"]:
             upstream_only_candidates.append(rec)
@@ -2588,7 +2600,9 @@ def _campaign_feedback(campaign_id: str, candidates: Sequence[Mapping[str, Any]]
             # Keep the original L0 observation, but carry the later veto into both consumers.
             row = {**row, "direction": "review", "codes": [*row["codes"], "CAMPAIGN_REVIEW_REQUIRED"]}
         decisions.append(row)
-    fields = feedback_fields(decisions)
+    fields = feedback_fields(
+        decisions, survivors={c["candidate_id"] for c in candidates if c.get("campaign_survivor", True)}
+    )
     events = [row for row in decisions if row["direction"] == "negative"]
     codes = {code for row in events for code in row["codes"]}
     strains = [

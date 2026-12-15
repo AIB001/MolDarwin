@@ -132,7 +132,15 @@ def test_pmf_reports_span_and_adjacent_window_overlap(tmp_path: Path, profile: s
     _write(directory / "umbrella" / "pmf.xvg", profile)
     result = extract_method_readout("pmf", directory)
     assert result["metrics"] == pytest.approx(
-        {"pmf_span_kcal_mol": 4.0, "pmf_windows": 2, "pmf_bins": 3, "pmf_min_overlap": 0.25}
+        {
+            "pmf_span_kcal_mol": 4.0,
+            "pmf_windows": 2,
+            "pmf_bins": 3,
+            "pmf_min_overlap": 0.25,
+            "pmf_reference_bins": 1,
+            "pmf_well_depth_kcal_mol": 4.0,
+            "pmf_barrier_kcal_mol": 4.0,
+        }
     )
 
 

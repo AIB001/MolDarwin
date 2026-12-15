@@ -38,7 +38,7 @@ Use `molorigin-runner probe --output-dir PROBE_DIR` for local checks. The runner
 Run `molorigin review-feedback BUNDLE --prism-feedback REPORT --shortlist SHORTLIST.tsv --output QUEUE.json` offline. Supply `md-dmta-feedback/1` directly or as the top-level `dmta_feedback` in a `md-bridge-prism-to-cat/1`, `md-dmta-campaign/1` or `md-multilevel-physics-rsi/1` report. A multi-campaign report with null feedback requires one campaign's dedicated output.
 
 - Use the MolCat shortlist's `parent_id` and `source_id` columns when registered IDs differ from original candidate IDs. Omit `--shortlist` only for exact ID matches. Resolve unmatched or ambiguous links before attributing any evidence.
-- For a positive simulation signal, inspect conflicting assays, excluded papers and censored readouts. For a negative signal, revisit reported support, ligand identity, target-specific experimental templates and control suitability. Review inconsistent or diagnostic signals separately.
+- For a positive simulation signal, inspect conflicting assays, excluded papers and censored readouts. For a negative signal, revisit reported support, ligand identity, target-specific experimental templates and control suitability. Review inconsistent or diagnostic signals separately. Treat `MMPBSA_SCORE_ONLY` as triage information. Preserve PMF pathway and reference-state context during review.
 - Follow each queued action using the original measurement and publication references. Record further curation in a new file. Preserve the original bundle. A simulation signal changes review priority only.
 
 ## 5. Handoff and receipt

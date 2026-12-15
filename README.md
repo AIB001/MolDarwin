@@ -21,6 +21,20 @@ For a 30-second collaborator orientation and verification commands, see [`START_
 
 ---
 
+## Intermediate ranking and method choice
+
+For a medium-cost comparison after docking, request matched PRISM MM/PBSA estimates. Use a single equilibrated frame or a short trajectory. The following commands replay existing comparable calculations in one workspace.
+
+```bash
+prism-runner readout --mmpbsa-dir A=DIR1 --mmpbsa-dir B=DIR2 --mmpbsa-protocol LABEL --output-dir OUT
+md-bridge prism-to-cat --summary OUT/prism_summary.json --ledger-dir L --output feedback.json
+molcat init-cascade --prism-feedback feedback.json --output next.json --json
+```
+
+Use registered parent IDs in place of A and B. Share a protocol label only for matching receptors, settings and sampling. The bridge takes the median of distinct PB reports per parent and withholds scores across incompatible protocols. Lower scores rank first among scored slots of equal priority. Existing exclusions, unscored slots and scaffold caps stay in force. Check `mmpbsa_selection` after executing the next cascade. These scores confer no binding verdict or tool reward.
+
+Use `prism-runner capabilities --task affinity-alternative --json` for the decision criteria. Supply the actual mapping, path and reference conditions to select FEP, PMF or review. PMF can address a comparison with unreliable alchemical mapping if defensible physical paths and reference states are available. The readout separates well depth and barrier height. Neither alone is a relative binding free energy.
+
 ## Multi-Level Physics-Grounded RSI (`L0 -> L3`)
 
 Run `md-harness capabilities --json` on the target installation. The Lead queries the three installed inventories independently. Use `--role prism` to restrict the query. A successful response describes registration. Check each specialist's prerequisites and actual execution evidence separately.
@@ -35,7 +49,7 @@ molorigin review-feedback BUNDLE --prism-feedback physics/dmta_feedback.json --s
 
 For multiple campaigns, select the appropriate file from the index in `physics/dmta_feedback.json`. Use a separate run ID to execute a validated new cascade. A review queue leaves the source dossier unchanged.
 
-1. L0 retains individual observations, checks provenance and quality, and separates supportive, adverse and unresolved evidence. A failed control, an inconclusive run or inconsistent repeats cannot earn a positive decision. MM/PBSA, PMF and REST2 currently supply diagnostic evidence.
+1. L0 retains individual observations, checks provenance and quality, and separates supportive, adverse and unresolved evidence. A failed control, an inconclusive run or inconsistent repeats cannot earn a positive decision. MM/PBSA contributes intermediate scores, PMF provides path-specific evidence and REST2 provides sampling diagnostics.
 2. L1 proposes reusable findings and playbook changes from recurring evidence. Persistence requires an explicit request.
 3. L2 exports tool rewards and checks whether available score pairs support router calibration. Review the calibration before using it with `md-bridge cat-to-prism --route-uncertainty --router-calibration`.
 4. L3 evaluates proposed verifier changes against regression anchors. Review the resulting graph before adoption.

@@ -45,13 +45,22 @@ def _simulations(drivers: dict, options: dict) -> dict[str, dict]:
         },
         "mmpbsa": {
             "requires": ["gmx_MMPBSA or ParmEd and AmberTools MMPBSA.py with --gmx2amber"],
+            "cost_tier": "intermediate",
+            "score_role": "triage",
+            "ranking": "The bridge ranks the MolCat shortlist within a matched receptor, parameter and sampling protocol.",
+            "protocol_option": "--mmpbsa-protocol",
             "native_environment": {"PRISM_MMPBSA_PROCS": "MPI ranks capped at 8, serial fallback without MPI tools."},
             "python_options": {
                 "entry": "prism.mmpbsa.MMPBSAGenerator.generate_input",
                 "max_frames": 100,
                 "keep_files": 0,
             },
-            "artifacts": ["FINAL_RESULTS_MMPBSA.dat", "PB DELTA TOTAL in kcal/mol", "sampling mode and frame count"],
+            "artifacts": [
+                "FINAL_RESULTS_MMPBSA.dat",
+                "PB DELTA TOTAL in kcal/mol",
+                "sampling mode and frame count",
+                "source hashes and protocol identity for cross-summary comparisons",
+            ],
         },
         "pmf": {
             "requires": ["A justified pulling coordinate and window coverage", "gmx wham"],
@@ -59,6 +68,7 @@ def _simulations(drivers: dict, options: dict) -> dict[str, dict]:
                 "umbrella/pmf.xvg",
                 "umbrella/histo.xvg",
                 "coordinate definition and adjacent window overlap",
+                "profile span, tail-relative well depth and barrier when available",
             ],
         },
         "rest2": {
@@ -79,6 +89,7 @@ def _simulations(drivers: dict, options: dict) -> dict[str, dict]:
                 options=["--" + key.replace("_", "-") for key in options[name]],
                 evidence="diagnostic_only",
             )
+    methods["mmpbsa"]["options"].append("--mmpbsa-protocol")
     return methods
 
 
@@ -222,7 +233,74 @@ def _mcp_inventory() -> dict:
     }
 
 
-def build_catalog(drivers: dict, options: dict, task: str | None = None) -> dict[str, Any]:
+def _affinity_selection(tasks: dict, conditions: dict) -> dict[str, Any]:
+    """Choose a planning route from supplied constraints without accepting any measurement."""
+    relative = "relative-affinity"
+    question = conditions.get("question", relative)
+    mapping = conditions.get("mapping", "unknown")
+    sampling = conditions.get("sampling_quality", "planned")
+    path = conditions.get("path_defined", False)
+    reference = conditions.get("reference_defined", False)
+    if question not in (relative, "path-profile") or mapping not in ("reliable", "unreliable", "unknown"):
+        raise ValueError("Invalid affinity question or mapping")
+    if sampling not in ("planned", "adequate", "insufficient", "unknown"):
+        raise ValueError("Invalid sampling quality")
+    if type(path) is not bool or type(reference) is not bool:
+        raise ValueError("Path and reference conditions must be boolean")
+    guide = tasks["affinity-alternative"]
+    route = None
+    if sampling in ("unknown", "insufficient"):
+        reason = "Resolve sampling gaps or uncertainty before using these results."
+    elif question == "path-profile":
+        if path:
+            route = question
+            reason = "A justified coordinate supports a path profile without an affinity claim."
+        else:
+            reason = "Define and justify the reaction coordinate before choosing umbrella windows."
+    elif mapping == "reliable":
+        route = relative
+        reason = "An ordered pair with a reliable mapping supports relative FEP."
+    elif mapping == "unknown":
+        reason = "Assess whether the ordered pair admits a reliable mapping."
+    elif path and reference:
+        route = "affinity-alternative"
+        reason = "Mapping is unreliable and matched paths and reference states support a PMF comparison."
+    else:
+        reason = "PMF for affinity requires a defensible coordinate and comparable bound and unbound reference states."
+
+    if route:
+        choice = tasks[route].copy()
+        choice["decision"] = choice["method"]
+    else:
+        choice = {
+            "schema": guide["schema"],
+            "decision": "review",
+            "method": None,
+            "interface": "review",
+            "runner": None,
+            "entry": None,
+            "args": [],
+            "scenario": tasks[question]["scenario"],
+            "requires": [reason],
+            "evidence": [],
+            "limitations": "No method selected.",
+        }
+    choice.update(
+        task=guide["task"],
+        reason=reason,
+        decision_rules=guide["decision_rules"],
+        conditions={
+            "question": question,
+            "mapping": mapping,
+            "path_defined": path,
+            "reference_defined": reference,
+            "sampling_quality": sampling,
+        },
+    )
+    return choice
+
+
+def build_catalog(drivers: dict, options: dict, task: str | None = None, **conditions: Any) -> dict[str, Any]:
     """Return all interfaces or one task choice. Never probe a machine or launch an engine."""
     methods = _simulations(drivers, options)
     native = _native_interfaces()
@@ -261,6 +339,8 @@ def build_catalog(drivers: dict, options: dict, task: str | None = None) -> dict
         }
         if simulation:
             tasks[name].update(readout=spec["readout"], execution="Build only by default. Add --execute-driver to run.")
+        if method == "mmpbsa":
+            tasks[name].update({k: spec[k] for k in ("cost_tier", "score_role", "protocol_option", "ranking")})
 
     route(
         "pose-check",
@@ -273,7 +353,7 @@ def build_catalog(drivers: dict, options: dict, task: str | None = None) -> dict
     route(
         "endpoint-score",
         "mmpbsa",
-        "Compare endpoint energies under one consistent protocol.",
+        "Use endpoint energies for intermediate ranking within one comparable protocol.",
         "The default is one equilibrated frame. Use --mmpbsa-traj NS for an internal trajectory. Report sampling limits.",
     )
     route(
@@ -311,6 +391,33 @@ def build_catalog(drivers: dict, options: dict, task: str | None = None) -> dict
         "pmf",
         "Estimate a profile along a specified coordinate.",
         "The profile depends on the path and sampling. A barrier alone does not determine affinity.",
+    )
+    route(
+        "affinity-alternative",
+        "pmf",
+        "Consider PMF when relative FEP lacks a reliable mapping and comparable physical paths are available.",
+        "The runner reports a diagnostic profile. A PMF span or barrier cannot be used as an FEP delta-delta G.",
+        requires=("Consistent bound and unbound reference states for each ligand",),
+        evidence=(
+            "Window equilibration, overlap, repeat sampling and uncertainty",
+            "Comparable state integration, restraint and standard-state corrections before any affinity comparison",
+        ),
+    )
+    tasks["affinity-alternative"].update(
+        decision="guidance",
+        condition_options={
+            "--question": ["relative-affinity", "path-profile"],
+            "--mapping": ["reliable", "unreliable", "unknown"],
+            "--path-defined": "A justified coordinate is available.",
+            "--reference-defined": "The bound and unbound reference states are defined.",
+            "--sampling-quality": ["planned", "adequate", "insufficient", "unknown"],
+        },
+        decision_rules=[
+            "For a relative affinity question with a reliable mapping use FEP.",
+            "For unreliable mapping require both a justified path and reference states before considering PMF.",
+            "A path profile alone needs a justified path and carries no affinity claim.",
+            "Review unknown mappings for relative affinity and any insufficient or unknown sampling quality.",
+        ],
     )
     route(
         "enhanced-sampling",
@@ -394,6 +501,16 @@ def build_catalog(drivers: dict, options: dict, task: str | None = None) -> dict
         "The backend can skip an unavailable plugin. Verify bias activation.",
     )
 
+    if conditions:
+        if task != "affinity-alternative" or set(conditions) - {
+            "question",
+            "mapping",
+            "path_defined",
+            "reference_defined",
+            "sampling_quality",
+        }:
+            raise ValueError("Conditional selection requires --task affinity-alternative and supported conditions")
+        return _affinity_selection(tasks, conditions)
     if task is not None:
         if task not in tasks:
             raise ValueError(f"Unknown PRISM task {task!r}. Choose from {', '.join(tasks)}")

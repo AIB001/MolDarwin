@@ -10,6 +10,7 @@ from typing import Any
 
 from md_harness.ledger.models import MeasurementRecord
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+from md_harness.mmpbsa import score_input
 from md_harness.physics_feedback import (
     FEP_HYSTERESIS_LIMIT_KCAL_MOL,
     KINETIC_TRAP_CONTACT_OCCUPANCY,
@@ -713,9 +714,12 @@ def extract_prism_measurements(summary_path: str | Path) -> dict[str, Any]:
             if row.get(sk) is not None and str(row[sk]).strip():
                 row_scope[sk] = str(row[sk]).strip()
 
-        row_gates[idx] = _evaluate_convergence_gate(
-            row, {**data, **top_meta} if isinstance(data, Mapping) else top_meta
-        )
+        inherited = {**data, **top_meta} if isinstance(data, Mapping) else top_meta
+        row_gates[idx] = _evaluate_convergence_gate(row, inherited)
+        row_base_meta.pop("mmpbsa_score_input", None)
+        score = score_input(row, inherited, row_gates[idx]["warnings"], file_hash)
+        if score is not None:
+            row_base_meta["mmpbsa_score_input"] = score
         if "control_gate_passed=false" in row_gates[idx]["warnings"]:
             row_base_meta["control_gate_passed"] = False
 

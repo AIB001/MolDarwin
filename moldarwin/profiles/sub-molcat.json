@@ -30,7 +30,7 @@
   },
   "invariants": [
     "Check molcat capabilities --json and molcat doctor --json. Fail closed on missing dependencies, unauthorized licenses or missing required evidence.",
-    "Use single-campaign feedback. Exclusions take precedence and positive feedback only breaks shortlist ties among surviving parents.",
+    "Apply exclusions before shortlist priorities. Use comparable MM/PBSA scores within a priority tier and preserve unscored slots and scaffold caps.",
     "Run md-gpu plan --workload docking --json before GPU docking.",
     "Never invent or pass flat 2D SMILES coordinates as 3D poses; export validated md_system_input/v1 handoffs.",
     "Report docking and ADMET outputs as predicted_model evidence with full content-addressed provenance.",

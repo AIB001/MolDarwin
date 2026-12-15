@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from molcat.config.mmpbsa import parse_mmpbsa_scores
 from molcat.errors import ConfigError
 
 FEEDBACK_REPORT_SCHEMAS = (
@@ -34,9 +35,12 @@ def _invalid(message: str) -> ConfigError:
     return ConfigError(message, code="INTENT_PRISM_FEEDBACK_INVALID")
 
 
-def _read(source: Mapping[str, Any] | str | Path) -> tuple[Mapping[str, Any], set[str] | None]:
+def _read(
+    source: Mapping[str, Any] | str | Path,
+) -> tuple[Mapping[str, Any], set[str] | None, set[str] | None]:
     raw: Any = source
     campaign_priority: set[str] | None = None
+    survivors: set[str] | None = None
     if isinstance(source, (str, Path)):
         try:
             raw = json.loads(Path(source).expanduser().read_text(encoding="utf-8"))
@@ -55,7 +59,7 @@ def _read(source: Mapping[str, Any] | str | Path) -> tuple[Mapping[str, Any], se
         if schema == "md-dmta-campaign/1":
             # A positive observation may have failed a later campaign veto.
             if "survivor_ids" in raw:
-                campaign_priority = set(_strings(raw, "survivor_ids"))
+                survivors = campaign_priority = set(_strings(raw, "survivor_ids"))
             review = raw.get("round2_retriage")
             if isinstance(review, Mapping) and "priority_review_ids" in review:
                 reviewed = set(_strings(review, "priority_review_ids"))
@@ -70,7 +74,7 @@ def _read(source: Mapping[str, Any] | str | Path) -> tuple[Mapping[str, Any], se
         or not isinstance(raw.get("molcat_veto_gates"), Mapping)
     ):
         raise _invalid("expected md-dmta-feedback/1 with molcat_veto_gates")
-    return raw, campaign_priority
+    return raw, campaign_priority, survivors
 
 
 def _strings(data: Mapping[str, Any], key: str) -> list[str]:
@@ -132,6 +136,45 @@ def _positive_ids(
     return sorted(requested - blocked)
 
 
+def _mmpbsa_scores(
+    feedback: Mapping[str, Any],
+    excluded: list[str],
+    survivors: set[str] | None,
+    skipped: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    raw = feedback.get("mmpbsa_scores", [])
+    if not isinstance(raw, list) or not all(isinstance(row, Mapping) for row in raw):
+        raise _invalid("mmpbsa_scores must be an array of score records")
+    try:
+        rows = parse_mmpbsa_scores(raw)
+    except ValueError as exc:
+        raise _invalid(f"invalid mmpbsa_scores: {exc}") from exc
+    blocked = set(excluded)
+    if rows:
+        candidates = feedback.get("candidate_feedback", [])
+        if not isinstance(candidates, list) or not all(isinstance(r, Mapping) for r in candidates):
+            raise _invalid("candidate_feedback must be a list of candidate records")
+        blocked.update(
+            r["parent_id"]
+            for r in candidates
+            if r.get("direction") == "negative" and isinstance(r.get("parent_id"), str)
+        )
+    withheld = {
+        row.parent_id
+        for row in rows
+        if row.parent_id in blocked or (survivors is not None and row.parent_id not in survivors)
+    }
+    if withheld:
+        skipped.append(
+            {
+                "target": "mmpbsa_scores",
+                "reason": "excluded by veto or campaign review",
+                "parent_ids": sorted(withheld),
+            }
+        )
+    return [row.model_dump(mode="json") for row in rows if row.parent_id not in withheld]
+
+
 def apply_prism_feedback(
     source: Mapping[str, Any] | str | Path,
     tiers: Sequence[dict[str, Any]],
@@ -143,7 +186,7 @@ def apply_prism_feedback(
     Bridge expressions are data, not general-purpose configuration commands.
     Only the explicitly supported fields may alter a cascade.
     """
-    feedback, campaign_priority = _read(source)
+    feedback, campaign_priority, survivors = _read(source)
     veto = feedback["molcat_veto_gates"]
     count = feedback.get("falsified_count", 0)
     if type(count) is not int or count < 0:
@@ -153,6 +196,7 @@ def apply_prism_feedback(
     applied: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     positives = _positive_ids(feedback, parents, skipped)
+    scores = _mmpbsa_scores(feedback, parents, survivors, skipped)
     if campaign_priority is not None and (withheld := set(positives) - campaign_priority):
         skipped.append(
             {
@@ -259,7 +303,7 @@ def apply_prism_feedback(
         else:
             skip(expression, "unsupported PRISM override")
 
-    if positives or caps or (count and not expressions):
+    if positives or scores or caps or (count and not expressions):
         step = next(
             (s for s in finalize["steps"] if s["id"] == "shortlist_select" and s["enabled"]),
             None,
@@ -267,6 +311,8 @@ def apply_prism_feedback(
         if step is None:
             skip("finalize.shortlist_select", "shortlist selection is inactive")
         else:
+            if scores:
+                set_value("finalize.shortlist_select", "mmpbsa_scores", step["settings"], scores)
             if positives:
                 set_value(
                     "finalize.shortlist_select",
@@ -334,6 +380,7 @@ def apply_prism_feedback(
         "falsified_count": count,
         "excluded_parent_ids": parents,
         "positive_parent_ids": positives,
+        **({"mmpbsa_scores": scores} if "mmpbsa_scores" in feedback else {}),
         "retired_protonation_state_ids": retired,
         "retired_pose_clusters": _strings(veto, "retired_pose_clusters"),
         "validated_survivor_ids": _strings(feedback, "validated_survivor_ids"),

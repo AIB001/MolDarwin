@@ -6,6 +6,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from md_harness.mmpbsa import score_feedback, verified_score
 from md_harness.verifier._pillar_cards import DEFAULT_CONTRACT_CARDS
 
 FEP_HYSTERESIS_LIMIT_KCAL_MOL = 1.5
@@ -45,6 +46,9 @@ PRISM_METRIC_MAP: dict[str, tuple[str, tuple[str, ...], str | None]] = {
     "dg_complex_kcal_mol": ("fep_dg_complex_kcal_mol", ("dg_complex_err",), "kcal/mol"),
     "dg_solvent_kcal_mol": ("fep_dg_solvent_kcal_mol", ("dg_solvent_err",), "kcal/mol"),
     "hysteresis_kcal_mol": ("fep_hysteresis_kcal_mol", (), "kcal/mol"),
+    "pmf_reference_bins": ("pmf_reference_bins", (), "count"),
+    "pmf_well_depth_kcal_mol": ("pmf_well_depth_kcal_mol", (), "kcal/mol"),
+    "pmf_barrier_kcal_mol": ("pmf_barrier_kcal_mol", (), "kcal/mol"),
     "pmf_span_kcal_mol": ("pmf_span_kcal_mol", (), "kcal/mol"),
     "pmf_min_overlap": ("pmf_min_overlap", (), "fraction"),
     "pmf_bins": ("pmf_bins", (), "count"),
@@ -149,6 +153,10 @@ def evidence_item(
     ):
         if metadata.get(key) is not None:
             item[key] = metadata[key]
+    if endpoint == "mmpbsa_kcal_mol":
+        score = verified_score(metadata, value)
+        if score is not None:
+            item["mmpbsa_score_input"] = score
     return item
 
 
@@ -244,17 +252,26 @@ def candidate_feedback(
     else:
         direction = "review"
         codes = {"INCONCLUSIVE"}
+    score_inputs = []
+    if direction != "negative" and not conflict and not (set(rejected) - {"DIAGNOSTIC_DOWNGRADED"}):
+        score_inputs = [o["mmpbsa_score_input"] for o in observations if "mmpbsa_score_input" in o]
+        if score_inputs and not eligible:
+            codes = {"MMPBSA_SCORE_ONLY"}
     return {
         "parent_id": parent_id,
+        **({"mmpbsa_observations": score_inputs} if score_inputs else {}),
         "direction": direction,
         "codes": sorted(codes),
         "evidence": list(eligible if direction != "review" else observations),
     }
 
 
-def feedback_fields(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def feedback_fields(
+    rows: Sequence[dict[str, Any]], *, survivors: set[str] | None = None
+) -> dict[str, Any]:
     """Export a stable, replayable handoff tied to a single campaign."""
     return {
+        **score_feedback(rows, survivors=survivors),
         "candidate_feedback": list(rows),
         "positive_parent_ids": [r["parent_id"] for r in rows if r["direction"] == "positive"],
         "review_parent_ids": [r["parent_id"] for r in rows if r["direction"] == "review"],

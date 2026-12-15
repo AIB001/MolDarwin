@@ -4599,14 +4599,24 @@ def _pbsa_metrics(report: Path) -> dict[str, float]:
     return metrics
 
 
+def _pmf_energy_scale(profile: Path) -> float:
+    """Use the WHAM energy axis if present, with PRISM's kCal default for unlabeled data."""
+    with profile.open(encoding="utf-8") as stream:
+        headers = [line.strip() for line in stream if line.lstrip().startswith("@")]
+    labels = [match[1] for line in headers if (match := _XVG_YAXIS_RE.match(line))]
+    unit_pattern = re.compile(r"\b(?:k?j|k?cal|k(?:_?b)?\s*t)\b")
+    units = set(unit_pattern.findall(" ".join(labels).lower()) or unit_pattern.findall(" ".join(headers).lower()))
+    if len(units) > 1 or units - {"kj", "kcal"}:
+        raise ValueError("Ambiguous or unsupported PMF energy units, expected kcal/mol or kJ/mol")
+    return KJ_PER_KCAL if "kj" in units else 1.0
+
+
 def _pmf_metrics(profile: Path, histogram: Path) -> dict[str, float]:
+    """Describe the sampled profile along the given coordinate without a standard-state correction."""
     rows = _numeric_rows(profile)
     if any(b[0] <= a[0] for a, b in zip(rows, rows[1:])):
         raise ValueError("Non-increasing PMF reaction coordinate")
-    # The PRISM WHAM driver writes kcal/mol. Respect explicit kJ/mol input.
-    with profile.open(encoding="utf-8") as stream:
-        header = " ".join(line.lower() for line in stream if line.lstrip().startswith("@"))
-    scale = KJ_PER_KCAL if "kj" in header else 1.0
+    scale = _pmf_energy_scale(profile)
     values = [r[1] / scale for r in rows]
     hist = _numeric_rows(histogram)
     if any(b[0] <= a[0] for a, b in zip(hist, hist[1:])):
@@ -4621,12 +4631,22 @@ def _pmf_metrics(profile: Path, histogram: Path) -> dict[str, float]:
         sum(min(a / sums[i], b / sums[i + 1]) for a, b in zip(left, right))
         for i, (left, right) in enumerate(zip(columns, columns[1:]))
     ]
-    return {
-        "pmf_span_kcal_mol": max(values) - min(values),
+    minimum = min(values)
+    after_minimum = values[values.index(minimum) + 1 :]
+    # Match analyze_pmf_profile's final 10% reference, excluding the minimum and earlier bins.
+    reference_bins = min(max(1, len(values) // 10), len(after_minimum))
+    metrics = {
+        "pmf_span_kcal_mol": max(values) - minimum,
         "pmf_bins": len(rows),
         "pmf_windows": len(columns),
         "pmf_min_overlap": min(overlaps),
+        "pmf_reference_bins": reference_bins,
     }
+    if reference_bins:
+        tail = after_minimum[-reference_bins:]
+        metrics["pmf_well_depth_kcal_mol"] = math.fsum((v - minimum) / reference_bins for v in tail)
+        metrics["pmf_barrier_kcal_mol"] = max(after_minimum) - minimum
+    return metrics
 
 
 def _rest2_metrics(root: Path, files: list[Path], expected: int | None) -> dict[str, int]:
@@ -4667,8 +4687,38 @@ def _rest2_metrics(root: Path, files: list[Path], expected: int | None) -> dict[
     return {"rest2_replicas": len(replicas), "rest2_exchange_events": attempts, "rest2_accepted_swaps": accepted}
 
 
+def _pbsa_sampling(script: Path) -> dict[str, Any]:
+    """Read the sampling plan from a native PRISM driver, without running it."""
+    unknown = {"sampling": "unknown", "trajectory_ns": None}
+    if not script.is_file():
+        return unknown
+    with script.open(encoding="utf-8", errors="replace") as stream:
+        header = stream.read(1024)
+    match = re.search(
+        r"^# Runs: EM -> NVT -> NPT -> (?:Production MD \(([\d.eE+-]+) ns\) -> )?"
+        r"(AMBER MMPBSA\.py|gmx_MMPBSA)( \(single-frame\))?\s*$",
+        header,
+        re.MULTILINE,
+    )
+    if not match or bool(match[1]) == bool(match[3]):
+        return unknown
+    duration = float(match[1]) if match[1] else None
+    if duration is not None and (not math.isfinite(duration) or duration <= 0):
+        raise ValueError("Invalid MM/PBSA trajectory duration")
+    return {
+        "sampling": "trajectory" if duration is not None else "single_frame",
+        "trajectory_ns": duration,
+        "backend": match[2].removeprefix("AMBER "),
+    }
+
+
 def extract_method_readout(
-    method: str, directory: str | Path, *, parent_id: str | None = None, expected_replicas: int | None = None
+    method: str,
+    directory: str | Path,
+    *,
+    parent_id: str | None = None,
+    expected_replicas: int | None = None,
+    mmpbsa_protocol: str | None = None,
 ) -> dict[str, Any]:
     """Read method-specific evidence without treating a completed run as converged binding."""
     root = Path(directory).expanduser().resolve()
@@ -4679,9 +4729,17 @@ def extract_method_readout(
     if not pid:
         raise ValueError("Missing parent ID")
     files: list[Path] = []
+    metadata: dict[str, Any] = {}
+    if mmpbsa_protocol is not None:
+        if method != "mmpbsa" or not isinstance(mmpbsa_protocol, str) or not mmpbsa_protocol.strip():
+            raise ValueError("A nonempty MM/PBSA protocol label requires an MM/PBSA readout")
+        metadata["mmpbsa_protocol"] = mmpbsa_protocol.strip()
     if method == "mmpbsa":
         files.append(root / "FINAL_RESULTS_MMPBSA.dat")
         metrics = _pbsa_metrics(files[0])
+        driver = root / "mmpbsa_run.sh"
+        metadata.update(_pbsa_sampling(driver))
+        files.extend(path for path in (driver, root / "mmpbsa.in") if path.is_file())
         passed = True
     elif method == "pmf":
         files.extend(root / "umbrella" / name for name in ("pmf.xvg", "histo.xvg"))
@@ -4700,6 +4758,7 @@ def extract_method_readout(
         "quality_passed": passed,
         "metrics": metrics,
         "metadata": {
+            **metadata,
             "diagnostic_only": True,
             "convergence_unreported": True,
             "artifacts": [{"path": str(path), "sha256": _sha256_file(path)} for path in files],

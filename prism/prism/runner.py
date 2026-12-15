@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import json
 import math
@@ -45,7 +46,7 @@ NATIVE_OPTIONS = {
 }
 
 
-def capabilities(task: str | None = None) -> dict[str, Any]:
+def capabilities(task: str | None = None, **conditions: Any) -> dict[str, Any]:
     """Describe registered interfaces or select a method without a job or GPU lease."""
     if __package__:
         from .capability_catalog import build_catalog
@@ -54,7 +55,7 @@ def capabilities(task: str | None = None) -> dict[str, Any]:
         from runpy import run_path
 
         build_catalog = run_path(str(Path(__file__).with_name("capability_catalog.py")))["build_catalog"]
-    return build_catalog(SPECIAL_DRIVERS, NATIVE_OPTIONS, task)
+    return build_catalog(SPECIAL_DRIVERS, NATIVE_OPTIONS, task, **conditions)
 
 
 ENV_PRISM_BIN = "PRISM_BIN"
@@ -985,6 +986,58 @@ def _file_id(path: Path) -> tuple[int, int, int] | None:
     return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
+def _mmpbsa_input_hashes(args: argparse.Namespace) -> dict[str, str]:
+    sources = {"receptor": Path(args.protein)}
+    if args.config:
+        sources["config"] = Path(args.config)
+    if any(not p.is_file() or not p.stat().st_size for p in sources.values()):
+        return {}
+    digest = _load_physics_readout()._sha256_file
+    return {name: digest(path) for name, path in sources.items()}
+
+
+def _record_mmpbsa_protocol(
+    args: argparse.Namespace, root: Path, meta: dict[str, Any], source_hashes: dict[str, str]
+) -> None:
+    """Keep the caller's label or group runs by shared inputs, excluding ligand, location and output."""
+    plan = {
+        "backend": "MMPBSA.py" if args.gmx2amber else "gmx_MMPBSA",
+        "sampling": "trajectory" if args.mmpbsa_traj is not None else "single_frame",
+        "trajectory_ns": args.mmpbsa_traj,
+    }
+    native = meta.get("sampling") in ("trajectory", "single_frame")
+    if native and any(meta.get(key) != value for key, value in plan.items()):
+        raise ValueError("MMPBSA_SAMPLING_MISMATCH")
+    meta.update(plan)
+    if not source_hashes:
+        return
+    if _mmpbsa_input_hashes(args) != source_hashes:
+        raise ValueError("MMPBSA_INPUT_CHANGED")
+    # Keep known inputs as a separate comparability check even for a caller-supplied label.
+    meta["mmpbsa_input_hashes"] = source_hashes
+    if not native or args.extra_arg:
+        return
+    inputs = {
+        "pb": root / "GMX_PROLIG_MMPBSA" / "mmpbsa.in",
+        "driver": root / "GMX_PROLIG_MMPBSA" / "mmpbsa_run.sh",
+        **{stage: root / "mdps" / f"{stage}.mdp" for stage in ("em", "nvt", "npt")},
+    }
+    if args.mmpbsa_traj is not None:
+        inputs["md"] = root / "mdps" / "md.mdp"
+    if any(not path.is_file() or not path.stat().st_size for path in inputs.values()):
+        return
+    digest = _load_physics_readout()._sha256_file
+    settings = {
+        **plan,
+        "forcefield": args.forcefield or ("config" if args.config else "amber14sb"),
+        "ligand_ff": args.ligand_ff,
+        "sha256": {**source_hashes, **{key: digest(path) for key, path in inputs.items()}},
+    }
+    encoded = json.dumps(settings, sort_keys=True, allow_nan=False).encode()
+    meta["mmpbsa_protocol_sha256"] = hashlib.sha256(encoded).hexdigest()
+    meta.setdefault("mmpbsa_protocol", "prism-mmpbsa-v1:" + meta["mmpbsa_protocol_sha256"])
+
+
 def _run_lifecycle(spec: dict[str, Any]) -> int:
     """One supervised process owns build, dependent scripts and evidence under one GPU lease."""
     args = argparse.Namespace(**spec["options"])
@@ -998,6 +1051,7 @@ def _run_lifecycle(spec: dict[str, Any]) -> int:
         # The MM/PBSA builder deletes its output tree. Never lose a prior result.
         if method == "mmpbsa" and (root / "GMX_PROLIG_MMPBSA" / "FINAL_RESULTS_MMPBSA.dat").exists():
             raise ValueError("STALE_METHOD_RESULT")
+        input_hashes = _mmpbsa_input_hashes(args) if method == "mmpbsa" and args.execute_driver else {}
         subprocess.run(spec["command"], check=True)
         _save_stage(path, state, "validating")
         state["gro_validation"] = _validate_generated_gros(root)
@@ -1050,13 +1104,10 @@ def _run_lifecycle(spec: dict[str, Any]) -> int:
                 root,
                 parent_id=args.parent_id or Path(args.ligand[0]).stem,
                 expected_replicas=getattr(args, "replica_number", None),
+                mmpbsa_protocol=getattr(args, "mmpbsa_protocol", None),
             )
             if method == "mmpbsa":
-                record["metadata"].update(
-                    backend="MMPBSA.py" if args.gmx2amber else "gmx_MMPBSA",
-                    sampling="trajectory" if args.mmpbsa_traj else "single_frame",
-                    trajectory_ns=args.mmpbsa_traj,
-                )
+                _record_mmpbsa_protocol(args, root, record["metadata"], input_hashes)
             for artifact in record["metadata"]["artifacts"]:
                 candidate = Path(artifact["path"])
                 if candidate in previous and previous[candidate] == _file_id(candidate):
@@ -1622,7 +1673,8 @@ def _run_readout(
     try:
         for idx, (method, spec) in enumerate(special_dirs, start=len(raw_md_dirs)):
             pid, directory = _parse_md_dir_spec(spec, raw_parent_ids[idx] if idx < len(raw_parent_ids) else None, method)
-            result = phys.extract_method_readout(method, directory, parent_id=pid)
+            label = getattr(args, "mmpbsa_protocol", None) if method == "mmpbsa" else None
+            result = phys.extract_method_readout(method, directory, parent_id=pid, mmpbsa_protocol=label)
             method_readouts.append(result)
             if not result["quality_passed"]:
                 warnings.append(f"{method}_quality_failed")
@@ -2088,7 +2140,13 @@ def _run_prism_inner(args: argparse.Namespace) -> dict[str, Any]:
     ):
         state_path = output_dir / f".prism-job-{uuid.uuid4().hex}.json"
         metadata["lifecycle"] = str(state_path)
-        spec = {"options": vars(args), "state": str(state_path), "run_id": run_id, "command": cmd}
+        options = vars(args).copy()
+        if args.command == "mmpbsa":
+            # The worker changes directory to the job root before hashing run inputs.
+            for key in ("protein", "config"):
+                if options.get(key):
+                    options[key] = Path(options[key]).expanduser().resolve()
+        spec = {"options": options, "state": str(state_path), "run_id": run_id, "command": cmd}
         launch_cmd = [sys.executable, str(Path(__file__).resolve()), "_worker", json.dumps(spec, default=str)]
 
     # Step 2: Acquire GPU lease (supports zero-GPU dry-run mode).
@@ -2323,8 +2381,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     catalog = sub.add_parser("capabilities", help="List PRISM interfaces or select a method for a task")
-    catalog.add_argument("--task", help="Task ID from the capabilities list, e.g. pose-check or relative-affinity")
+    catalog.add_argument("--task", help="Task ID from the capabilities list, e.g. pose-check or affinity-alternative")
+    constraints = catalog.add_argument_group("Conditions for --task affinity-alternative")
+    constraints.add_argument("--question", choices=["relative-affinity", "path-profile"])
+    constraints.add_argument("--mapping", choices=["reliable", "unreliable", "unknown"])
+    constraints.add_argument("--path-defined", action="store_true", default=None, help="A justified coordinate is available")
+    constraints.add_argument(
+        "--reference-defined", action="store_true", default=None, help="Bound and unbound reference states are defined"
+    )
+    constraints.add_argument("--sampling-quality", choices=["planned", "adequate", "insufficient", "unknown"])
     catalog.add_argument("--json", action="store_true", help="Print JSON (default)")
+
+    def _add_mmpbsa_protocol(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--mmpbsa-protocol",
+            metavar="LABEL",
+            help="Comparable group for all MM/PBSA records with the same receptor, parameters and sampling",
+        )
 
     def _add_launch_common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--output-dir", type=Path, required=True)
@@ -2398,6 +2471,7 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "mmpbsa":
             special.add_argument("--mmpbsa-traj", type=float)
             special.add_argument("--gmx2amber", action="store_true")
+            _add_mmpbsa_protocol(special)
         elif name == "pmf":
             special.add_argument("--pull-vector", type=int, nargs=2)
             special.add_argument("--pull-mode", choices=["pocket", "whole_protein"])
@@ -2473,6 +2547,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     for method in SPECIAL_DRIVERS:
         readout_p.add_argument(f"--{method}-dir", action="append", default=[], metavar="[ID=]DIR")
+    _add_mmpbsa_protocol(readout_p)
     readout_p.add_argument("--md-dir", action="append", default=[])
     readout_p.add_argument("--parent-id", action="append", default=[])
     readout_p.add_argument("--fep-dir", action="append", default=[])
@@ -2543,12 +2618,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command == "capabilities":
+        conditions = {
+            key: getattr(args, key)
+            for key in ("question", "mapping", "path_defined", "reference_defined", "sampling_quality")
+            if getattr(args, key) is not None
+        }
         try:
-            result = capabilities(args.task)
+            result = capabilities(args.task, **conditions)
         except ValueError as exc:
             parser.error(str(exc))
         print(json.dumps(result, indent=2))
         return 0
+    if getattr(args, "mmpbsa_protocol", None) is not None:
+        if not args.mmpbsa_protocol.strip():
+            parser.error("--mmpbsa-protocol requires a nonempty label")
+        if args.command == "readout" and not args.mmpbsa_dir:
+            parser.error("--mmpbsa-protocol requires --mmpbsa-dir for readout")
     if args.command in SPECIAL_DRIVERS:
         if args.harden_gmx2026 or args.prod_ns is not None:
             parser.error("Use native method options instead of MD/FEP hardening for this method")
@@ -2569,6 +2654,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command in SPECIAL_DRIVERS or args.command in {"md", "fep"}:
         reserved = {
             "--mmpbsa",
+            "--mmpbsa-protocol",
+            "--mmpbsa-traj",
+            "--gmx2amber",
             "-pbsa",
             "--pmf",
             "--rest2",

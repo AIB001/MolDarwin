@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from molcat.chemistry.datasets import (
     write_query_parquet,
 )
 from molcat.config.canonical import canonical_sha256
+from molcat.config.mmpbsa import MMPBSAScore, parse_mmpbsa_scores
 from molcat.config.models import StrictFrozenModel
 from molcat.contracts import (
     CLUSTER_ASSIGNMENT_V1,
@@ -82,6 +84,12 @@ class HashBudgetConfig(StrictFrozenModel):
     seed: int = Field(default=20_260_823, ge=0, le=2**63 - 1)
     batch_size: int = Field(default=16_384, ge=1, le=250_000)
     priority_parent_ids: tuple[str, ...] = ()
+    mmpbsa_scores: tuple[MMPBSAScore, ...] = ()
+
+    @field_validator("mmpbsa_scores", mode="before")
+    @classmethod
+    def _scores(cls, value: object) -> tuple[MMPBSAScore, ...]:
+        return parse_mmpbsa_scores(value)
 
     @field_validator("priority_parent_ids", mode="before")
     @classmethod
@@ -610,6 +618,63 @@ class RDKitScaffoldGroupClusterPlugin:
         )
 
 
+def _rerank_scored_slots(
+    db: sqlite3.Connection, config: HashBudgetConfig, *, explain_caps: bool
+) -> dict[str, Any]:
+    """Permute scored slots only, preserving every unscored rank and allocation."""
+    scaffold = isinstance(config, ScaffoldRoundRobinConfig)
+    join = "JOIN ranks r USING (parent_id)" if scaffold else ""
+    within = "r.within_scaffold" if scaffold else "1"
+    scores = {row.parent_id: row.score_kcal_mol for row in config.mmpbsa_scores}
+    families: dict[tuple[int, str], list[str]] = defaultdict(list)
+    rounds: dict[tuple[int, int], list[str]] = defaultdict(list)
+    slots: dict[str, tuple[int, int | None, int | None]] = {}
+    # Keep only overlapping score records in memory. Include slots outside the
+    # original budget and cap so a better scored parent can enter the shortlist.
+    for pid, priority, family, position, basket, rank in db.execute(
+        f"""SELECT p.parent_id, p.priority, p.scaffold_key, {within}, c.basket_rank, c.global_rank
+            FROM parents p {join} LEFT JOIN chosen c USING (parent_id)
+            WHERE p.mmpbsa_score IS NOT NULL ORDER BY p.tie_break_key, p.parent_id"""
+    ):
+        slots[pid] = position, basket, rank
+        families[priority, family].append(pid)
+        rounds[priority, position].append(pid)
+    occupants = {pid: pid for pid in slots}
+    # A scaffold contributes at most one parent per round. First choose that
+    # representative, then compare representatives in the same round and tier.
+    for groups in (families, rounds) if scaffold else (rounds,):
+        for group in groups.values():
+            ordered = sorted((occupants[slot] for slot in group), key=scores.__getitem__)
+            occupants.update(zip(group, ordered, strict=True))
+
+    moved = {pid: slot for slot, pid in occupants.items() if pid != slot}
+    if moved:
+        db.executemany("DELETE FROM chosen WHERE parent_id = ?", ((pid,) for pid in moved))
+        db.executemany(
+            "INSERT INTO chosen VALUES (?, ?, ?)",
+            ((pid, *slots[slot][1:]) for pid, slot in moved.items() if slots[slot][2] is not None),
+        )
+        if explain_caps:
+            db.execute("CREATE INDEX ranks_by_parent ON ranks(parent_id)")
+            db.executemany(
+                "UPDATE ranks SET within_scaffold = ? WHERE parent_id = ?",
+                ((slots[slot][0], pid) for pid, slot in moved.items()),
+            )
+    selected = sorted(
+        (slots[slot][2], pid) for slot, pid in occupants.items() if slots[slot][2] is not None
+    )
+    selected_ids = [pid for _, pid in selected]
+    return {
+        "protocol_id": config.mmpbsa_scores[0].protocol_id,
+        "lower_is_better": True,
+        "matched": len(slots),
+        "selected_parent_ids": selected_ids,
+        "unselected_parent_ids": sorted(slots.keys() - set(selected_ids)),
+        "unmatched_parent_ids": sorted(scores.keys() - slots.keys()),
+        "reassigned_slots": moved,
+    }
+
+
 def _selection_response(
     *,
     request: StageRequest,
@@ -638,13 +703,19 @@ def _selection_response(
     priority_metadata: dict[str, Any] = {}
     if priorities:
         policy_payload["priority_parent_ids"] = sorted(priorities)
+    scores = {row.parent_id: row.score_kcal_mol for row in config.mmpbsa_scores}
+    if scores:
+        policy_payload["mmpbsa_scores"] = [
+            row.model_dump(mode="json") for row in config.mmpbsa_scores
+        ]
     quota_policy_id = "quota-policy:sha256:" + canonical_sha256(policy_payload)
     try:
         connection = open_stage_database(database_path)
         connection.executescript(
             f"""
             CREATE TABLE parents ({_parent_columns_sql()}, tie_break_key TEXT NOT NULL,
-                                  scaffold_key TEXT NOT NULL, priority INTEGER NOT NULL);
+                                  scaffold_key TEXT NOT NULL, priority INTEGER NOT NULL,
+                                  mmpbsa_score REAL);
             CREATE TABLE chosen (
                 parent_id TEXT PRIMARY KEY NOT NULL,
                 basket_rank INTEGER NOT NULL,
@@ -666,7 +737,7 @@ def _selection_response(
                     try:
                         connection.execute(
                             """
-                            INSERT INTO parents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO parents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 parent_id, row.get("identity_policy_id"), row.get("parent_smiles"),
@@ -674,7 +745,7 @@ def _selection_response(
                                 row.get("stereo_key"),
                                 row.get("formula"),
                                 row.get("duplicate_count"), input_count, tie, key,
-                                int(parent_id in priorities),
+                                int(parent_id in priorities), scores.get(parent_id),
                             ),
                         )
                     except sqlite3.IntegrityError as error:
@@ -727,6 +798,10 @@ def _selection_response(
             )
             basket = "EXPLORATION"
             selected_reason = "SELECTED_HASH_BUDGET"
+        if scores:
+            priority_metadata["mmpbsa_selection"] = _rerank_scored_slots(
+                connection, config, explain_caps=explain_caps
+            )
         connection.commit()
         selected_count = connection.execute("SELECT COUNT(*) FROM chosen").fetchone()[0]
         if priorities:
@@ -765,7 +840,7 @@ def _selection_response(
                    CASE WHEN c.parent_id IS NULL THEN FALSE ELSE TRUE END AS selected,
                    CASE WHEN c.parent_id IS NULL THEN NULL ELSE {quoted_basket} END AS basket,
                    {basket_rank} AS basket_rank, c.global_rank, NULL AS pareto_front,
-                   NULL AS priority_score,
+                   p.mmpbsa_score AS priority_score,
                    CASE {cap_reason} WHEN c.parent_id IS NULL THEN 'NOT_SELECTED_BUDGET'
                         WHEN p.priority = 1 THEN 'SELECTED_PRIORITY_PARENT'
                         ELSE {quoted_reason} END AS reason_code,

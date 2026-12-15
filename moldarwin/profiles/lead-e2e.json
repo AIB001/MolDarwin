@@ -42,7 +42,7 @@
     {
       "name": "prism",
       "profile": "sub-prism",
-      "summary": "PRISM system builds, MD, FEP (standard or repex), MM/PBSA, PMF, REST2, job monitoring, readout, and hydrogenated 3D generation.",
+      "summary": "PRISM system builds, MD, intermediate MM/PBSA ranking, FEP (standard or repex), conditional PMF alternatives, REST2, job monitoring, readout and hydrogenated 3D generation.",
       "cli_tools": ["prism", "prism-runner", "md-bridge", "md-gpu", "md-job", "md-ledger", "md-verifier"]
     }
   ],

@@ -574,7 +574,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "PRISM handoff, DMTA campaign, single-campaign Physics RSI report or "
-            "dmta_feedback JSON for exclusions, supported thresholds and shortlist tie-breaking"
+            "dmta_feedback JSON for exclusions, supported thresholds, priority and MM/PBSA ranking"
         ),
     )
     init_cascade.add_argument(

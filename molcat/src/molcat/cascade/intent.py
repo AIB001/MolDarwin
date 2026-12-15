@@ -705,6 +705,7 @@ def intent_capabilities(registry: PluginRegistry) -> dict[str, Any]:
             "schemas": [*FEEDBACK_REPORT_SCHEMAS, "md-dmta-feedback/1"],
             "positive": "shortlist tie-break among survivors",
             "negative": "registered parent exclusion at the hard gate",
+            "mmpbsa_scores": "lower kcal/mol first in scored slots of the same priority and round",
         },
         "scope": (
             "Registration only. Check local readiness with doctor and validate, "

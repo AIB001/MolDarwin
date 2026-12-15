@@ -18,11 +18,30 @@ State the question, selected method, inputs, available resources, expected evide
 | `ensemble-score` | `mmpbsa --mmpbsa-traj NS` | The driver generates its own trajectory. Review actual frame selection, variation and sampling. |
 | `stability` | `md` | Compare ligand and backbone RMSD, contact persistence, independent runs and positive controls over the chosen interval. |
 | `relative-affinity` | `fep --fep-mode standard` | Use an ordered, mappable pair. Check independent lambda windows in both legs, uncertainty, overlap and hysteresis. |
+| `affinity-alternative` | Conditional FEP or PMF | Check mapping, comparable paths and reference states. Resolve any review decision before dispatch. |
 | `lambda-exchange` | `fep --fep-mode repex` | Exchange between compatible lambda windows of the same transformation. Confirm MPI support, exchange logs and mixing. |
 | `path-profile` | `pmf` | Justify the coordinate and inspect the pulling stage, umbrella coverage, histogram overlap and profile uncertainty. |
 | `enhanced-sampling` | `rest2` | Explore conformations of a tempered region. Inspect the ladder, all replica logs, exchanges and mixing. |
 | `fep-network` | `readout` with repeated `--fep-dir A:B=DIR` | Preserve edge direction, anchor, uncertainty and cycle closure where cycles exist. |
 | `generate`, `export-ligands` | `generate`, then `prepare-md RUN_DIR` | Verify model requirements, quality flags, hydrogenation and export counts. |
+
+## Intermediate ranking and alternatives to FEP
+
+Use MM/PBSA between inexpensive screening and a smaller follow-up study. Preserve parent IDs. For existing outputs from one matched protocol, use the following command.
+
+```bash
+prism-runner readout --mmpbsa-dir A=DIR1 --mmpbsa-dir B=DIR2 --mmpbsa-protocol LABEL --output-dir OUT
+```
+
+Use a common label only after checking the receptor, preparation, force fields, PB settings and sampling. Keep single frames and trajectories separate. Without a shared protocol ID the bridge limits comparisons to a joint summary. Review the PB total, available variation, source hashes and the bridge's `mmpbsa_status`. Lower scores receive earlier review within a comparable group. A score alone cannot establish binding or trigger a veto.
+
+For a proposed comparison with unreliable mapping and defined reference states, query the planner before starting a simulation.
+
+```bash
+prism-runner capabilities --task affinity-alternative --mapping unreliable --path-defined --reference-defined --json
+```
+
+Set each condition from evidence. Use `--question path-profile` for a path question. Check the returned decision and prerequisites. A `review` decision requires resolving the missing information. For existing simulations set `--sampling-quality` from the evidence. For PMF inspect equilibration, overlap, replicates and the reference plateau. The terminal bins are a provisional reference. Verify state integration, restraints, uncertainty and standard-state treatment before comparing affinities. Preserve well depth and barrier separately. Never substitute either directly for FEP ΔΔG.
 
 ## Check prerequisites
 
@@ -37,7 +56,7 @@ State the question, selected method, inputs, available resources, expected evide
 
 1. Inspect the selected command's `--help`. For simulation jobs provide a receptor, ligand inputs and a distinct output directory. For FEP use `--reference` and `--mutant`. By default the runner builds inputs. Add `--execute-driver` for execution. The `--wait` option changes waiting behavior only. The `--dry-run-gpu` option controls leasing and can still launch a job.
 2. Keep the job ID and jobs directory. A `running` receipt confirms submission. Use `prism-runner status JOB_ID` or `prism-runner wait JOB_ID` with the same `--jobs-dir`. Check `check-prefix --output-dir DIR` for intermediate warnings. Inspect driver exit codes and artifacts.
-3. For existing outputs use `prism-runner readout --output-dir DIR` with `--md-dir`, `--fep-dir`, `--mmpbsa-dir`, `--pmf-dir` or `--rest2-dir`. Preserve the source files and `prism_summary.json`. MM/PBSA, PMF and REST2 readouts are diagnostic. A quality flag alone cannot establish convergence.
+3. For existing outputs use `prism-runner readout --output-dir DIR` with `--md-dir`, `--fep-dir`, `--mmpbsa-dir`, `--pmf-dir` or `--rest2-dir`. Preserve the source files and `prism_summary.json`. Use qualified MM/PBSA readouts for ranking, PMF for path evidence and REST2 for sampling diagnostics. A quality flag alone cannot establish convergence.
 4. For protocol validation use `--control-dir` with independent positive-control replicas. Check the control gate, sampling and uncertainty. Distinguish `POSE_UNBINDING`, `PROTEIN_CONFORMATIONAL_DRIFT` and `UNFAVORABLE_FEP_DDG`. Flag absent controls and failed gates. Investigate protocol issues before treating an estimate as evidence against a candidate.
 5. Run `md-bridge prism-to-cat --summary prism_summary.json --ledger-dir L --output feedback.json`. Return the summary and handoff to the Lead for Physics RSI. Preserve each repeat, reference ID and source hash. Include job IDs, diagnostics, warnings and `trace_path` in a compact `md-subagent-receipt/1` of at most 3072 UTF-8 bytes. Use `--ledger-dir DIR` to retain evidence. Check ledger writes before claiming calibration was saved.
 
