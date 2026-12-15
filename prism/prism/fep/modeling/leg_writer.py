@@ -117,8 +117,12 @@ class LegWriter:
         target_dir : Path
             Target directory (bound/unbound leg)
         """
-        # LIG* ITPs will be replaced with hybrid versions; skip them
-        _lig_itps = {"LIG.itp", "posre_LIG.itp", "atomtypes_LIG.itp", "defaults_LIG.itp"}
+        # Primary FEP ligand ITPs (LIG or LIG_1) will be replaced with hybrid versions;
+        # preserve any additional cofactor ITPs (LIG_2, LIG_3, ...).
+        _lig_itps = {
+            "LIG.itp", "posre_LIG.itp", "atomtypes_LIG.itp", "defaults_LIG.itp",
+            "LIG_1.itp", "posre_LIG_1.itp", "atomtypes_LIG_1.itp", "defaults_LIG_1.itp",
+        }
         copied_count = 0
         for itp_file in source_dir.glob("*.itp"):
             if itp_file.name not in _lig_itps:
@@ -177,7 +181,7 @@ class LegWriter:
                 if len(line) < 20:
                     continue
                 resname = line[5:10].strip()
-                if resname not in ["HYB", "LIG", "SOL", "NA", "CL", "K", "MG", "CA"]:
+                if resname not in ["HYB", "LIG", "SOL", "HOH", "NA", "CL", "K", "MG", "CA"] and not resname.startswith("LIG_"):
                     protein_atoms.append(line)
 
             if not protein_atoms:
@@ -261,17 +265,17 @@ class LegWriter:
             # Parse GRO format
             hybrid_atoms.append(line)
 
-        # Find ligand atoms in source file. Accept both the original LIG residue
-        # name and the staged hybrid molecule name so an existing scaffold can be
-        # refreshed in place after regenerating hybrid.gro.
+        # Find primary FEP ligand atoms in source file. Accept both the original LIG / LIG_1
+        # residue name and the staged hybrid molecule name while leaving cofactor residues
+        # (LIG_2, LIG_3, ...) untouched in the bound complex.
         ligand_start = -1
         ligand_end = -1
-        ligand_resnames = {"LIG", self.molecule_name}
+        ligand_resnames = {"LIG", "LIG_1", self.molecule_name}
 
         for i, line in enumerate(source_lines[2:], start=2):  # Skip title and atom count
             if len(line) > 10:
-                line_head = line[:15]
-                if any(resname in line_head for resname in ligand_resnames):
+                resname = line[5:10].strip()
+                if resname in ligand_resnames:
                     if ligand_start == -1:
                         ligand_start = i
                     ligand_end = i
@@ -428,36 +432,72 @@ class LegWriter:
         if not hybrid_heavy:
             return 0
 
-        solvent_residues = set()
-        cutoff2 = clash_cutoff_nm * clash_cutoff_nm
-        for atom in parsed:
-            if not atom or atom["resname"] != "SOL":
-                continue
-            for lig in hybrid_heavy:
-                dx = atom["x"] - lig["x"]
-                dy = atom["y"] - lig["y"]
-                dz = atom["z"] - lig["z"]
-                if dx * dx + dy * dy + dz * dz < cutoff2:
-                    solvent_residues.add(atom["resnr"])
-                    break
+        # Group contiguous SOL residues into distinct (block_idx, run_id) units so crystal waters
+        # and bulk solvent never collide on wrapped residue numbers or decrement the wrong SOL block.
+        sol_runs: list[tuple[int, list[int]]] = []
+        sol_block_idx = -1
+        in_sol_block = False
+        prev_sol_resnr: int | None = None
+        for idx, atom in enumerate(parsed):
+            if atom and atom["resname"] == "SOL":
+                if not in_sol_block:
+                    sol_block_idx += 1
+                    in_sol_block = True
+                    prev_sol_resnr = None
+                if prev_sol_resnr is None or atom["resnr"] != prev_sol_resnr or len(sol_runs[-1][1]) >= 4:
+                    sol_runs.append((sol_block_idx, [idx]))
+                    prev_sol_resnr = atom["resnr"]
+                else:
+                    sol_runs[-1][1].append(idx)
+            else:
+                in_sol_block = False
+                prev_sol_resnr = None
 
-        if not solvent_residues:
+        cutoff2 = clash_cutoff_nm * clash_cutoff_nm
+        removed_atom_indices: set[int] = set()
+        removed_per_block: dict[int, int] = {}
+        removed_total = 0
+        for blk_idx, atom_indices in sol_runs:
+            clashes = False
+            for aidx in atom_indices:
+                atom = parsed[aidx]
+                for lig in hybrid_heavy:
+                    dx = atom["x"] - lig["x"]
+                    dy = atom["y"] - lig["y"]
+                    dz = atom["z"] - lig["z"]
+                    if dx * dx + dy * dy + dz * dz < cutoff2:
+                        clashes = True
+                        break
+                if clashes:
+                    break
+            if clashes:
+                removed_atom_indices.update(atom_indices)
+                removed_per_block[blk_idx] = removed_per_block.get(blk_idx, 0) + 1
+                removed_total += 1
+
+        if removed_total == 0:
             return 0
 
-        kept = [a for a in parsed if not a or a["resnr"] not in solvent_residues]
-        new_atom_lines = [a["line"] for a in kept if a]
+        new_atom_lines = [a["line"] for idx, a in enumerate(parsed) if a and idx not in removed_atom_indices]
         new_lines = [lines[0], str(len(new_atom_lines)), *new_atom_lines, box_line]
         conf_gro.write_text("\n".join(new_lines) + "\n")
-        self._decrement_molecule_count(topol_top, "SOL", len(solvent_residues))
-        return len(solvent_residues)
+        self._decrement_molecule_blocks(topol_top, "SOL", removed_per_block, removed_total)
+        return removed_total
 
-    def _decrement_molecule_count(self, topol_top: Path, molecule_name: str, removed_count: int) -> None:
-        """Decrease a `[ molecules ]` entry after deleting solvent molecules."""
-        if removed_count <= 0 or not topol_top.exists():
+    def _decrement_molecule_blocks(
+        self,
+        topol_top: Path,
+        molecule_name: str,
+        removed_per_block: dict[int, int],
+        total_removed: int,
+    ) -> None:
+        """Decrease matching `[ molecules ]` blocks cleanly (handles separate crystal + bulk SOL entries)."""
+        if total_removed <= 0 or not topol_top.exists():
             return
 
         lines = topol_top.read_text().splitlines()
         in_molecules = False
+        mol_line_indices: list[tuple[int, int]] = []
         for idx, line in enumerate(lines):
             stripped = line.strip()
             if stripped.lower() == "[ molecules ]":
@@ -469,12 +509,47 @@ class LegWriter:
                 continue
             parts = stripped.split()
             if len(parts) >= 2 and parts[0] == molecule_name:
-                new_count = int(parts[1]) - removed_count
-                if new_count < 0:
-                    raise ValueError(f"Cannot decrement {molecule_name} below zero in {topol_top}")
-                lines[idx] = re.sub(rf"^{re.escape(parts[0])}\s+\d+", f"{parts[0]}        {new_count}", line)
-                topol_top.write_text("\n".join(lines) + "\n")
-                return
+                mol_line_indices.append((idx, int(parts[1])))
+
+        if not mol_line_indices:
+            return
+
+        # Preferred exact per-block update when SOL block count matches topol.top entries
+        updated_counts = [cnt for _, cnt in mol_line_indices]
+        if len(mol_line_indices) >= (max(removed_per_block.keys(), default=0) + 1) and all(
+            updated_counts[b] >= r for b, r in removed_per_block.items()
+        ):
+            for b, r in removed_per_block.items():
+                updated_counts[b] -= r
+        else:
+            # Fallback: subtract from last (bulk) SOL block backwards so total remains exact
+            rem = total_removed
+            for pos in range(len(updated_counts) - 1, -1, -1):
+                take = min(updated_counts[pos], rem)
+                updated_counts[pos] -= take
+                rem -= take
+                if rem == 0:
+                    break
+            if rem > 0:
+                raise ValueError(f"Cannot decrement {molecule_name} below zero in {topol_top}")
+
+        drop_indices: set[int] = set()
+        for (line_idx, _old_cnt), new_cnt in zip(mol_line_indices, updated_counts):
+            if new_cnt == 0:
+                drop_indices.add(line_idx)
+            else:
+                lines[line_idx] = re.sub(
+                    rf"^{re.escape(molecule_name)}\s+\d+",
+                    f"{molecule_name}        {new_cnt}",
+                    lines[line_idx],
+                )
+        if drop_indices:
+            lines = [ln for i, ln in enumerate(lines) if i not in drop_indices]
+        topol_top.write_text("\n".join(lines) + "\n")
+
+    def _decrement_molecule_count(self, topol_top: Path, molecule_name: str, removed_count: int) -> None:
+        """Decrease a `[ molecules ]` entry after deleting solvent molecules."""
+        self._decrement_molecule_blocks(topol_top, molecule_name, {}, removed_count)
 
     def copy_and_modify_topology(self, source_top: Path, target_top: Path) -> None:
         """
@@ -493,12 +568,72 @@ class LegWriter:
         needs_hybrid_ff = hybrid_ff_path.exists()
         self._repair_hybrid_forcefield_include(hybrid_ff_path)
 
-        # Replace ligand ITP include with hybrid ligand
+        # Stage any additional non-perturbed cofactor ITPs (e.g. LIG.amb2gmx_2/LIG.itp)
+        # into target_top.parent before _build/ cleanup removes them, and collect unique
+        # cofactor atomtypes that are not already defined in ff_hybrid.itp.
+        existing_atomtypes: set[str] = set()
+        if hybrid_ff_path.exists():
+            for raw_ln in hybrid_ff_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                st = raw_ln.split(";", 1)[0].strip()
+                if st and not st.startswith(("[", "#")):
+                    existing_atomtypes.add(st.split()[0])
+        cofactor_atomtype_lines: list[str] = []
+        cofactor_idx = 0
+
+        def _rewrite_lig_include(match: re.Match[str]) -> str:
+            nonlocal cofactor_idx
+            inc_rel = match.group(1)
+            # Replace only primary ligand (single-ligand LIG.itp or multi-ligand *_1/LIG.itp)
+            is_cofactor = bool(re.search(r"_(?:[2-9]|\d{2,})[/\\]", inc_rel))
+            if not is_cofactor:
+                return hybrid_include
+            cofactor_idx += 1
+            src_itp = (source_top.parent / inc_rel).resolve()
+            dst_name = f"cofactor_{cofactor_idx + 1}.itp"
+            dst_itp = target_top.parent / dst_name
+            if src_itp.is_file():
+                itp_text = src_itp.read_text(encoding="utf-8", errors="ignore")
+                # Also copy posre_LIG.itp if referenced by the cofactor ITP
+                src_posre = src_itp.parent / "posre_LIG.itp"
+                if src_posre.is_file():
+                    posre_dst_name = f"posre_cofactor_{cofactor_idx + 1}.itp"
+                    shutil.copy2(src_posre, target_top.parent / posre_dst_name)
+                    itp_text = itp_text.replace("posre_LIG.itp", posre_dst_name)
+                dst_itp.write_text(itp_text, encoding="utf-8")
+                src_at = src_itp.parent / "atomtypes_LIG.itp"
+                if src_at.is_file():
+                    for at_ln in src_at.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        st = at_ln.split(";", 1)[0].strip()
+                        if st and not st.startswith(("[", "#")):
+                            at_name = st.split()[0]
+                            if at_name not in existing_atomtypes:
+                                existing_atomtypes.add(at_name)
+                                cofactor_atomtype_lines.append(at_ln.rstrip())
+            return f'#include "{dst_name}"'
+
+        # Replace primary ligand ITP include with hybrid ligand while preserving cofactor ITPs
         content = re.sub(
-            r'#include\s+"[^"]*LIG\.itp"',
-            hybrid_include,
+            r'#include\s+"([^"]*LIG(?:_\d+)?\.itp)"',
+            _rewrite_lig_include,
             content,
         )
+        if cofactor_atomtype_lines:
+            cof_at_path = target_top.parent / "cofactor_atomtypes.itp"
+            cof_at_path.write_text(
+                "; Non-perturbed cofactor atomtypes (deduplicated against ff_hybrid.itp)\n"
+                "[ atomtypes ]\n"
+                + "\n".join(cofactor_atomtype_lines)
+                + "\n",
+                encoding="utf-8",
+            )
+            cof_at_include = '#include "cofactor_atomtypes.itp"'
+            if cof_at_include not in content:
+                lines = content.splitlines()
+                for i, line in enumerate(lines):
+                    if hybrid_ff_include in line or "forcefield.itp" in line or "force_field.itp" in line:
+                        lines.insert(i + 1, cof_at_include)
+                        break
+                content = "\n".join(lines) + "\n"
 
         # Deduplicate hybrid.itp includes (can happen if source topology was already modified)
         if content.count(hybrid_include) > 1:
@@ -703,7 +838,7 @@ class LegWriter:
                 filtered_section.append(line)
                 continue
 
-            if re.match(r"^\s*LIG(?:_\d+)?\s+\d+", line):
+            if re.match(r"^\s*LIG(?:_1)?\s+\d+", line):
                 ligand_count += 1
                 if not inserted_hybrid:
                     parts = stripped.split()

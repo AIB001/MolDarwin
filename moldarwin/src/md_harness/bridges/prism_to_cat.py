@@ -1313,6 +1313,38 @@ def _synthesize_dmta_feedback_and_commit(
         and any(r.evidence_class == EVIDENCE_CLASS_MEASURED for r in recs)
     )
 
+    validated_fep_winners: list[str] = []
+    conserved_contact_residues: set[str] = set()
+    water_bridge_residues: set[str] = set()
+    for pid, recs in prism_records_by_parent.items():
+        if pid in excluded_parent_ids:
+            continue
+        for r in recs:
+            if r.evidence_class != EVIDENCE_CLASS_MEASURED:
+                continue
+            if r.endpoint == "fep_ddg_kcal_mol" and r.value <= -0.5:
+                if pid not in validated_fep_winners:
+                    validated_fep_winners.append(pid)
+            meta = r.metadata if isinstance(r.metadata, Mapping) else {}
+            for key in ("contact_residues", "hbond_residues", "conserved_contact_residues"):
+                vals = meta.get(key)
+                if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
+                    conserved_contact_residues.update(str(v).strip() for v in vals if str(v).strip())
+            for key in ("water_bridge_residues", "pocket_water_residues"):
+                vals = meta.get(key)
+                if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
+                    water_bridge_residues.update(str(v).strip() for v in vals if str(v).strip())
+
+    cascade_overrides: list[str] = []
+    if has_pose_or_energy_falsification:
+        cascade_overrides.append(f"finalize.shortlist_select.max_per_scaffold=8")
+    if max_strain < DEFAULT_MAX_STRAIN_KCAL_MOL:
+        cascade_overrides.append(f"docking_strain_energy.gate.settings.maximum={max_strain}")
+    if max_pose_rmsd < DEFAULT_MAX_POSE_RMSD_ANGSTROM:
+        cascade_overrides.append(f"redock_rmsd.gate.settings.maximum={max_pose_rmsd}")
+    if min_occupancy > DEFAULT_MIN_CONTACT_OCCUPANCY:
+        cascade_overrides.append(f"docking_interactions.gate.settings.minimum={min_occupancy}")
+
     dmta_feedback: dict[str, Any] = {
         "schema": DMTA_FEEDBACK_SCHEMA,
         "auto_retire_falsified": auto_retire_falsified,
@@ -1324,6 +1356,7 @@ def _synthesize_dmta_feedback_and_commit(
         "cascaded_hypothesis_ids": sorted(cascaded_hypothesis_ids),
         "disagreement_resolutions": disagreement_resolutions,
         "validated_survivor_ids": validated_survivor_ids,
+        "validated_fep_winners": sorted(validated_fep_winners),
         "molcat_veto_gates": {
             "excluded_parent_ids": sorted(excluded_parent_ids),
             "retired_protonation_state_ids": sorted(retired_protonation_state_ids),
@@ -1331,6 +1364,9 @@ def _synthesize_dmta_feedback_and_commit(
             "max_strain_kcal_mol": max_strain,
             "max_pose_rmsd_angstrom": max_pose_rmsd,
             "min_contact_occupancy": min_occupancy,
+            "conserved_contact_residues": sorted(conserved_contact_residues),
+            "water_bridge_residues": sorted(water_bridge_residues),
+            "cascade_overrides": cascade_overrides,
             "require_explicit_3d_h": True,
         },
     }

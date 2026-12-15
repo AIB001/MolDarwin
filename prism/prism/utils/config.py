@@ -98,6 +98,14 @@ class ConfigurationManager:
                 "positive_ion": "NA",
                 "negative_ion": "CL",
             },
+            "protein_preparation": {
+                "ion_handling_mode": "smart",
+                "metal_distance_cutoff": 5.0,
+                "keep_crystal_water": "pocket",
+                "crystal_water_cutoff": 8.0,
+                "remove_crystallization_artifacts": True,
+                "nterm_met": "keep",
+            },
             "constraints": {
                 "algorithm": "lincs",
                 "type": "h-bonds",  # none, h-bonds, all-bonds

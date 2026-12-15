@@ -12,8 +12,10 @@ silently assumed to have run.
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -759,6 +761,7 @@ def build_intent_cascade(
     include_redock: bool = True,
     target_count: int | None = None,
     name: str | None = None,
+    prism_feedback: Mapping[str, Any] | str | Path | None = None,
     registry: PluginRegistry | None = None,
 ) -> tuple[CascadeConfig, dict[str, Any]]:
     """Build and compile-verify a MolCat cascade tailored to screening intent.
@@ -888,8 +891,77 @@ def build_intent_cascade(
             code="INTENT_EMPTY_CASCADE",
         )
 
-    # Explicit --set overrides
-    applied_overrides: list[dict[str, Any]] = []
+    # Optional PRISM physics feedback ingestion (accepts md-bridge-prism-to-cat/1 or md-dmta-feedback/1)
+    prism_feedback_meta: dict[str, Any] | None = None
+    applied_prism_overrides: list[dict[str, Any]] = []
+    if prism_feedback is not None:
+        raw_fb: Mapping[str, Any]
+        if isinstance(prism_feedback, (str, Path)):
+            fb_path = Path(prism_feedback).expanduser()
+            try:
+                raw_fb = json.loads(fb_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ConfigError(
+                    f"unable to load PRISM feedback JSON from {fb_path}: {exc}",
+                    code="INTENT_PRISM_FEEDBACK_INVALID",
+                ) from exc
+        else:
+            raw_fb = prism_feedback
+        dmta_fb = raw_fb.get("dmta_feedback") if isinstance(raw_fb.get("dmta_feedback"), Mapping) else raw_fb
+        veto = dmta_fb.get("molcat_veto_gates") if isinstance(dmta_fb.get("molcat_veto_gates"), Mapping) else {}
+        fb_exprs: list[str] = list(veto.get("cascade_overrides") or [])
+        # Also synthesize finalize/gate overrides directly from numeric veto thresholds when present
+        if not fb_exprs:
+            if dmta_fb.get("falsified_count", 0) and int(dmta_fb["falsified_count"]) > 0:
+                fb_exprs.append("finalize.shortlist_select.max_per_scaffold=8")
+            if veto.get("max_strain_kcal_mol") is not None and float(veto["max_strain_kcal_mol"]) < 8.0:
+                fb_exprs.append(f"docking_strain_energy.gate.settings.maximum={float(veto['max_strain_kcal_mol'])}")
+            if veto.get("max_pose_rmsd_angstrom") is not None and float(veto["max_pose_rmsd_angstrom"]) < 3.5:
+                fb_exprs.append(f"redock_rmsd.gate.settings.maximum={float(veto['max_pose_rmsd_angstrom'])}")
+            if veto.get("min_contact_occupancy") is not None and float(veto["min_contact_occupancy"]) > 0.30:
+                fb_exprs.append(f"docking_interactions.gate.settings.minimum={float(veto['min_contact_occupancy'])}")
+
+        for expr in fb_exprs:
+            try:
+                target, key_path, value = parse_override_expression(expr)
+            except ConfigError:
+                continue
+            if target == "finalize" and "." in key_path:
+                step_id, step_key = key_path.split(".", 1)
+                step_obj = next(
+                    (item for item in payload.get("finalize", {}).get("steps", []) if item.get("id") == step_id),
+                    None,
+                )
+                if step_obj is not None:
+                    _set_nested(step_obj.setdefault("settings", {}), step_key, value)
+                    applied_prism_overrides.append(
+                        {"target": f"finalize.{step_id}", "path": step_key, "value": value, "source": "prism_feedback"}
+                    )
+                continue
+            criterion = _find_criterion(tiers, target)
+            if criterion is not None:
+                try:
+                    resolved = _apply_criterion_override(criterion, key_path, value)
+                    applied_prism_overrides.append(
+                        {"target": str(criterion.get("id")), "path": resolved, "value": value, "source": "prism_feedback"}
+                    )
+                except ConfigError:
+                    # Skip criteria whose gate schema differs in 2D-only / custom cascades
+                    pass
+
+        prism_feedback_meta = {
+            "schema": dmta_fb.get("schema"),
+            "falsified_count": int(dmta_fb.get("falsified_count") or 0),
+            "excluded_parent_ids": list(veto.get("excluded_parent_ids") or []),
+            "validated_survivor_ids": list(dmta_fb.get("validated_survivor_ids") or []),
+            "validated_fep_winners": list(dmta_fb.get("validated_fep_winners") or []),
+            "conserved_contact_residues": list(veto.get("conserved_contact_residues") or []),
+            "water_bridge_residues": list(veto.get("water_bridge_residues") or []),
+            "applied_overrides": applied_prism_overrides,
+        }
+
+    # Explicit --set overrides (applied after PRISM feedback so explicit caller intent wins)
+    applied_overrides: list[dict[str, Any]] = list(applied_prism_overrides)
     for expr in overrides:
         target, key_path, value = parse_override_expression(expr)
         if target == "finalize":
@@ -961,6 +1033,8 @@ def build_intent_cascade(
     metadata["intent_preset"] = preset
     metadata["intent_overrides"] = applied_overrides
     metadata["unavailable_optional_backends"] = unavailable_optional
+    if prism_feedback_meta is not None:
+        metadata["prism_feedback"] = prism_feedback_meta
     payload["metadata"] = metadata
 
     try:
@@ -994,6 +1068,8 @@ def build_intent_cascade(
         applied_overrides=applied_overrides,
         unavailable_optional=unavailable_optional,
     )
+    if prism_feedback_meta is not None:
+        summary["prism_feedback"] = prism_feedback_meta
     return cascade, summary
 
 

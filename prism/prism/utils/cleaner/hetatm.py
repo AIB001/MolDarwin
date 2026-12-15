@@ -29,19 +29,61 @@ class HETATMMixin:
             HETATM records to keep
         """
         kept_lines = []
+        water_mode = self.keep_crystal_water
+        if isinstance(water_mode, str):
+            water_mode_norm = water_mode.strip().lower()
+        else:
+            water_mode_norm = "all" if water_mode else "none"
 
+        # Group water atoms by (chain, resseq, icode) so multi-atom waters are kept/dropped atomically.
+        water_groups: dict[tuple[str, str, str], list[str]] = {}
+        water_order: list[tuple[str, str, str]] = []
+        non_water_lines: list[str] = []
         for line in hetatm_lines:
             residue_name = line[17:20].strip().upper()
-            atom_name = line[12:16].strip().upper()
-
-            # Handle water molecules
             if residue_name in self.WATER_NAMES:
-                if self.keep_crystal_water:
-                    kept_lines.append(line)
-                    self.stats["water_kept"] += 1
+                key = (
+                    line[21:22] if len(line) > 21 else " ",
+                    line[22:26].strip() if len(line) > 25 else "",
+                    line[26:27] if len(line) > 26 else " ",
+                )
+                if key not in water_groups:
+                    water_groups[key] = []
+                    water_order.append(key)
+                water_groups[key].append(line)
+            else:
+                non_water_lines.append(line)
+
+        lig_coords = getattr(self, "ligand_coords", None)
+        water_lig_cutoff = float(getattr(self, "water_ligand_cutoff", 8.0))
+        for key in water_order:
+            w_lines = water_groups[key]
+            keep_w = False
+            if water_mode_norm in ("all", "true", "yes", "1"):
+                keep_w = True
+            elif water_mode_norm == "pocket":
+                ref_coords = lig_coords if (lig_coords is not None and len(lig_coords) > 0) else protein_coords
+                cutoff = water_lig_cutoff if (lig_coords is not None and len(lig_coords) > 0) else (self.distance_cutoff or 5.0)
+                if ref_coords is not None and len(ref_coords) > 0:
+                    for wl in w_lines:
+                        try:
+                            coord = np.array([float(wl[30:38]), float(wl[38:46]), float(wl[46:54])])
+                            if self._calculate_min_distance(coord, ref_coords) <= cutoff:
+                                keep_w = True
+                                break
+                        except (ValueError, IndexError):
+                            continue
                 else:
-                    self.stats["water_removed"] += 1
-                continue
+                    keep_w = True
+            if keep_w:
+                kept_lines.extend(w_lines)
+                self.stats["water_kept"] += 1
+            else:
+                self.stats["water_removed"] += 1
+
+        for line in non_water_lines:
+            residue_name = line[17:20].strip().upper()
+            atom_name = line[12:16].strip().upper()
 
             # Handle crystallization artifacts
             if residue_name in self.CRYSTALLIZATION_ARTIFACTS:

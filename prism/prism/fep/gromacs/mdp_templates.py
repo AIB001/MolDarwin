@@ -498,9 +498,10 @@ ref_t               = {temp}
 ; Pressure coupling
 pcoupl              = {npt_config.get('pcoupl', 'C-rescale')}
 pcoupltype          = {npt_config.get('pcoupltype', 'isotropic')}
-tau_p               = {npt_config.get('tau_p', 2.0)}
+tau_p               = {npt_config.get('tau_p', 5.0)}
 ref_p               = {pressure}
 compressibility     = {npt_config.get('compressibility', 4.5e-5)}
+refcoord_scaling    = com
 
 ; Periodic boundary conditions
 pbc                 = xyz

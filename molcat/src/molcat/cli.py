@@ -561,6 +561,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Custom cascade name written to config metadata",
     )
     init_cascade.add_argument(
+        "--prism-feedback",
+        type=Path,
+        default=None,
+        help="Optional PRISM->MolCat handoff or dmta_feedback JSON to tighten cascade constraints from MD/FEP readouts",
+    )
+    init_cascade.add_argument(
         "--output",
         "-o",
         type=Path,
@@ -1069,6 +1075,7 @@ def _init_cascade(
     no_redock: bool,
     target_count: int | None,
     name: str | None,
+    prism_feedback: Path | None,
     output: Path | None,
     overwrite: bool,
     as_json: bool,
@@ -1082,6 +1089,7 @@ def _init_cascade(
         include_redock=not no_redock,
         target_count=target_count,
         name=name,
+        prism_feedback=prism_feedback,
     )
     rendered = dump_cascade_json(cascade) + "\n"
     if output is not None:
@@ -3026,6 +3034,7 @@ def _dispatch_canonical(arguments: argparse.Namespace) -> int:
             no_redock=arguments.no_redock,
             target_count=arguments.target_count,
             name=arguments.name,
+            prism_feedback=arguments.prism_feedback,
             output=arguments.output,
             overwrite=arguments.overwrite,
             as_json=arguments.json_output,

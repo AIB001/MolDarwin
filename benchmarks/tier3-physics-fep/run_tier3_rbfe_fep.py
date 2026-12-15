@@ -159,7 +159,7 @@ def _strip_caps_pdb(src_pdb: Path, dst_pdb: Path) -> None:
     dst_pdb.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _extract_ligand_mol2(ligands_sdf: Path, lig_id: str, out_dir: Path) -> Path:
+def _extract_ligand_files(ligands_sdf: Path, lig_id: str, out_dir: Path) -> tuple[Path, Path]:
     from rdkit import Chem
 
     suppl = Chem.SDMolSupplier(str(ligands_sdf), removeHs=False, sanitize=False)
@@ -180,8 +180,32 @@ def _extract_ligand_mol2(ligands_sdf: Path, lig_id: str, out_dir: Path) -> Path:
     w.close()
 
     mol2_path = out_dir / f"{lig_id}.mol2"
-    _run(["obabel", str(sdf_path), "-O", str(mol2_path)])
+    if not mol2_path.is_file():
+        _run(["obabel", str(sdf_path), "-O", str(mol2_path)])
+    return sdf_path, mol2_path
+
+
+def _extract_ligand_mol2(ligands_sdf: Path, lig_id: str, out_dir: Path) -> Path:
+    _, mol2_path = _extract_ligand_files(ligands_sdf, lig_id, out_dir)
     return mol2_path
+
+
+def _prepare_cofactor_file(tdir: Path, out_dir: Path, *, prefer_sdf: bool = False) -> Path | None:
+    """Detect optional target cofactor (e.g. EG5 ADP in 01_protein/crd/cofactor.sdf)."""
+    crd = tdir / "01_protein" / "crd"
+    for cand_name in ("cofactor.sdf", "cofactor.mol2"):
+        src = crd / cand_name
+        if not src.is_file():
+            continue
+        if src.suffix.lower() == ".mol2":
+            return src
+        if prefer_sdf:
+            return src
+        dst_mol2 = out_dir / "cofactor.mol2"
+        if not dst_mol2.is_file():
+            _run(["obabel", str(src), "-O", str(dst_mol2)])
+        return dst_mol2
+    return None
 
 
 def _patch_fep_for_blackwell(
@@ -194,6 +218,8 @@ def _patch_fep_for_blackwell(
     cutoff_nm: float = 1.0,
     nstdhdl: int = 250,
     parallel_windows: int = 1,
+    vdw_potential_switch: bool = True,
+    adaptive_windows: bool = False,
 ) -> dict[str, Any]:
     """Delegate FEP hardware hardening & Blackwell sm_120 acceleration natively to MolDarwin PRISM."""
     mol_lab = Path(os.environ.get("MOL_LAB_ROOT", "/data3/zx/mol-lab-vnext"))
@@ -212,6 +238,8 @@ def _patch_fep_for_blackwell(
         nstdhdl=nstdhdl,
         bonded_gpu=True,
         parallel_windows=parallel_windows,
+        vdw_potential_switch=vdw_potential_switch,
+        adaptive_windows=adaptive_windows,
     )
 
 
@@ -236,6 +264,12 @@ def run_fep_edge(
     nstdhdl: int = 250,
     parallel_windows: int = 3,
     ff_cache_dir: Path | None = None,
+    lff: str = "gaff2",
+    charge_strategy: str = "none",
+    crystal_water: str = "pocket",
+    cofactor_path: Path | None = None,
+    vdw_potential_switch: bool = True,
+    adaptive_windows: bool = False,
 ) -> dict[str, Any]:
     edge_dir.mkdir(parents=True, exist_ok=True)
     fep_root = edge_dir / "GMX_PROLIG_FEP"
@@ -308,16 +342,21 @@ def run_fep_edge(
     if not (fep_root / "bound" / "repeat1" / "run_prod_standard.sh").exists():
         build_env = dict(env)
         build_env["OMP_NUM_THREADS"] = "2"
+        prism_cmd = [
+            "prism",
+            str(receptor_pdb),
+            str(lig_a_mol2),
+            "--fep",
+            "--mutant", str(lig_b_mol2),
+            "-o", str(edge_dir),
+            "-lff", str(lff),
+            "--charge-strategy", str(charge_strategy),
+            "--crystal-water", str(crystal_water),
+        ]
+        if cofactor_path is not None and cofactor_path.is_file():
+            prism_cmd.extend(["--cofactor", str(cofactor_path)])
         _run(
-            [
-                "prism",
-                str(receptor_pdb),
-                str(lig_a_mol2),
-                "--fep",
-                "--mutant", str(lig_b_mol2),
-                "-o", str(edge_dir),
-                "-lff", "gaff2",
-            ],
+            prism_cmd,
             env=build_env,
             log_path=edge_dir / "prism_fep_build.log",
         )
@@ -332,7 +371,10 @@ def run_fep_edge(
         cutoff_nm=active_cutoff,
         nstdhdl=nstdhdl,
         parallel_windows=parallel_windows,
+        vdw_potential_switch=vdw_potential_switch,
+        adaptive_windows=adaptive_windows,
     )
+    eff_n_windows = int(patch_info.get("n_windows", n_windows))
 
     # Step 2: Run legs cleanly with automatic cutoff escalation (1.0 -> 1.2 -> 1.4 nm)
     # only if an extra-large ligand triggers a grompp excluded-atom > cutoff error.
@@ -345,7 +387,7 @@ def run_fep_edge(
             p for p in leg_dir.glob("window_*/prod.log")
             if "Finished mdrun" in p.read_text(encoding="utf-8", errors="ignore")
         ]
-        if len(done_xvg) < n_windows:
+        if len(done_xvg) < eff_n_windows:
             leg_env = dict(env)
             if leg == "unbound" and patch_info.get("unbound_on_cpu"):
                 leg_env["CUDA_VISIBLE_DEVICES"] = ""
@@ -356,12 +398,14 @@ def run_fep_edge(
                     patch_info = _patch_fep_for_blackwell(
                         fep_root,
                         window_ns=window_ns,
-                        n_windows=n_windows,
+                        n_windows=eff_n_windows,
                         omp_threads=omp_threads,
                         hmr=hmr,
                         cutoff_nm=active_cutoff,
                         nstdhdl=nstdhdl,
                         parallel_windows=parallel_windows,
+                        vdw_potential_switch=vdw_potential_switch,
+                        adaptive_windows=False,
                     )
                 try:
                     if not (leg_dir / "build" / "npt.gro").exists() and (leg_dir / "run_build_equil.sh").exists():
@@ -442,6 +486,13 @@ def run_fep_edge(
         and (overlap is None or float(overlap) >= 0.03)
     )
 
+    from prism.physics_readout import audit_fep_physics_l0_plus
+
+    l0_plus_audit = audit_fep_physics_l0_plus(
+        edge_dir,
+        expected_cofactor=bool(cofactor_path is not None),
+    )
+
     return {
         "edge": f"{lig_a_id}->{lig_b_id}",
         "from_id": lig_a_id,
@@ -454,8 +505,10 @@ def run_fep_edge(
         "min_phase_space_overlap": overlap,
         "topology_l0_passed": topo_ok,
         "topology_l0_audit": topo_audit,
+        "physics_l0_plus_audit": l0_plus_audit,
         "converged": converged,
         "l0_passed": l0_pass,
+        "n_windows_used": eff_n_windows,
         "wall_s": round(time.monotonic() - t0, 2),
         "patch_info": patch_info,
         "summary_path": str(summary_out),
@@ -482,11 +535,19 @@ def main() -> int:
     parser.add_argument("--cutoff-nm", type=float, default=1.0, help="Initial nonbonded cutoff (auto-escalates 1.0->1.2->1.4 on grompp exclusion error)")
     parser.add_argument("--nstdhdl", type=int, default=250, help="dH/dlambda stride during production (default 250 = 1.0 ps at 4 fs)")
     parser.add_argument("--no-hmr", action="store_true", help="Disable HMR 4 fs and revert to 2 fs integration")
+    parser.add_argument("--lff", choices=["gaff2", "openff"], default="gaff2", help="Ligand force field (gaff2 or openff Sage 2.2 + NAGL)")
+    parser.add_argument("--charge-strategy", choices=["none", "mean", "ref", "mut"], default="none", help="Hybrid common-atom charge strategy (default: none)")
+    parser.add_argument("--crystal-water", choices=["pocket", "all", "none"], default="pocket", help="Crystal water retention policy (default: pocket)")
+    parser.add_argument("--adaptive-windows", action="store_true", help="Adapt lambda window count (12/16/21/24) to perturbation size")
+    parser.add_argument("--no-potential-switch", action="store_true", help="Disable LJ Potential-switch modifier")
+    parser.add_argument("--no-cofactor", action="store_true", help="Skip automatic target cofactor.sdf inclusion")
     parser.add_argument("--parallel-legs", action="store_true", help="Run unbound and bound legs concurrently on the same GPU (best for <=2 GPUs)")
     parser.add_argument("--edges", nargs="*", help="Optional explicit edges A:B B:C C:A")
     args = parser.parse_args()
 
     mol_lab = Path(os.environ.get("MOL_LAB_ROOT", "/data3/zx/mol-lab-vnext"))
+    if str(mol_lab) not in sys.path:
+        sys.path.insert(0, str(mol_lab))
     tdir, exp_dg, all_edges = _load_target_data(args.data_root, args.target)
 
     if args.edges:
@@ -507,7 +568,13 @@ def main() -> int:
 
     ligands_sdf = tdir / "02_ligands" / "ligands.sdf"
     needed_ligs = sorted({x for a, b in chosen for x in (a, b)})
-    mol2_map = {lid: _extract_ligand_mol2(ligands_sdf, lid, prep_dir) for lid in needed_ligs}
+    prefer_sdf = args.lff == "openff"
+    lig_file_map: dict[str, Path] = {}
+    for lid in needed_ligs:
+        sdf_p, mol2_p = _extract_ligand_files(ligands_sdf, lid, prep_dir)
+        lig_file_map[lid] = sdf_p if prefer_sdf else mol2_p
+
+    cofactor_path = None if args.no_cofactor else _prepare_cofactor_file(tdir, prep_dir, prefer_sdf=prefer_sdf)
 
     ff_cache_dir = prep_dir / "_ligand_ff_cache"
     results: list[dict[str, Any]] = []
@@ -516,9 +583,9 @@ def main() -> int:
         res = run_fep_edge(
             receptor_pdb=receptor_pdb,
             lig_a_id=lig_a,
-            lig_a_mol2=mol2_map[lig_a],
+            lig_a_mol2=lig_file_map[lig_a],
             lig_b_id=lig_b,
-            lig_b_mol2=mol2_map[lig_b],
+            lig_b_mol2=lig_file_map[lig_b],
             edge_dir=args.out_dir / f"edge_{lig_a}_to_{lig_b}",
             gpu_id=args.gpu,
             window_ns=args.window_ns,
@@ -533,14 +600,32 @@ def main() -> int:
             nstdhdl=int(args.nstdhdl),
             parallel_windows=int(args.parallel_windows),
             ff_cache_dir=ff_cache_dir,
+            lff=args.lff,
+            charge_strategy=args.charge_strategy,
+            crystal_water=args.crystal_water,
+            cofactor_path=cofactor_path,
+            vdw_potential_switch=not bool(args.no_potential_switch),
+            adaptive_windows=bool(args.adaptive_windows),
         )
         results.append(res)
 
-    # Thermodynamic cycle closure check if 3-edge cycle A->B->C->A
+    # Thermodynamic cycle closure check if 3-edge cycle A->B->C->A + weighted MLE reconciliation
     cycle_closure = None
     if len(results) == 3 and all(r["pred_ddg_kcal_mol"] is not None for r in results):
         if results[0]["to_id"] == results[1]["from_id"] and results[1]["to_id"] == results[2]["from_id"] and results[2]["to_id"] == results[0]["from_id"]:
             cycle_closure = round(abs(sum(float(r["pred_ddg_kcal_mol"]) for r in results)), 4)
+
+    from prism.physics_readout import solve_cycle_closure_mle
+
+    mle_summary = solve_cycle_closure_mle(results)
+    mle_edge_map = {e["edge"]: e["mle_ddg_kcal_mol"] for e in mle_summary.get("edges", [])}
+    mle_abs_errs = [
+        abs(float(mle_edge_map[r["edge"]]) - float(r["exp_ddg_kcal_mol"]))
+        for r in results
+        if r["edge"] in mle_edge_map and r.get("exp_ddg_kcal_mol") is not None
+    ]
+    mle_mue = round(sum(mle_abs_errs) / len(mle_abs_errs), 4) if mle_abs_errs else None
+    mle_rmse = round(math.sqrt(sum(e * e for e in mle_abs_errs) / len(mle_abs_errs)), 4) if mle_abs_errs else None
 
     abs_errs = [float(r["abs_error_kcal_mol"]) for r in results if r["abs_error_kcal_mol"] is not None]
     mue = round(sum(abs_errs) / len(abs_errs), 4) if abs_errs else None
@@ -550,13 +635,21 @@ def main() -> int:
         "schema": "md-tier3-rbfe-cycle-report/1",
         "generated_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "target": args.target,
+        "lff": args.lff,
+        "charge_strategy": args.charge_strategy,
+        "crystal_water": args.crystal_water,
+        "cofactor": str(cofactor_path) if cofactor_path else None,
         "window_ns": args.window_ns,
         "n_windows": args.n_windows,
+        "adaptive_windows": bool(args.adaptive_windows),
         "n_edges": len(results),
         "n_l0_passed": sum(1 for r in results if r["l0_passed"]),
         "mue_kcal_mol": mue,
         "rmse_kcal_mol": rmse,
+        "mle_mue_kcal_mol": mle_mue,
+        "mle_rmse_kcal_mol": mle_rmse,
         "cycle_closure_error_kcal_mol": cycle_closure,
+        "cycle_closure_mle": mle_summary,
         "total_gpu_hours": round(sum(r["wall_s"] for r in results) / 3600.0, 4),
         "edges": results,
     }

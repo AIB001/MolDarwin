@@ -92,9 +92,17 @@ except ImportError as e:
 
 
 class OpenFFForceFieldGenerator(ForceFieldGeneratorBase):
-    """OpenFF force field generator wrapper"""
+    """OpenFF force field generator wrapper (Sage 2.2 + fast NAGL GNN AM1-BCC when available)."""
 
-    def __init__(self, ligand_path, output_dir, charge=0, forcefield="openff-2.1.0", overwrite=False):
+    def __init__(
+        self,
+        ligand_path,
+        output_dir,
+        charge=0,
+        forcefield="openff-2.2.1",
+        overwrite=False,
+        charge_method="auto",
+    ):
         """
         Initialize OpenFF force field generator
 
@@ -107,14 +115,18 @@ class OpenFFForceFieldGenerator(ForceFieldGeneratorBase):
         charge : int
             Molecule charge (default: 0)
         forcefield : str
-            OpenFF force field version (default: "openff-2.1.0")
+            OpenFF force field version (default: "openff-2.2.1", falls back to 2.2.0 / 2.1.0)
         overwrite : bool
             Whether to overwrite existing files
+        charge_method : str
+            Partial charge method: "auto" (prefers fast NAGL GNN AM1-BCC when installed,
+            falling back to OpenFF AM1-BCC), "nagl", or "am1bcc".
         """
         super().__init__(ligand_path, output_dir, overwrite)
 
         self.charge = charge
         self.forcefield_name = forcefield
+        self.charge_method = str(charge_method or os.environ.get("PRISM_OPENFF_CHARGE_METHOD", "auto")).strip().lower()
         self.box_size = 1.0  # nm
 
         # Output directory for OpenFF files
@@ -151,14 +163,25 @@ class OpenFFForceFieldGenerator(ForceFieldGeneratorBase):
 
         try:
             # Check if output already exists BEFORE trying to load molecule
-            # This allows using cached files even when antechamber/obabel are not available
             if os.path.exists(self.lig_ff_dir) and not self.overwrite:
                 if self.check_required_files(self.lig_ff_dir):
                     print_info(f"Using cached OpenFF parameters from: {path(self.lig_ff_dir)}")
-                    print("All required files found:")
-                    for f in sorted(os.listdir(self.lig_ff_dir)):
-                        print_success(f, prefix="  -")
-                    print_warning("Use --overwrite to regenerate")
+                    return self.lig_ff_dir
+
+            # Cross-edge content-addressed cache via PRISM_LIGAND_FF_CACHE
+            cache_dir_env = os.environ.get("PRISM_LIGAND_FF_CACHE", "").strip()
+            cache_entry = None
+            if cache_dir_env and os.path.isfile(self.ligand_path):
+                import hashlib
+
+                lig_hash = hashlib.sha256(Path(self.ligand_path).read_bytes()).hexdigest()[:24]
+                cache_key = f"{lig_hash}_{self.forcefield_name}_{self.charge_method}"
+                cache_entry = os.path.join(cache_dir_env, cache_key)
+                if not self.overwrite and os.path.isdir(cache_entry) and self.check_required_files(cache_entry):
+                    if os.path.exists(self.lig_ff_dir):
+                        shutil.rmtree(self.lig_ff_dir)
+                    shutil.copytree(cache_entry, self.lig_ff_dir)
+                    print_info(f"Cache hit (OpenFF): {path(cache_entry)} -> {path(self.lig_ff_dir)}")
                     return self.lig_ff_dir
 
             # Create output directory
@@ -173,6 +196,20 @@ class OpenFFForceFieldGenerator(ForceFieldGeneratorBase):
             print(f"  Generating parameters with {self.forcefield_name}...")
             self._generate_parameters(mol)
             print_success("  Parameters generated successfully")
+
+            if cache_entry and self.check_required_files(self.lig_ff_dir):
+                try:
+                    os.makedirs(cache_dir_env, exist_ok=True)
+                    tmp_cache = f"{cache_entry}.tmp.{os.getpid()}"
+                    if os.path.exists(tmp_cache):
+                        shutil.rmtree(tmp_cache)
+                    shutil.copytree(self.lig_ff_dir, tmp_cache)
+                    if not os.path.exists(cache_entry):
+                        os.replace(tmp_cache, cache_entry)
+                    else:
+                        shutil.rmtree(tmp_cache, ignore_errors=True)
+                except OSError:
+                    pass
 
             print(f"\n{'='*60}")
             print_success("OpenFF force field generation completed!")
@@ -232,104 +269,125 @@ class OpenFFForceFieldGenerator(ForceFieldGeneratorBase):
                 raise RuntimeError(f"Both OpenFF and RDKit failed to load SDF: {e}, {rdkit_e}")
 
     def _load_mol2(self):
-        """Load molecule from MOL2 file - IMPROVED VERSION"""
+        """Load molecule from MOL2 file (fast RDKit path first; avoids redundant sqm!)."""
+        try:
+            from rdkit import Chem
+
+            rdmol = Chem.MolFromMol2File(self.ligand_path, sanitize=True, removeHs=False)
+            if rdmol is not None:
+                mol = Molecule.from_rdkit(rdmol, allow_undefined_stereo=True)
+                print(f"Loaded MOL2 directly via RDKit (no sqm): {mol.n_atoms} atoms")
+                return mol
+        except Exception as rd_err:
+            print(f"RDKit MOL2 fast-path skipped ({rd_err}); falling back to Open Babel/antechamber...")
+
         print("Converting MOL2 to SDF for OpenFF...")
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            # Copy input file to temp directory to avoid path issues
             temp_mol2 = os.path.join(temp_dir, "input.mol2")
             temp_sdf = os.path.join(temp_dir, "output.sdf")
-
             shutil.copy2(self.ligand_path, temp_mol2)
 
-            # Try antechamber first with improved parameters
+            # Prefer fast Open Babel conversion before slow antechamber -c bcc
+            try:
+                import subprocess
+
+                cmd = ["obabel", "-i", "mol2", "input.mol2", "-o", "sdf", "-O", "output.sdf"]
+                result = subprocess.run(cmd, capture_output=True, text=True, cwd=temp_dir, timeout=60)
+                if result.returncode == 0 and os.path.exists(temp_sdf):
+                    mol = Molecule.from_file(temp_sdf, allow_undefined_stereo=True)
+                    print(f"Converted MOL2 to SDF using Open Babel: {mol.n_atoms} atoms")
+                    return mol
+            except Exception as ob_err:
+                print(f"Open Babel fast conversion skipped ({ob_err}); trying antechamber...")
+
+            # Fallback to antechamber
             try:
                 import subprocess
 
                 cmd = [
                     "antechamber",
                     "-i",
-                    "input.mol2",  # Use relative path in temp dir
+                    "input.mol2",
                     "-fi",
                     "mol2",
                     "-o",
-                    "output.sdf",  # Use relative path in temp dir
+                    "output.sdf",
                     "-fo",
                     "sdf",
-                    "-c",
-                    "bcc",  # Use BCC charge method instead of 'wc'
                     "-nc",
                     str(self.charge),
                 ]
-
-                print(f"Running antechamber with command: {' '.join(cmd)}")
-                # antechamber runs sqm (AM1-BCC), which can hang on charged/large
-                # ligands — bound it so the build fails over to obabel instead.
-                result = subprocess.run(cmd, capture_output=True, text=True, cwd=temp_dir, timeout=600)
-
+                result = subprocess.run(cmd, capture_output=True, text=True, cwd=temp_dir, timeout=300)
                 if result.returncode == 0 and os.path.exists(temp_sdf):
-                    mol = Molecule.from_file(temp_sdf)
+                    mol = Molecule.from_file(temp_sdf, allow_undefined_stereo=True)
                     print(f"Converted MOL2 to SDF using antechamber: {mol.n_atoms} atoms")
                     return mol
-                else:
-                    print(f"Antechamber failed with return code {result.returncode}")
-                    print(f"STDERR: {result.stderr}")
-                    print(f"STDOUT: {result.stdout}")
-                    raise RuntimeError(f"Antechamber conversion failed")
-
-            except FileNotFoundError:
-                print("Antechamber not found, trying Open Babel...")
             except Exception as e:
                 print(f"Antechamber conversion failed: {e}")
 
-            # Try Open Babel as fallback
-            try:
-                import subprocess
-
-                cmd = [
-                    "obabel",
-                    "-i",
-                    "mol2",
-                    "input.mol2",
-                    "-o",
-                    "sdf",
-                    "-O",
-                    "output.sdf",
-                    "-h",  # Add hydrogens
-                ]
-
-                print(f"Running Open Babel with command: {' '.join(cmd)}")
-                result = subprocess.run(cmd, capture_output=True, text=True, cwd=temp_dir, timeout=300)
-
-                if result.returncode == 0 and os.path.exists(temp_sdf):
-                    mol = Molecule.from_file(temp_sdf)
-                    print(f"Converted MOL2 to SDF using Open Babel: {mol.n_atoms} atoms")
-                    return mol
-                else:
-                    print(f"Open Babel failed with return code {result.returncode}")
-                    print(f"STDERR: {result.stderr}")
-                    raise RuntimeError("Open Babel conversion failed")
-
-            except FileNotFoundError:
-                raise RuntimeError("Neither antechamber nor obabel found. Please install AmberTools or Open Babel.")
-            except Exception as e:
-                raise RuntimeError(f"Open Babel conversion failed: {e}")
-
-            # If all methods fail
             raise RuntimeError(
-                "Could not convert MOL2 file. Please check the input file and ensure antechamber or obabel is installed."
+                "Could not convert MOL2 file for OpenFF via RDKit, Open Babel, or antechamber."
             )
 
+    def _assign_fast_nagl_charges(self, mol) -> bool:
+        """Assign conformer-independent AM1-BCC charges via OpenFF NAGL GNN (~20 ms)."""
+        if self.charge_method not in ("auto", "nagl"):
+            return False
+        try:
+            from openff.nagl import GNNModel
+            from openff.nagl_models import list_available_nagl_models
+
+            models = [str(m) for m in list_available_nagl_models() if "am1bcc" in str(m).lower()]
+            if not models:
+                return False
+            # Prefer highest versioned production AM1-BCC NAGL model
+            model_path = sorted(models)[-1]
+            model = GNNModel.load(model_path, eval_mode=True)
+            charges = model.compute_property(mol, as_numpy=True)
+            # Ensure exact formal-charge conservation
+            formal_q = float(mol.total_charge.m_as(unit.elementary_charge))
+            delta = (formal_q - float(np.sum(charges))) / max(1, len(charges))
+            charges = np.asarray(charges, dtype=float) + delta
+            mol.partial_charges = charges * unit.elementary_charge
+            print_success(f"Assigned fast NAGL GNN AM1-BCC charges ({Path(model_path).name})", prefix="  ")
+            return True
+        except Exception as exc:
+            if self.charge_method == "nagl":
+                raise RuntimeError(f"Explicit NAGL charge assignment failed: {exc}") from exc
+            print_warning(f"NAGL fast charges unavailable ({exc}); falling back to OpenFF AM1-BCC", prefix="  ")
+            return False
+
+    def _resolve_openff_forcefield(self):
+        """Load requested OpenFF force field with graceful Sage 2.2 -> 2.1 fallback."""
+        candidates = [self.forcefield_name]
+        for fb in ("openff-2.2.1", "openff-2.2.0", "openff-2.1.0"):
+            if fb not in candidates:
+                candidates.append(fb)
+        last_err = None
+        for name in candidates:
+            fname = name if name.endswith(".offxml") else f"{name}.offxml"
+            try:
+                ff = ForceField(fname)
+                if name != self.forcefield_name:
+                    print_info(f"Resolved OpenFF force field: {fname}")
+                return ff
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"Unable to load any OpenFF force field ({candidates}): {last_err}")
+
     def _generate_parameters(self, mol):
-        """Generate OpenFF parameters and write GROMACS files"""
+        """Generate OpenFF parameters (Sage 2.2 + NAGL fast charges when available) and write GROMACS files."""
         print("Generating OpenFF parameters...")
 
-        # Load force field
-        ff = ForceField(f"{self.forcefield_name}.offxml")
+        ff = self._resolve_openff_forcefield()
+        used_nagl = self._assign_fast_nagl_charges(mol)
 
-        # Create interchange
         print("Creating OpenFF Interchange...")
-        interchange = Interchange.from_smirnoff(ff, [mol])
+        if used_nagl:
+            interchange = Interchange.from_smirnoff(ff, [mol], charge_from_molecules=[mol])
+        else:
+            interchange = Interchange.from_smirnoff(ff, [mol])
 
         # Add box vectors
         interchange = self._add_box_vectors(interchange)

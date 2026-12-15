@@ -43,7 +43,7 @@ class HybridBuildService:
         self,
         dist_cutoff: float = 0.08,
         charge_cutoff: float = 0.05,
-        charge_common: str = "mean",
+        charge_common: str = "none",
         charge_reception: str = "surround",
     ) -> None:
         self.dist_cutoff = dist_cutoff
@@ -146,8 +146,29 @@ class HybridBuildService:
             charge_reception=self.charge_reception,
         )
         mapping = mapper.map(ref_atoms, mut_atoms, bonds_a=bonds_a, bonds_b=bonds_b)
+        from prism.fep.core.atomic import build_mass_dict_from_atoms
+
+        def _extract_itp_masses(itp_path: Path, atoms: list) -> dict[str, float]:
+            masses = build_mass_dict_from_atoms(atoms)
+            in_atoms = False
+            for raw in itp_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = raw.strip()
+                if not s or s.startswith(";"):
+                    continue
+                if s.startswith("["):
+                    in_atoms = s.strip("[] ").lower() == "atoms"
+                    continue
+                if in_atoms:
+                    cols = s.split(";", 1)[0].split()
+                    if len(cols) >= 8:
+                        try:
+                            masses[cols[1]] = float(cols[7])
+                        except ValueError:
+                            pass
+            return masses
+
         params_a = LigandTopologyInput(
-            masses={},
+            masses=_extract_itp_masses(ref_itp, ref_atoms),
             bonds=ref_itp_data["sections"].get("bonds", []),
             pairs=ref_itp_data["sections"].get("pairs", []),
             angles=ref_itp_data["sections"].get("angles", []),
@@ -155,7 +176,7 @@ class HybridBuildService:
             impropers=ref_itp_data["sections"].get("impropers", []),
         )
         params_b = LigandTopologyInput(
-            masses={},
+            masses=_extract_itp_masses(mut_itp, mut_atoms),
             bonds=mut_itp_data["sections"].get("bonds", []),
             pairs=mut_itp_data["sections"].get("pairs", []),
             angles=mut_itp_data["sections"].get("angles", []),

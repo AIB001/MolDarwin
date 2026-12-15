@@ -376,10 +376,12 @@ class FEPWorkflowMixin:
             self.mdp_generator.output_dir = output_dir
 
             if use_protein:
-                # Normal protein+ligand system
+                # Normal protein+ligand(+cofactor) system
                 self.run_normal()
             else:
-                # Ligand-only system: skip protein processing and reuse reference FF when available
+                # Ligand-only system: keep only primary FEP ligand (never cofactors) and reuse reference FF
+                if isinstance(self.ligand_paths, list) and len(self.ligand_paths) > 1:
+                    self.ligand_paths = [self.ligand_paths[0]]
                 self._build_ligand_only_system(
                     output_dir,
                     box_size=box_size,

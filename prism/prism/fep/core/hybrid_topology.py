@@ -137,7 +137,7 @@ class HybridTopologyBuilder:
     """
 
     def __init__(
-        self, charge_strategy: str = "mean", charge_reception: str = "surround", recharge_hydrogen: bool = False
+        self, charge_strategy: str = "none", charge_reception: str = "surround", recharge_hydrogen: bool = False
     ):
         if charge_strategy not in ["ref", "mut", "mean", "none"]:
             raise ValueError(f"Invalid charge_strategy: {charge_strategy}")
@@ -267,7 +267,7 @@ class HybridTopologyBuilder:
                     state_b_charge=0.0,
                     element=atom_a.element,
                     mass=masses_a.get(atom_a.atom_type, self._get_default_mass(atom_a.element)),
-                    mass_b=self._get_default_mass("DUM"),
+                    mass_b=masses_a.get(atom_a.atom_type, self._get_default_mass(atom_a.element)),
                     is_perturbed=True,  # MUST write B-state columns
                     source_a_index=atom_a.index,  # Store source A index for bond mapping
                     source_b_index=None,  # No source B index (atom is dummy in B)
@@ -288,7 +288,7 @@ class HybridTopologyBuilder:
                     state_b_type=atom_b.atom_type,
                     state_b_charge=atom_b.charge,
                     element=atom_b.element,
-                    mass=self._get_default_mass("DUM"),
+                    mass=masses_b.get(atom_b.atom_type, self._get_default_mass(atom_b.element)),
                     mass_b=masses_b.get(atom_b.atom_type, self._get_default_mass(atom_b.element)),
                     is_perturbed=True,  # MUST write B-state columns
                     source_a_index=None,  # No source A index (atom is dummy in A)

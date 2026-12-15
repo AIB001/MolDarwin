@@ -21,6 +21,68 @@ from ..utils.colors import (
 class SystemPreparationMixin:
     """Mixin providing protein preparation, MDP generation, and script utilities."""
 
+    def _extract_ligand_heavy_coords(self):
+        """Parse heavy-atom 3D coordinates (Angstroms) from configured ligand files."""
+        import numpy as np
+
+        coords = []
+        raw_paths = getattr(self, "ligand_paths", None) or []
+        if isinstance(raw_paths, (str, Path)):
+            raw_paths = [raw_paths]
+        for lp in raw_paths:
+            p = Path(lp)
+            if not p.is_file():
+                continue
+            ext = p.suffix.lower()
+            try:
+                lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            if ext == ".mol2":
+                in_atom = False
+                for ln in lines:
+                    s = ln.strip()
+                    if s.startswith("@<TRIPOS>ATOM"):
+                        in_atom = True
+                        continue
+                    if s.startswith("@<TRIPOS>"):
+                        in_atom = False
+                        continue
+                    if in_atom and s:
+                        parts = s.split()
+                        if len(parts) >= 6:
+                            atype = parts[5].split(".")[0].upper()
+                            if atype != "H":
+                                try:
+                                    coords.append((float(parts[2]), float(parts[3]), float(parts[4])))
+                                except ValueError:
+                                    pass
+            elif ext in {".sdf", ".mol"}:
+                if len(lines) >= 4:
+                    try:
+                        n_atoms = int(lines[3][0:3].strip())
+                    except ValueError:
+                        n_atoms = 0
+                    for ln in lines[4 : 4 + n_atoms]:
+                        parts = ln.split()
+                        if len(parts) >= 4 and parts[3].upper() != "H":
+                            try:
+                                coords.append((float(parts[0]), float(parts[1]), float(parts[2])))
+                            except ValueError:
+                                pass
+            elif ext == ".pdb":
+                for ln in lines:
+                    if ln.startswith(("ATOM", "HETATM")) and len(ln) >= 54:
+                        elem = (ln[76:78].strip() if len(ln) >= 78 else ln[12:16].strip()[:1]).upper()
+                        if elem != "H":
+                            try:
+                                coords.append((float(ln[30:38]), float(ln[38:46]), float(ln[46:54])))
+                            except ValueError:
+                                pass
+        if not coords:
+            return None
+        return np.asarray(coords, dtype=float)
+
     def clean_protein(self, ion_mode=None, distance_cutoff=None, keep_crystal_water=None, remove_artifacts=None):
         """
         Clean the protein PDB file with intelligent metal ion handling.
@@ -73,10 +135,16 @@ class SystemPreparationMixin:
         if distance_cutoff is None:
             distance_cutoff = self.config.get("protein_preparation", {}).get("metal_distance_cutoff", 5.0)
         if keep_crystal_water is None:
-            keep_crystal_water = self.config.get("protein_preparation", {}).get("keep_crystal_water", False)
+            keep_crystal_water = self.config.get("protein_preparation", {}).get("keep_crystal_water", "pocket")
+        water_ligand_cutoff = float(
+            self.config.get("protein_preparation", {}).get("crystal_water_cutoff", 8.0)
+        )
         if remove_artifacts is None:
             remove_artifacts = self.config.get("protein_preparation", {}).get("remove_crystallization_artifacts", True)
         nterm_met = self.config.get("protein_preparation", {}).get("nterm_met", "keep")
+
+        # Extract ligand heavy-atom coordinates (Angstroms) for pocket-proximity crystal-water retention
+        ligand_coords = self._extract_ligand_heavy_coords()
 
         # Get custom metals from config
         keep_custom = self.config.get("protein_preparation", {}).get("keep_custom_metals", [])
@@ -93,6 +161,8 @@ class SystemPreparationMixin:
             verbose=True,
             drop_nterm_met=nterm_met,
             forcefield_name=self.forcefield["name"] if self.forcefield else None,
+            ligand_coords=ligand_coords,
+            water_ligand_cutoff=water_ligand_cutoff,
         )
 
         # Deposited modified amino acids are normally HETATM records. The

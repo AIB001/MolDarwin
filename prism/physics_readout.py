@@ -1342,6 +1342,8 @@ def patch_prism_fep_for_hardware(
     nstdhdl: int = 250,
     parallel_windows: int | None = None,
     drop_fep_xtc: bool = True,
+    vdw_potential_switch: bool = True,
+    adaptive_windows: bool = False,
 ) -> dict[str, Any]:
     """Autonomously harden & accelerate PRISM-FEP scripts, topologies & MDPs.
 
@@ -1421,7 +1423,16 @@ def patch_prism_fep_for_hardware(
             except Exception:
                 pass
 
-    n_win = max(2, int(n_windows))
+    adaptive_rec: dict[str, Any] | None = None
+    if adaptive_windows or int(n_windows) <= 0:
+        first_hybrid = next(iter(sorted(root.rglob("hybrid.itp"))), None)
+        if first_hybrid is not None:
+            adaptive_rec = recommend_fep_windows(first_hybrid, default_windows=max(2, int(n_windows or 21)))
+            n_win = int(adaptive_rec["recommended_windows"])
+        else:
+            n_win = max(2, int(n_windows or 21))
+    else:
+        n_win = max(2, int(n_windows))
     if str(schedule_mode).strip().lower() == "linear":
         lam_vals = [i / (n_win - 1) for i in range(n_win)]
     else:
@@ -1445,6 +1456,11 @@ def patch_prism_fep_for_hardware(
                         tmpl_txt,
                     )
                     target.write_text(cloned, encoding="utf-8")
+            # Prune excess window MDPs when adaptive_windows selects fewer than template default
+            for extra in sorted(mdps_dir.glob(f"{prefix}_*.mdp")):
+                m_idx = re.search(rf"^{prefix}_(\d+)\.mdp$", extra.name)
+                if m_idx and int(m_idx.group(1)) >= n_win:
+                    extra.unlink(missing_ok=True)
 
     patched_mdps = 0
     cutoff_val = max(1.0, float(min_cutoff_nm))
@@ -1470,6 +1486,13 @@ def patch_prism_fep_for_hardware(
         new_txt = _bump_cutoff(new_txt, "rcoulomb")
         new_txt = _bump_cutoff(new_txt, "rvdw")
         is_em = mdp.name in ("em.mdp",) or mdp.name.startswith("em_short")
+        if vdw_potential_switch and not is_em:
+            m_rvdw = re.search(r"(?im)^\s*rvdw\s*=\s*([0-9]+(?:\.[0-9]+)?)", new_txt)
+            eff_rvdw = float(m_rvdw.group(1)) if m_rvdw else cutoff_val
+            rvdw_switch = max(0.80, round(eff_rvdw - 0.10, 2))
+            new_txt = _set_mdp_key(new_txt, "vdwtype", "Cut-off")
+            new_txt = _set_mdp_key(new_txt, "vdw-modifier", "Potential-switch")
+            new_txt = _set_mdp_key(new_txt, "rvdw-switch", f"{rvdw_switch:.2f}")
         unconstrained = bool(re.search(r"(?im)^\s*constraints\s*=\s*none\b", new_txt))
         if unconstrained and restore_hbond_constraints and not is_em:
             new_txt = _set_mdp_key(new_txt, "constraints", "h-bonds")
@@ -1511,14 +1534,25 @@ def patch_prism_fep_for_hardware(
             equil_nsteps = max(5000, int(round(float(equil_ps) / equil_dt)))
             new_txt = re.sub(r"(?im)^(\s*dt\s*=\s*).*$", rf"\g<1>{equil_dt:g}", new_txt)
             new_txt = re.sub(r"(?im)^(\s*nsteps\s*=\s*)-?[0-9]+", rf"\g<1>{equil_nsteps}", new_txt)
+            new_txt = _set_mdp_key(new_txt, "nstlist", "40")
             new_txt = re.sub(r"(?im)^(\s*nstxout\s*=\s*)-?[0-9]+", r"\g<1>0", new_txt)
             new_txt = re.sub(r"(?im)^(\s*nstvout\s*=\s*)-?[0-9]+", r"\g<1>0", new_txt)
             new_txt = _set_mdp_key(new_txt, "nstxout-compressed", "0")
+            if mdp.name == "npt.mdp":
+                # Prevent period-2 barostat resonance in compact dodecahedron boxes under -DPOSRES
+                new_txt = _set_mdp_key(new_txt, "refcoord_scaling", "com")
+                new_txt = _set_mdp_key(new_txt, "tau_p", "5.0")
+                new_txt = _set_mdp_key(new_txt, "continuation", "yes")
+                new_txt = _set_mdp_key(new_txt, "gen_vel", "no")
         elif mdp.name.startswith("npt_short"):
             win_dt = min(eff_dt, 0.002)
             win_equil_nsteps = max(2000, int(round(float(window_equil_ps) / win_dt)))
             new_txt = re.sub(r"(?im)^(\s*dt\s*=\s*).*$", rf"\g<1>{win_dt:g}", new_txt)
             new_txt = re.sub(r"(?im)^(\s*nsteps\s*=\s*)-?[0-9]+", rf"\g<1>{win_equil_nsteps}", new_txt)
+            new_txt = _set_mdp_key(new_txt, "nstlist", "40")
+            new_txt = _set_mdp_key(new_txt, "refcoord_scaling", "com")
+            if re.search(r"(?im)^\s*pcoupl\s*=\s*(?!no\b)", new_txt):
+                new_txt = _set_mdp_key(new_txt, "tau_p", "5.0")
             new_txt = re.sub(r"(?im)^(\s*nstxout\s*=\s*)-?[0-9]+", r"\g<1>0", new_txt)
             new_txt = re.sub(r"(?im)^(\s*nstvout\s*=\s*)-?[0-9]+", r"\g<1>0", new_txt)
             new_txt = _set_mdp_key(new_txt, "nstxout-compressed", "0")
@@ -1629,6 +1663,8 @@ fi
         "nstdhdl": int(nstdhdl),
         "parallel_windows_recommended": eff_parallel_win,
         "n_windows": n_win,
+        "adaptive_windows": adaptive_rec,
+        "vdw_potential_switch": bool(vdw_potential_switch),
         "schedule_mode": str(schedule_mode),
         "min_cutoff_nm": cutoff_val,
         "nsteps_per_window": prod_nsteps_recorded,
@@ -1639,6 +1675,460 @@ fi
         "hmr_fixes": hmr_fixes,
         "topology_l0_passed": all(bool(a.get("passed")) for a in topology_l0_audits) if topology_l0_audits else True,
         "topology_l0_audits": topology_l0_audits,
+    }
+
+
+def recommend_fep_windows(
+    hybrid_itp_path: str | Path,
+    *,
+    default_windows: int = 21,
+) -> dict[str, Any]:
+    """Recommend adaptive coupled-FEP lambda window count from hybrid topology complexity.
+
+    Counts atoms whose type or partial charge changes between state A and state B,
+    dummy atoms, and net charge change ``|delta_q|``:
+      - ``<= 6`` perturbed neutral atoms (e.g. H -> F/Cl/Me): 12 windows
+      - ``7..15`` perturbed neutral atoms: 16 windows
+      - ``16..30`` perturbed neutral atoms: 21 windows
+      - ``> 30`` perturbed atoms or charge-changing (``|delta_q| >= 1e-3``): 24 windows
+    Flags ``bridge_recommended=True`` when ``n_dummy_atoms > 16`` or ``n_perturbed_heavy > 14``.
+    """
+    p = Path(hybrid_itp_path)
+    if not p.is_file():
+        return {
+            "recommended_windows": max(2, int(default_windows)),
+            "n_perturbed_atoms": 0,
+            "n_perturbed_heavy": 0,
+            "n_dummy_atoms": 0,
+            "delta_q": 0.0,
+            "bridge_recommended": False,
+            "tier": "default",
+        }
+
+    in_atoms = False
+    n_pert = 0
+    n_pert_heavy = 0
+    n_dummy = 0
+    q_a = 0.0
+    q_b = 0.0
+    for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = raw.strip()
+        if not s or s.startswith(";") or s.startswith("#"):
+            continue
+        if s.startswith("["):
+            in_atoms = s.strip("[] ").lower() == "atoms"
+            continue
+        if not in_atoms:
+            continue
+        cols = raw.split(";", 1)[0].split()
+        if len(cols) < 8:
+            continue
+        atype_a = cols[1]
+        aname = cols[4]
+        try:
+            qa = float(cols[6])
+            ma = float(cols[7])
+        except ValueError:
+            continue
+        if len(cols) >= 11:
+            atype_b = cols[8]
+            try:
+                qb = float(cols[9])
+                mb = float(cols[10])
+            except ValueError:
+                qb, mb = qa, ma
+        else:
+            atype_b, qb, mb = atype_a, qa, ma
+        q_a += qa
+        q_b += qb
+        is_dum = atype_a.startswith("DUM_") or atype_b.startswith("DUM_")
+        is_type_diff = atype_a != atype_b
+        # Count significant charge redistributions (>=0.05 e); tiny AM1-BCC scaffold
+        # relaxations under charge_strategy='none' do not inflate lambda curvature.
+        is_q_diff = abs(qa - qb) >= 0.05
+        if is_dum or is_type_diff or is_q_diff:
+            n_pert += 1
+            if is_dum:
+                n_dummy += 1
+            if max(ma, mb) > 4.0 and not aname.upper().startswith("H"):
+                n_pert_heavy += 1
+
+    delta_q = abs(q_b - q_a)
+    if delta_q >= 1e-3 or n_pert > 30:
+        rec = 24
+        tier = "charge_or_large"
+    elif n_pert <= 6 and n_dummy <= 6:
+        rec = 12
+        tier = "small"
+    elif n_pert <= 15 and n_dummy <= 12:
+        rec = 16
+        tier = "medium"
+    else:
+        rec = 21
+        tier = "standard"
+
+    return {
+        "recommended_windows": rec,
+        "n_perturbed_atoms": n_pert,
+        "n_perturbed_heavy": n_pert_heavy,
+        "n_dummy_atoms": n_dummy,
+        "delta_q": round(delta_q, 4),
+        "bridge_recommended": bool(n_dummy > 16 or n_pert_heavy > 14),
+        "tier": tier,
+    }
+
+
+def solve_cycle_closure_mle(
+    edges: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Variance-weighted maximum-likelihood (DiffNet / WLS) cycle-closure solver.
+
+    Solves ``min_g sum_e w_e * ((g[to_e] - g[from_e]) - ddg_e)^2`` subject to
+    ``mean(g) = 0``, where ``w_e = 1 / max(err_e, 0.05)^2``. Returns globally
+    consistent per-ligand ``dg_mle``, reconciled per-edge ``ddg_mle``, and
+    cycle-closure residuals.
+    """
+    valid: list[tuple[str, str, float, float]] = []
+    ligs_set: set[str] = set()
+    for e in edges:
+        fa = e.get("from_id") or e.get("ligand_a")
+        fb = e.get("to_id") or e.get("ligand_b")
+        ddg = e.get("pred_ddg_kcal_mol", e.get("ddg_kcal_mol"))
+        err = e.get("pred_ddg_err_kcal_mol", e.get("ddg_err_kcal_mol", 0.15))
+        if not fa or not fb or ddg is None:
+            continue
+        try:
+            ddg_f = float(ddg)
+            err_f = max(0.05, float(err) if err is not None else 0.15)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(ddg_f):
+            continue
+        fa_s, fb_s = str(fa), str(fb)
+        valid.append((fa_s, fb_s, ddg_f, err_f))
+        ligs_set.add(fa_s)
+        ligs_set.add(fb_s)
+
+    ligands = sorted(ligs_set)
+    n = len(ligands)
+    if n < 2 or not valid:
+        return {
+            "ok": False,
+            "n_ligands": n,
+            "n_edges": len(valid),
+            "ligands": {},
+            "edges": [],
+            "chi2": None,
+            "max_residual_kcal_mol": None,
+        }
+
+    idx = {lid: i for i, lid in enumerate(ligands)}
+    # Build weighted Laplacian L = A^T W A and RHS b = A^T W y in pure Python + Gauss-Jordan
+    # (avoids heavy numpy requirement and handles graphs up to hundreds of ligands in <1 ms).
+    L = [[0.0] * n for _ in range(n)]
+    b = [0.0] * n
+    for fa, fb, ddg, err in valid:
+        i, j = idx[fa], idx[fb]
+        w = 1.0 / (err * err)
+        L[i][i] += w
+        L[j][j] += w
+        L[i][j] -= w
+        L[j][i] -= w
+        b[i] -= w * ddg
+        b[j] += w * ddg
+
+    # Fix zero-mean gauge via Lagrange multiplier row/col (n+1 x n+1 augmented linear system)
+    m = n + 1
+    aug = [[0.0] * (m + 1) for _ in range(m)]
+    for r in range(n):
+        for c in range(n):
+            aug[r][c] = L[r][c]
+        aug[r][n] = 1.0
+        aug[n][r] = 1.0
+        aug[r][m] = b[r]
+
+    # Solve augmented system with partial pivoting + extract covariance diagonals
+    inv_aug = [[aug[r][c] for c in range(m)] + [1.0 if r == c else 0.0 for c in range(m)] for r in range(m)]
+    for col in range(m):
+        piv = max(range(col, m), key=lambda r: abs(inv_aug[r][col]))
+        if abs(inv_aug[piv][col]) < 1e-12:
+            # Disconnected graph fallback: anchor each component lightly
+            inv_aug[col][col] = 1e-9
+        else:
+            inv_aug[col], inv_aug[piv] = inv_aug[piv], inv_aug[col]
+        diag = inv_aug[col][col]
+        inv_aug[col] = [x / diag for x in inv_aug[col]]
+        for r in range(m):
+            if r != col:
+                f = inv_aug[r][col]
+                if f != 0.0:
+                    inv_aug[r] = [inv_aug[r][c] - f * inv_aug[col][c] for c in range(2 * m)]
+
+    cov = [[inv_aug[r][m + c] for c in range(n)] for r in range(n)]
+    g = [sum(cov[r][c] * b[c] for c in range(n)) for r in range(n)]
+    g_mean = sum(g) / n
+    g = [v - g_mean for v in g]
+
+    lig_out: dict[str, dict[str, float]] = {}
+    for lid, i in idx.items():
+        var = max(0.0, cov[i][i])
+        lig_out[lid] = {
+            "dg_mle_kcal_mol": round(g[i], 4),
+            "dg_mle_err_kcal_mol": round(math.sqrt(var), 4),
+        }
+
+    edge_out: list[dict[str, Any]] = []
+    chi2 = 0.0
+    max_res = 0.0
+    for fa, fb, ddg, err in valid:
+        i, j = idx[fa], idx[fb]
+        ddg_mle = g[j] - g[i]
+        res = ddg_mle - ddg
+        var_edge = max(0.0, cov[i][i] + cov[j][j] - 2.0 * cov[i][j])
+        chi2 += (res / err) ** 2
+        max_res = max(max_res, abs(res))
+        edge_out.append(
+            {
+                "edge": f"{fa}->{fb}",
+                "from_id": fa,
+                "to_id": fb,
+                "raw_ddg_kcal_mol": round(ddg, 4),
+                "mle_ddg_kcal_mol": round(ddg_mle, 4),
+                "mle_err_kcal_mol": round(math.sqrt(var_edge), 4),
+                "residual_kcal_mol": round(res, 4),
+            }
+        )
+
+    dof = max(1, len(valid) - (n - 1))
+    return {
+        "ok": True,
+        "n_ligands": n,
+        "n_edges": len(valid),
+        "dof": dof,
+        "chi2": round(chi2, 4),
+        "reduced_chi2": round(chi2 / dof, 4),
+        "max_residual_kcal_mol": round(max_res, 4),
+        "ligands": lig_out,
+        "edges": edge_out,
+    }
+
+
+def _gro_com_and_pocket_counts(
+    gro_path: Path,
+    *,
+    lig_resnames: tuple[str, ...] = ("HYB", "LIG", "LIG_1"),
+    water_cutoff_nm: float = 0.80,
+) -> dict[str, Any]:
+    """Compute protein/ligand heavy-atom COMs, cofactor presence, and pocket water count from a GRO."""
+    if not gro_path.is_file():
+        return {}
+    lines = gro_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    if len(lines) < 4:
+        return {}
+    prot_pts: list[tuple[float, float, float]] = []
+    lig_pts: list[tuple[float, float, float]] = []
+    sol_pts: list[tuple[float, float, float]] = []
+    cofactors: set[str] = set()
+    for raw in lines[2:-1]:
+        if len(raw) < 44:
+            continue
+        res = raw[5:10].strip()
+        aname = raw[10:15].strip()
+        try:
+            x, y, z = float(raw[20:28]), float(raw[28:36]), float(raw[36:44])
+        except ValueError:
+            continue
+        if res in lig_resnames:
+            if not aname.upper().startswith("H"):
+                lig_pts.append((x, y, z))
+        elif res in ("SOL", "HOH", "WAT"):
+            if aname.upper().startswith("O"):
+                sol_pts.append((x, y, z))
+        elif res.startswith("LIG_") or res in ("COF", "ADP", "ATP", "NAD", "NAP", "FAD"):
+            cofactors.add(res)
+        elif _is_protein_resname(res) and aname.upper() == "CA":
+            prot_pts.append((x, y, z))
+
+    def _mean(pts: list[tuple[float, float, float]]) -> tuple[float, float, float] | None:
+        if not pts:
+            return None
+        inv = 1.0 / len(pts)
+        return (sum(p[0] for p in pts) * inv, sum(p[1] for p in pts) * inv, sum(p[2] for p in pts) * inv)
+
+    pocket_waters = 0
+    if lig_pts and sol_pts:
+        c2 = water_cutoff_nm * water_cutoff_nm
+        for sx, sy, sz in sol_pts:
+            for lx, ly, lz in lig_pts:
+                if (sx - lx) ** 2 + (sy - ly) ** 2 + (sz - lz) ** 2 <= c2:
+                    pocket_waters += 1
+                    break
+
+    return {
+        "protein_ca_com_nm": _mean(prot_pts),
+        "ligand_heavy_com_nm": _mean(lig_pts),
+        "pocket_water_count_8A": pocket_waters,
+        "cofactor_resnames": sorted(cofactors),
+    }
+
+
+def audit_fep_physics_l0_plus(
+    edge_dir: str | Path,
+    *,
+    expected_cofactor: bool = False,
+    max_ligand_drift_angstrom: float = 3.5,
+) -> dict[str, Any]:
+    """L0+ physics quality auditor for an FEP edge (water, cofactor, drift, complexity, stability)."""
+    ed = Path(edge_dir)
+    fep_root = ed / "GMX_PROLIG_FEP" if (ed / "GMX_PROLIG_FEP").is_dir() else ed
+    flags: list[str] = []
+
+    hyb_itp = fep_root / "common" / "hybrid" / "hybrid.itp"
+    complexity = recommend_fep_windows(hyb_itp)
+    if complexity.get("bridge_recommended"):
+        flags.append(
+            f"LARGE_PERTURBATION_BRIDGE_RECOMMENDED(n_dummy={complexity['n_dummy_atoms']},n_heavy={complexity['n_perturbed_heavy']})"
+        )
+
+    bound_rep = fep_root / "bound" / "repeat1"
+    ref_gro = bound_rep / "build" / "npt.gro"
+    if not ref_gro.is_file():
+        ref_gro = bound_rep / "input" / "conf.gro"
+    ref_info = _gro_com_and_pocket_counts(ref_gro)
+    cofactors = ref_info.get("cofactor_resnames", [])
+    if expected_cofactor and not cofactors:
+        flags.append("MISSING_EXPECTED_COFACTOR")
+
+    # End-state ligand drift relative to protein CA COM (checks window_00 and last window)
+    win_gros = sorted(bound_rep.glob("window_*/prod.gro"))
+    check_gros = [win_gros[0], win_gros[-1]] if len(win_gros) >= 2 else win_gros
+    max_drift_a: float | None = None
+    ref_p = ref_info.get("protein_ca_com_nm")
+    ref_l = ref_info.get("ligand_heavy_com_nm")
+    if ref_p and ref_l:
+        ref_rel = (ref_l[0] - ref_p[0], ref_l[1] - ref_p[1], ref_l[2] - ref_p[2])
+        for wg in check_gros:
+            wi = _gro_com_and_pocket_counts(wg)
+            wp, wl = wi.get("protein_ca_com_nm"), wi.get("ligand_heavy_com_nm")
+            if wp and wl:
+                rel = (wl[0] - wp[0], wl[1] - wp[1], wl[2] - wp[2])
+                drift_a = 10.0 * math.sqrt(
+                    (rel[0] - ref_rel[0]) ** 2 + (rel[1] - ref_rel[1]) ** 2 + (rel[2] - ref_rel[2]) ** 2
+                )
+                max_drift_a = drift_a if max_drift_a is None else max(max_drift_a, drift_a)
+    if max_drift_a is not None and max_drift_a > float(max_ligand_drift_angstrom):
+        flags.append(f"BOUND_LIGAND_DRIFT_EXCEEDED({max_drift_a:.2f}A>{max_ligand_drift_angstrom:.1f}A)")
+
+    # Scan equilibration and production logs for LINCS or severe barostat warnings
+    lincs_warnings = 0
+    barostat_warnings = 0
+    for lg in list(bound_rep.glob("build/*.log")) + list(bound_rep.glob("window_*/prod.log")):
+        txt = lg.read_text(encoding="utf-8", errors="ignore")
+        lincs_warnings += txt.count("LINCS WARNING")
+        barostat_warnings += txt.count("pressure scaling more than 1%")
+    if lincs_warnings > 0:
+        flags.append(f"LINCS_WARNINGS({lincs_warnings})")
+    if barostat_warnings > 5:
+        flags.append(f"BAROSTAT_OSCILLATION_WARNINGS({barostat_warnings})")
+
+    return {
+        "schema": "md-fep-physics-l0-plus-audit/1",
+        "passed": len([f for f in flags if not f.startswith("LARGE_PERTURBATION")]) == 0,
+        "flags": flags,
+        "complexity": complexity,
+        "pocket_water_count_8A": ref_info.get("pocket_water_count_8A"),
+        "cofactor_resnames": cofactors,
+        "max_endstate_ligand_drift_angstrom": round(max_drift_a, 3) if max_drift_a is not None else None,
+        "lincs_warnings": lincs_warnings,
+        "barostat_warnings": barostat_warnings,
+    }
+
+
+def patch_standard_md_for_hardware(
+    md_dir: str | Path,
+    *,
+    hmr: bool = True,
+    h_mass_amu: float = 3.024,
+    update_gpu: bool = True,
+    vdw_potential_switch: bool = True,
+    omp_threads: int = 4,
+) -> dict[str, Any]:
+    """Harden & accelerate standard non-FEP PRISM MD (HMR 4 fs, Potential-switch, -update gpu)."""
+    root = Path(md_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"MD directory not found: {root}")
+
+    hmr_fixes: list[dict[str, Any]] = []
+    _skip = ("posre", "ions", "tip3p", "tip4p", "spc", "water", "ff_", "atomtypes", "forcefield")
+    if hmr:
+        for itp in sorted(root.rglob("*.itp")):
+            if any(tok in itp.name.lower() for tok in _skip):
+                continue
+            try:
+                res = apply_hmr_to_itp(itp, h_mass_amu=float(h_mass_amu))
+                if int(res.get("repartitioned_h_atoms", 0)) > 0:
+                    hmr_fixes.append({"itp": str(itp.relative_to(root)), "repartitioned_h_atoms": res["repartitioned_h_atoms"]})
+            except Exception:
+                pass
+
+    def _set_key(text: str, key: str, value: str) -> str:
+        pat = re.compile(rf"(?im)^(\s*{key.replace('-', '[-_]')}\s*=\s*).*$")
+        if pat.search(text):
+            return pat.sub(rf"\g<1>{value}", text)
+        return text.rstrip() + f"\n{key} = {value}\n"
+
+    patched_mdps = 0
+    for mdp in sorted(root.rglob("*.mdp")):
+        txt = mdp.read_text(encoding="utf-8", errors="replace")
+        new_txt = txt
+        is_em = "em" in mdp.stem.lower()
+        if not is_em:
+            if vdw_potential_switch:
+                m_rvdw = re.search(r"(?im)^\s*rvdw\s*=\s*([0-9]+(?:\.[0-9]+)?)", new_txt)
+                eff_rvdw = float(m_rvdw.group(1)) if m_rvdw else 1.0
+                new_txt = _set_key(new_txt, "vdwtype", "Cut-off")
+                new_txt = _set_key(new_txt, "vdw-modifier", "Potential-switch")
+                new_txt = _set_key(new_txt, "rvdw-switch", f"{max(0.80, round(eff_rvdw - 0.10, 2)):.2f}")
+            if "npt" in mdp.stem.lower():
+                new_txt = _set_key(new_txt, "refcoord_scaling", "com")
+                new_txt = _set_key(new_txt, "tau_p", "5.0")
+                new_txt = _set_key(new_txt, "nstlist", "40")
+            elif "md" in mdp.stem.lower() or "prod" in mdp.stem.lower():
+                if hmr:
+                    m_dt = re.search(r"(?im)^\s*dt\s*=\s*([0-9.]+)", new_txt)
+                    m_ns = re.search(r"(?im)^\s*nsteps\s*=\s*([0-9]+)", new_txt)
+                    old_dt = float(m_dt.group(1)) if m_dt else 0.002
+                    old_ns = int(m_ns.group(1)) if m_ns else 500000
+                    total_ps = old_dt * old_ns
+                    new_ns = max(1000, int(round(total_ps / 0.004)))
+                    new_txt = _set_key(new_txt, "dt", "0.004")
+                    new_txt = _set_key(new_txt, "nsteps", str(new_ns))
+                    new_txt = _set_key(new_txt, "nstlist", "40")
+                    new_txt = _set_key(new_txt, "constraints", "h-bonds")
+        if new_txt != txt:
+            mdp.write_text(new_txt, encoding="utf-8")
+            patched_mdps += 1
+
+    upd_flag = "-update gpu" if update_gpu else "-update cpu"
+    md_flags = f"-nb gpu -bonded gpu -pme gpu {upd_flag} -pin off"
+    patched_scripts: list[str] = []
+    for sh in sorted(root.rglob("*.sh")):
+        txt = sh.read_text(encoding="utf-8", errors="replace")
+        new_txt = txt.replace("-update cpu", upd_flag).replace("-bonded cpu", "-bonded gpu")
+        if new_txt != txt:
+            sh.write_text(new_txt, encoding="utf-8")
+            patched_scripts.append(str(sh.relative_to(root)))
+
+    return {
+        "schema": "md-standard-hardware-patch/1",
+        "md_dir": str(root),
+        "hmr_enabled": bool(hmr),
+        "update_gpu": bool(update_gpu),
+        "mdrun_flags": md_flags,
+        "omp_threads": int(omp_threads),
+        "patched_mdps": patched_mdps,
+        "patched_scripts": patched_scripts,
+        "hmr_fixes": hmr_fixes,
     }
 
 

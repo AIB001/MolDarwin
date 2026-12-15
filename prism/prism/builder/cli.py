@@ -649,9 +649,27 @@ Example usage:
     )
     fep_group.add_argument(
         "--charge-strategy",
-        choices=["ref", "mut", "mean"],
-        default="mean",
-        help="Charge strategy for common atoms: ref (reference), mut (mutant), or mean (average) (default: mean)",
+        choices=["none", "ref", "mut", "mean"],
+        default="none",
+        help="Charge strategy for common atoms: none (exact qA->qB interpolation, default), ref, mut, or mean",
+    )
+    fep_group.add_argument(
+        "--cofactor",
+        action="append",
+        default=None,
+        help="Non-perturbed cofactor ligand file(s) (MOL2/SDF) included in bound leg only (repeatable)",
+    )
+    fep_group.add_argument(
+        "--crystal-water",
+        choices=["pocket", "all", "none"],
+        default="pocket",
+        help="Crystal water retention policy: pocket (within cutoff of ligand, default), all, or none",
+    )
+    fep_group.add_argument(
+        "--crystal-water-cutoff",
+        type=float,
+        default=8.0,
+        help="Distance cutoff (Angstroms) from ligand heavy atoms for pocket crystal water retention (default: 8.0)",
     )
     fep_group.add_argument(
         "--lambda-windows", type=int, default=11, help="Number of lambda windows for FEP calculations (default: 11)"
@@ -963,6 +981,8 @@ pressure_coupling:
         ligand_paths.extend(args.ligands)
     if args.ligand_file:  # Flag-based ligands (can be specified multiple times)
         ligand_paths.extend(args.ligand_file)
+    if getattr(args, "cofactor", None):  # Non-perturbed bound-leg cofactors appended after primary ligand
+        ligand_paths.extend(args.cofactor)
 
     if not protein_path:
         parser.error("Protein file is required. Use positional argument or --protein-file flag")
@@ -1063,6 +1083,10 @@ pressure_coupling:
         config_overrides.setdefault("box", {})["shape"] = args.box_shape
     if args.no_center:
         config_overrides.setdefault("box", {})["center"] = False
+    if getattr(args, "crystal_water", "pocket") != "pocket":
+        config_overrides.setdefault("protein_preparation", {})["keep_crystal_water"] = args.crystal_water
+    if getattr(args, "crystal_water_cutoff", 8.0) != 8.0:
+        config_overrides.setdefault("protein_preparation", {})["crystal_water_cutoff"] = args.crystal_water_cutoff
 
     # Simulation overrides
     if args.temperature != 310:
@@ -1330,7 +1354,7 @@ pressure_coupling:
         mutant_ligand=args.mutant if hasattr(args, "mutant") else None,  # Mutant ligand for FEP
         fep_config=args.fep_config if hasattr(args, "fep_config") else None,  # FEP config file
         distance_cutoff=args.distance_cutoff if hasattr(args, "distance_cutoff") else 0.08,  # Atom mapping cutoff
-        charge_strategy=args.charge_strategy if hasattr(args, "charge_strategy") else "mean",  # Charge strategy
+        charge_strategy=args.charge_strategy if hasattr(args, "charge_strategy") else "none",  # Charge strategy
         lambda_windows=args.lambda_windows if hasattr(args, "lambda_windows") else 11,  # Lambda windows
         ptm_config=ptm_config,  # Post-translational modifications / disulfides
         membrane_config=membrane_config,  # Membrane protein build

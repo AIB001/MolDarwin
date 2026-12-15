@@ -34,6 +34,8 @@ ions:
 # Protein preparation settings
 protein_preparation:
   nterm_met: keep  # keep, drop, or auto (drop for CHARMM36*)
+  keep_crystal_water: pocket  # pocket (within crystal_water_cutoff A of ligand), all, or none
+  crystal_water_cutoff: 8.0  # Angstroms from ligand heavy atoms when keep_crystal_water=pocket
 
 # Constraint settings
 constraints:
