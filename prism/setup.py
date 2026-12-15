@@ -24,6 +24,8 @@ install_requires = [
 
 # Optional requirements for different force fields and advanced features
 extras_require = {
+    # Install with the sibling md-harness package for supervised jobs and receipts.
+    "runner": ["md-harness>=0.1.0"],
     "gaff": [
         "acpype>=2021.0",
     ],
@@ -85,7 +87,7 @@ extras_require = {
 
 setup(
     name="prism-md",
-    version="1.0.0",
+    version="1.2.0",
     author="PRISM Development Team",
     author_email="",
     description="Protein Receptor Interaction Simulation Modeler - A tool for building protein-ligand MD systems",
@@ -100,17 +102,16 @@ setup(
         "Topic :: Scientific/Engineering :: Bio-Informatics",
         "License :: OSI Approved :: MIT License",
         "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.8",
-        "Programming Language :: Python :: 3.9",
         "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
     ],
-    python_requires=">=3.8",
+    python_requires=">=3.10",
     install_requires=install_requires,
     extras_require=extras_require,
     entry_points={
         "console_scripts": [
             "prism=prism.cli:main",
+            "prism-runner=prism.runner:main",
             "prism-builder=prism.builder:main",
             "prism-generate=prism.generation.cli:main",
         ],
@@ -119,6 +120,14 @@ setup(
     package_data={
         "prism": [
             "configs/*.yaml",
+            "configs/forcefield/*.ff/*",
+            "analysis/resources/*.sh",
+            "analysis/contact/javascript_code/assets/*.js",
+            "fep/analysis/templates/*",
+            "fep/visualize/templates/*",
+            "prompts/*.md",
+            "prompts/resources/*.png",
+            "prompts/skills/*.md",
             "generation/environments/*/*.md",
             "generation/environments/*/Dockerfile",
             # The equilibrated bilayer patches are read at build time through
@@ -167,7 +176,7 @@ print("  conda config --add channels conda-forge")
 print("  conda config --set channel_priority strict")
 print("  conda install conda-forge::openff-toolkit conda-forge::ambertools")
 print("\n  # For complex dependency conflicts:")
-print("  mamba create -n prism-env -c conda-forge python=3.9 openff-toolkit ambertools")
+print("  mamba create -n prism-env -c conda-forge python=3.11 openff-toolkit ambertools")
 print("  conda activate prism-env")
 print("  pip install -e .")
 

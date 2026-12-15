@@ -1212,7 +1212,25 @@ SCIENTIFIC_TOOL_ONTOLOGY: dict[str, Any] = {
             "reversibility_class": "R1",
             "upstream_dependencies": ["ligand-table"],
         },
+        "review-feedback": {
+            "pillar": "molorigin",
+            "aliases": ["molorigin review-feedback"],
+            "inputs_required": ["reviewed_bundle", "dmta_feedback"],
+            "outputs_produced": ["evidence_review_queue"],
+            "fidelity_tier": "L0_deterministic",
+            "reversibility_class": "R0",
+            "upstream_dependencies": [],
+        },
         # --- MolCat Pillar ---
+        "init-cascade": {
+            "pillar": "molcat",
+            "aliases": ["molcat init-cascade"],
+            "inputs_required": ["screening_intent"],
+            "outputs_produced": ["cascade_config"],
+            "fidelity_tier": "L0_deterministic",
+            "reversibility_class": "R0",
+            "upstream_dependencies": [],
+        },
         "curate-2d": {
             "pillar": "molcat",
             "aliases": ["molcat:curate-2d", "molcat curate-2d"],
@@ -1261,7 +1279,7 @@ SCIENTIFIC_TOOL_ONTOLOGY: dict[str, Any] = {
         # --- PRISM Pillar ---
         "gen-3d-h": {
             "pillar": "prism",
-            "aliases": ["prism:gen-3d-h", "prism gen-3d-h"],
+            "aliases": ["prism:gen-3d-h", "prism gen-3d-h", "prism-runner generate"],
             "inputs_required": ["smiles_2d"],
             "outputs_produced": ["protonated_ligand_3d"],
             "fidelity_tier": "L2_physics_3d",
@@ -1270,7 +1288,7 @@ SCIENTIFIC_TOOL_ONTOLOGY: dict[str, Any] = {
         },
         "prefix-check": {
             "pillar": "prism",
-            "aliases": ["prism:prefix-check", "prism prefix-check"],
+            "aliases": ["prism:prefix-check", "prism prefix-check", "prism-runner check-prefix"],
             "inputs_required": ["receptor_structure_3d", "protonated_ligand_3d"],
             "outputs_produced": ["validated_system_inputs_3d"],
             "fidelity_tier": "L0_deterministic",
@@ -1288,7 +1306,7 @@ SCIENTIFIC_TOOL_ONTOLOGY: dict[str, Any] = {
         },
         "md-stability": {
             "pillar": "prism",
-            "aliases": ["prism:md-stability", "prism md-stability"],
+            "aliases": ["prism:md-stability", "prism md-stability", "prism-runner md"],
             "inputs_required": ["parameterized_topology_3d"],
             "outputs_produced": ["equilibrated_trajectory_3d"],
             "fidelity_tier": "L2_physics_3d",
@@ -1297,12 +1315,40 @@ SCIENTIFIC_TOOL_ONTOLOGY: dict[str, Any] = {
         },
         "fep-alchemical": {
             "pillar": "prism",
-            "aliases": ["prism:fep-alchemical", "prism fep-alchemical"],
+            "aliases": ["prism:fep-alchemical", "prism fep-alchemical", "prism-runner fep"],
             "inputs_required": ["equilibrated_trajectory_3d"],
             "outputs_produced": ["relative_binding_free_energy"],
             "fidelity_tier": "L3_alchemical_fep",
             "reversibility_class": "R3",
             "upstream_dependencies": ["md-stability"],
+        },
+        # These methods produce diagnostic readouts. Convergence requires separate evidence.
+        "mmpbsa": {
+            "pillar": "prism",
+            "aliases": ["prism-runner mmpbsa", "prism --mmpbsa"],
+            "inputs_required": ["parameterized_topology_3d"],
+            "outputs_produced": ["mmpbsa_diagnostics"],
+            "fidelity_tier": "L2_physics_3d",
+            "reversibility_class": "R2",
+            "upstream_dependencies": ["ff-build-r3"],
+        },
+        "pmf": {
+            "pillar": "prism",
+            "aliases": ["prism-runner pmf", "prism --pmf"],
+            "inputs_required": ["parameterized_topology_3d"],
+            "outputs_produced": ["pmf_window_diagnostics"],
+            "fidelity_tier": "L2_physics_3d",
+            "reversibility_class": "R2",
+            "upstream_dependencies": ["ff-build-r3"],
+        },
+        "rest2": {
+            "pillar": "prism",
+            "aliases": ["prism-runner rest2", "prism --rest2"],
+            "inputs_required": ["parameterized_topology_3d"],
+            "outputs_produced": ["replica_exchange_diagnostics"],
+            "fidelity_tier": "L2_physics_3d",
+            "reversibility_class": "R2",
+            "upstream_dependencies": ["ff-build-r3"],
         },
         # --- Stateless md-* Scientific Instruments ---
         "md-pocket": {

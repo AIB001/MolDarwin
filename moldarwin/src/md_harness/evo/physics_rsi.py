@@ -23,6 +23,7 @@ Pure Python 3.10+ stdlib only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -51,6 +52,29 @@ from md_harness.evo.wiki import (
 )
 from md_harness.host.profiles import find_repo_root
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+from md_harness.physics_feedback import (
+    FEP_HYSTERESIS_LIMIT_KCAL_MOL as FEP_HYSTERESIS_MAX_KCAL_MOL,
+)
+from md_harness.physics_feedback import (
+    KINETIC_TRAP_CONTACT_OCCUPANCY as KINETIC_TRAP_OCCUPANCY,
+)
+from md_harness.physics_feedback import (
+    KINETIC_TRAP_RMSD_ANGSTROM as KINETIC_TRAP_RMSD_A,
+)
+from md_harness.physics_feedback import (
+    MIN_PHASE_SPACE_OVERLAP,
+    PRISM_METRIC_MAP,
+    UNFAVORABLE_FEP_DDG_KCAL_MOL,
+    UNFAVORABLE_FEP_DG_KCAL_MOL,
+    candidate_feedback,
+    evidence_item,
+    feedback_fields,
+    measured_rows,
+    topology_rejections,
+)
+from md_harness.physics_feedback import (
+    POSE_UNBINDING_RMSD_ANGSTROM as POSE_UNBINDING_RMSD_A,
+)
 from md_harness.rsi.casebook import query_casebook
 from md_harness.verifier.gandalf import (
     DEFAULT_GANDALF_ANCHORS,
@@ -66,15 +90,7 @@ AUTONOMOUS_DELTA_SCHEMA = "md-evo-autonomous-delta/1"
 CRITIC_EVOLUTION_SCHEMA = "md-physics-critic-evolution/1"
 MULTILEVEL_PHYSICS_RSI_SCHEMA = "md-multilevel-physics-rsi/1"
 
-FEP_HYSTERESIS_MAX_KCAL_MOL = 1.5
 FEP_CYCLE_CLOSURE_MAX_KCAL_MOL = 2.5
-MIN_PHASE_SPACE_OVERLAP = 0.03
-MAX_NET_CHARGE_DRIFT = 1e-3
-KINETIC_TRAP_RMSD_A = 0.8
-KINETIC_TRAP_OCCUPANCY = 0.30
-POSE_UNBINDING_RMSD_A = 3.5
-UNFAVORABLE_FEP_DDG_KCAL_MOL = 1.5
-UNFAVORABLE_FEP_DG_KCAL_MOL = 0.0
 STRAIN_CEILING_KCAL_MOL = 4.5
 
 _GUARD_TERM_PAIRS: tuple[tuple[str, str], ...] = (
@@ -88,44 +104,14 @@ _GUARD_TERM_PAIRS: tuple[tuple[str, str], ...] = (
 _PRISM_ENDPOINT_PREFIXES: tuple[str, ...] = (
     "fep_",
     "md_",
+    "pmf_",
+    "rest2_",
     "mmpbsa_",
     "mmgbsa_",
     "prism_",
 )
-_PRISM_RAW_METRIC_ALIASES: dict[str, str] = {
-    "ddg_kcal_mol": "fep_ddg_kcal_mol",
-    "ddg": "fep_ddg_kcal_mol",
-    "delta_delta_g": "fep_ddg_kcal_mol",
-    "dg_kcal_mol": "fep_dg_kcal_mol",
-    "dg": "fep_dg_kcal_mol",
-    "dg_complex_kcal_mol": "fep_dg_complex_kcal_mol",
-    "dg_solvent_kcal_mol": "fep_dg_solvent_kcal_mol",
-    "hysteresis_kcal_mol": "fep_hysteresis_kcal_mol",
-    "hysteresis": "fep_hysteresis_kcal_mol",
-    "ligand_rmsd_angstrom": "md_ligand_rmsd_angstrom",
-    "rmsd_angstrom": "md_ligand_rmsd_angstrom",
-    "ligand_rmsd_nm": "md_ligand_rmsd_nm",
-    "rmsd_nm": "md_ligand_rmsd_nm",
-    "protein_rmsd_angstrom": "md_protein_rmsd_angstrom",
-    "contact_occupancy": "md_contact_occupancy",
-    "hbond_occupancy": "md_hbond_occupancy",
-    "min_distance_angstrom": "md_min_distance_angstrom",
-    "simulation_ns": "md_simulation_ns",
-    "phase_space_overlap": "phase_space_overlap",
-    "lambda_overlap": "phase_space_overlap",
-    "phase_overlap": "phase_space_overlap",
-}
-_PRISM_RAW_ERR_KEYS: dict[str, tuple[str, ...]] = {
-    "ddg_kcal_mol": ("ddg_err_kcal_mol", "ddg_err", "ddg_std", "ddg_sem"),
-    "ddg": ("ddg_err", "ddg_std", "ddg_sem"),
-    "delta_delta_g": ("delta_delta_g_err",),
-    "dg_kcal_mol": ("dg_err_kcal_mol", "dg_err", "dg_std"),
-    "dg": ("dg_err", "dg_std"),
-    "ligand_rmsd_angstrom": ("ligand_rmsd_std", "rmsd_std"),
-    "rmsd_angstrom": ("rmsd_std",),
-}
-_ALL_PRISM_ERR_KEYS: frozenset[str] = frozenset(
-    ek for group in _PRISM_RAW_ERR_KEYS.values() for ek in group
+_ALL_PRISM_ERR_KEYS = frozenset(
+    key for _, errors, _ in PRISM_METRIC_MAP.values() for key in errors
 )
 _UPSTREAM_METRIC_ALIASES: dict[str, str] = {
     "molecular_weight": "mw",
@@ -226,14 +212,14 @@ def _is_prism_endpoint(endpoint: str, source: str = "") -> bool:
         return True
     if ep.startswith(_PRISM_ENDPOINT_PREFIXES):
         return True
-    return ep in _PRISM_RAW_METRIC_ALIASES
+    return ep in PRISM_METRIC_MAP
 
 
 def _canonical_prism_endpoint(endpoint: str) -> str:
     ep = endpoint.strip()
     low = ep.lower()
-    if low in _PRISM_RAW_METRIC_ALIASES:
-        return _PRISM_RAW_METRIC_ALIASES[low]
+    if low in PRISM_METRIC_MAP:
+        return PRISM_METRIC_MAP[low][0]
     return low
 
 
@@ -256,6 +242,7 @@ def _new_candidate_accumulator(campaign_id: str, candidate_id: str) -> dict[str,
         "upstream_flags": {},
         "prism_measured": {},
         "prism_diagnostic": {},
+        "observations": [],
         "premise_scope": {},
         "falsification_codes": set(),
         "producer_tools": [],
@@ -271,7 +258,6 @@ def _new_candidate_accumulator(campaign_id: str, candidate_id: str) -> dict[str,
         "hysteresis_values": [],
         "overlap_values": [],
         "cycle_closure_values": [],
-        "topology_l0_failed": False,
         "topology_l0_reasons": set(),
     }
 
@@ -353,6 +339,39 @@ def _record_prism_value(
 ) -> None:
     acc["has_prism_observation"] = True
     meta = metadata or {}
+    canon = _canonical_prism_endpoint(endpoint)
+    num = _to_finite_float(raw_val)
+    if num is None:
+        return
+    if canon == "md_ligand_rmsd_nm":
+        canon = "md_ligand_rmsd_angstrom"
+        num *= 10.0
+    source = str(meta.get("observation_source") or f"prism:{acc['campaign_id']}")
+    diagnostic_only = (
+        diagnostic_only
+        or meta.get("diagnostic_only") is True
+        or canon.startswith(("mmpbsa_", "mmgbsa_", "pmf_", "rest2_"))
+        or meta.get("result_type") in ("prism_pmf", "prism_rest2", "prism_mmpbsa")
+        or meta.get("quality_passed") is False
+        or meta.get("convergence_unreported") is True
+    )
+    rejected_topology = topology_rejections(meta)
+    rejected_topology.update(
+        str(w) for w in meta.get("convergence_warnings") or () if str(w).startswith("TOPOLOGY_")
+    )
+    if rejected_topology:
+        acc["topology_l0_reasons"].update(rejected_topology)
+        diagnostic_only = True
+    verified = is_measured_here and provenance_ok and not diagnostic_only
+    observation = evidence_item(canon, num, source, meta, verified)
+    acc["observations"].append(observation)
+    if diagnostic_only or not is_measured_here:
+        # Diagnostics describe this run. They must not poison an independent valid repeat.
+        acc["has_diagnostic_downgrade"] = True
+        acc["prism_diagnostic"][canon] = num
+        if _control_gate_failed(meta) or meta.get("control_gate_passed") is False:
+            acc["diagnostic_control_failed"] = True
+        return
     if _control_gate_failed(meta) or meta.get("control_gate_passed") is False:
         acc["control_gate_failed"] = True
     if _is_falsey_convergence(meta.get("converged")):
@@ -375,7 +394,7 @@ def _record_prism_value(
     for h_key in ("fep_hysteresis_kcal_mol", "hysteresis_kcal_mol", "hysteresis"):
         h_val = _to_finite_float(meta.get(h_key))
         if h_val is not None:
-            acc["hysteresis_values"].append(h_val)
+            acc["hysteresis_values"].append(abs(h_val))
     for o_key in ("phase_space_overlap", "lambda_overlap", "phase_overlap"):
         raw_ov = meta.get(o_key)
         if isinstance(raw_ov, (list, tuple)):
@@ -392,27 +411,6 @@ def _record_prism_value(
         if c_val is not None:
             acc["cycle_closure_values"].append(abs(c_val))
 
-    if meta.get("topology_l0_passed") is False:
-        acc["topology_l0_failed"] = True
-        acc["topology_l0_reasons"].add("TOPOLOGY_L0_FAILED")
-    topo_aud = meta.get("topology_l0_audit")
-    if isinstance(topo_aud, Mapping):
-        br = int(topo_aud.get("dummy_bridge_count", 0) or 0)
-        tele = int(topo_aud.get("teleported_real_bond_count", 0) or 0)
-        q_chg = _to_finite_float(topo_aud.get("net_charge_change"))
-        if br > 0:
-            acc["topology_l0_failed"] = True
-            acc["topology_l0_reasons"].add(f"TOPOLOGY_DUMMY_BRIDGE:{br}")
-        if tele > 0:
-            acc["topology_l0_failed"] = True
-            acc["topology_l0_reasons"].add(f"TOPOLOGY_TELEPORTED_BOND:{tele}")
-        if q_chg is not None and abs(q_chg) > MAX_NET_CHARGE_DRIFT:
-            acc["topology_l0_failed"] = True
-            acc["topology_l0_reasons"].add(f"TOPOLOGY_NET_CHARGE_DRIFT:{q_chg:.3f}")
-        if topo_aud.get("passed") is False and not acc["topology_l0_reasons"]:
-            acc["topology_l0_failed"] = True
-            acc["topology_l0_reasons"].add("TOPOLOGY_L0_FAILED")
-
     for tested_k, scope_k in (
         ("tested_protonation_state_id", "protonation_state_id"),
         ("tested_pose_cluster", "pose_cluster"),
@@ -420,39 +418,22 @@ def _record_prism_value(
         if isinstance(meta.get(tested_k), str) and str(meta[tested_k]).strip():
             acc["premise_scope"].setdefault(scope_k, str(meta[tested_k]).strip())
 
-    num = _to_finite_float(raw_val)
-    if num is None:
-        return
-
-    canon = _canonical_prism_endpoint(endpoint)
-    if canon == "md_ligand_rmsd_nm":
-        canon = "md_ligand_rmsd_angstrom"
-        num = num * 10.0
-
     if canon == "fep_hysteresis_kcal_mol":
-        acc["hysteresis_values"].append(num)
+        acc["hysteresis_values"].append(abs(num))
     elif canon == "phase_space_overlap":
         acc["overlap_values"].append(num)
 
-    if diagnostic_only:
-        acc["has_diagnostic_downgrade"] = True
+    if not provenance_ok:
+        acc["has_unbacked_measured"] = True
         acc["prism_diagnostic"][canon] = num
         return
-
-    if is_measured_here:
-        if not provenance_ok:
-            acc["has_unbacked_measured"] = True
-            acc["prism_diagnostic"][canon] = num
-            return
-        acc["has_provenance_backed_measured"] = True
-        acc["prism_measured"][canon] = num
-        unc = _to_finite_float(meta.get("uncertainty"))
-        if unc is not None and unc >= 0.0:
-            acc["prism_measured"][f"{canon}_uncertainty"] = unc
-            if canon == "fep_ddg_kcal_mol":
-                acc["prism_measured"]["fep_ddg_uncertainty"] = unc
-    else:
-        acc["prism_diagnostic"][canon] = num
+    acc["has_provenance_backed_measured"] = True
+    acc["prism_measured"][canon] = num
+    unc = _to_finite_float(meta.get("uncertainty"))
+    if unc is not None and unc >= 0.0:
+        acc["prism_measured"][f"{canon}_uncertainty"] = unc
+        if canon == "fep_ddg_kcal_mol":
+            acc["prism_measured"]["fep_ddg_uncertainty"] = unc
 
 
 def _ingest_ledger_into_accumulators(
@@ -510,7 +491,7 @@ def _ingest_ledger_into_accumulators(
             if prod != "prism":
                 _add_producer_tool(acc, prod)
 
-        meta = meas.metadata or {}
+        meta = {**(meas.metadata or {}), "observation_source": meas.source}
         diag_only = bool(meta.get("diagnostic_only"))
         is_prism = diag_only or _is_prism_endpoint(meas.endpoint, meas.source)
 
@@ -561,6 +542,8 @@ def _ingest_cat_to_prism_payload(
     campaign_id: str,
     accumulators: dict[tuple[str, str], dict[str, Any]],
 ) -> None:
+    from md_harness.bridges.cat_to_prism import _NON_MEASUREMENT_PROP_KEYS
+
     for rec in payload.get("accepted") or []:
         if not isinstance(rec, Mapping):
             continue
@@ -579,7 +562,7 @@ def _ingest_cat_to_prism_payload(
         props = rec.get("properties") if isinstance(rec.get("properties"), Mapping) else {}
         unc = _to_finite_float(props.get("uncertainty"))
         for pk, pv in props.items():
-            if str(pk).strip().lower() in {"parent_id", "candidate_id", "smiles", "parent_smiles"}:
+            if str(pk).strip().lower() in _NON_MEASUREMENT_PROP_KEYS:
                 continue
             _record_upstream_value(
                 acc,
@@ -598,7 +581,18 @@ def _ingest_prism_payload(
     require_artifact_sha: bool = False,
     control_failed_override: bool = False,
 ) -> None:
+    from md_harness.bridges.prism_to_cat import _evaluate_convergence_gate
+
     ctrl_failed = control_failed_override or _control_gate_failed(payload)
+    if payload.get("ok") is False:
+        raise ValueError(f"Unsuccessful PRISM handoff for {campaign_id}")
+    if payload.get("schema") == "md-prism-summary/1" and "results" in payload and payload.get("records") != payload["results"]:
+        raise ValueError("Conflicting PRISM result aliases")
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    report_source = f"prism:{digest[:12]}"
+    inherited = dict(payload)
+    if isinstance(payload.get("metadata"), Mapping):
+        inherited.update(payload["metadata"])
 
     # 1. Standard md-bridge-prism-to-cat/1 measurements list
     if isinstance(payload.get("measurements"), list):
@@ -620,7 +614,8 @@ def _ingest_prism_payload(
             meta = m.get("metadata") if isinstance(m.get("metadata"), Mapping) else {}
             if m.get("convergence_warnings") and "convergence_warnings" not in meta:
                 meta = {**dict(meta), "convergence_warnings": list(m["convergence_warnings"])}
-            diag_only = bool(meta.get("diagnostic_only"))
+            meta = {**meta, "observation_source": m.get("source") or report_source}
+            diag_only = _evaluate_convergence_gate(m, inherited)["downgrade"]
             is_meas = str(m.get("evidence_class") or "measured_here") == "measured_here"
             prov_ok = (
                 bool(meta.get("artifact_sha256") or meta.get("summary_sha256"))
@@ -638,11 +633,11 @@ def _ingest_prism_payload(
             )
     else:
         # 2. Raw PRISM summary JSON with results/records/candidates/ligands/edges
-        for container_k in ("results", "records", "candidates", "ligands", "edges", "simulations"):
+        for container_k in ("records", "results", "candidates", "ligands", "edges", "simulations"):
             rows = payload.get(container_k)
             if not isinstance(rows, list):
                 continue
-            for row in rows:
+            for idx, row in enumerate(rows):
                 if not isinstance(row, Mapping):
                     continue
                 pid = str(
@@ -656,10 +651,10 @@ def _ingest_prism_payload(
                 acc = accumulators.setdefault(
                     (campaign_id, pid), _new_candidate_accumulator(campaign_id, pid)
                 )
-                if ctrl_failed or _control_gate_failed(row):
+                if ctrl_failed:
                     acc["control_gate_failed"] = True
-                if _is_falsey_convergence(row.get("converged")):
-                    acc["explicit_non_converged"] = True
+                gate = _evaluate_convergence_gate(row, inherited)
+                diagnostic = gate["downgrade"] or _control_gate_failed(row)
                 for sk in ("protonation_state_id", "pose_cluster", "receptor_id"):
                     if row.get(sk):
                         acc["premise_scope"].setdefault(sk, str(row[sk]).strip())
@@ -669,7 +664,19 @@ def _ingest_prism_payload(
                 if row.get("producer_tools"):
                     _add_producer_tool(acc, row["producer_tools"])
                 row_meta = dict(row.get("metadata") or {}) if isinstance(row.get("metadata"), Mapping) else {}
+                row_meta.update(
+                    observation_source=report_source, row_index=idx,
+                    convergence_warnings=gate["warnings"], kinetic_trap_risk=gate["kinetic_trap"],
+                )
+                for key in ("converged", "method", "result_type", "control_gate_passed"):
+                    for source in (row, row.get("metrics"), inherited):
+                        if isinstance(source, Mapping) and source.get(key) is not None:
+                            row_meta.setdefault(key, source[key])
+                            break
+                if "control_gate_passed=false" in gate["warnings"]:
+                    row_meta["control_gate_passed"] = False
                 for gk in (
+                    "method", "quality_passed", "control_gate_passed", "result_type",
                     "fep_hysteresis_kcal_mol",
                     "hysteresis_kcal_mol",
                     "phase_space_overlap",
@@ -683,11 +690,15 @@ def _ingest_prism_payload(
                         row_meta.setdefault(gk, row[gk])
                 if "cycle_closure_error_kcal_mol" in payload and "cycle_closure_error_kcal_mol" not in row_meta:
                     row_meta["cycle_closure_error_kcal_mol"] = payload["cycle_closure_error_kcal_mol"]
-                metrics_src = dict(row.get("prism_measured") or row.get("metrics") or row)
+                metrics_src = {**row, **(row.get("prism_measured") or {}), **(row.get("metrics") or {})}
+                if "endpoint" in row and "value" in row:
+                    metrics_src[str(row["endpoint"])] = row["value"]
                 for mk, mv in metrics_src.items():
                     mk_s = str(mk)
                     if mk_s in {
                         "parent_id",
+                        "endpoint",
+                        "value",
                         "candidate_id",
                         "ligand_id",
                         "converged",
@@ -706,7 +717,7 @@ def _ingest_prism_payload(
                         continue
                     if _is_prism_endpoint(mk_s):
                         call_meta = dict(row_meta)
-                        for ek in _PRISM_RAW_ERR_KEYS.get(mk_s.lower(), ()):
+                        for ek in PRISM_METRIC_MAP.get(mk_s.lower(), ("", (), None))[1]:
                             err_num = _to_finite_float(metrics_src.get(ek, row.get(ek)))
                             if err_num is not None:
                                 call_meta["uncertainty"] = err_num
@@ -717,7 +728,7 @@ def _ingest_prism_payload(
                             mv,
                             is_measured_here=True,
                             provenance_ok=True,
-                            diagnostic_only=False,
+                            diagnostic_only=diagnostic,
                             metadata=call_meta,
                         )
                     else:
@@ -739,8 +750,7 @@ def _ingest_prism_payload(
                 (campaign_id, pid), _new_candidate_accumulator(campaign_id, pid)
             )
             acc["has_prism_observation"] = True
-            for code in fev.get("codes") or ():
-                acc["falsification_codes"].add(str(code))
+            # Recompute outcomes from admitted measurements, never from a supplied verdict.
             if fev.get("protonation_state_id"):
                 prot_s = str(fev["protonation_state_id"])
                 acc["premise_scope"].setdefault("protonation_state_id", prot_s)
@@ -756,7 +766,9 @@ def _ingest_prism_payload(
 def _finalize_candidate_record(acc: dict[str, Any]) -> dict[str, Any]:
     rejected = acc.get("review_rejections", set())
     l0_reasons = [f"REVIEW_REQUIRED:{code}" for code in sorted(rejected)]
-    if acc["control_gate_failed"] or "control_failed" in rejected:
+    if acc["control_gate_failed"] or "control_failed" in rejected or (
+        acc.get("diagnostic_control_failed") and not acc["has_provenance_backed_measured"]
+    ):
         l0_reasons.append("CONTROL_GATE_FAILED")
     if acc["has_unbacked_measured"] and not acc["has_provenance_backed_measured"]:
         l0_reasons.append("UNBACKED_ARTIFACT_SHA256")
@@ -766,8 +778,8 @@ def _finalize_candidate_record(acc: dict[str, Any]) -> dict[str, Any]:
     max_hyst = max(acc["hysteresis_values"]) if acc["hysteresis_values"] else None
     min_ov = min(acc["overlap_values"]) if acc["overlap_values"] else None
     max_cyc = max(acc["cycle_closure_values"]) if acc["cycle_closure_values"] else None
-    if acc.get("topology_l0_failed"):
-        l0_reasons.extend(sorted(acc.get("topology_l0_reasons") or {"TOPOLOGY_L0_FAILED"}))
+    if not acc["has_provenance_backed_measured"]:
+        l0_reasons.extend(sorted(acc["topology_l0_reasons"]))
     if max_hyst is not None and max_hyst > FEP_HYSTERESIS_MAX_KCAL_MOL:
         l0_reasons.append(f"HYSTERESIS_EXCEEDED:{max_hyst:.3f}>{FEP_HYSTERESIS_MAX_KCAL_MOL}")
     if min_ov is not None and min_ov < MIN_PHASE_SPACE_OVERLAP:
@@ -796,25 +808,22 @@ def _finalize_candidate_record(acc: dict[str, Any]) -> dict[str, Any]:
         for c in acc["falsification_codes"]:
             if c not in {"HYSTERESIS_EXCEEDED", "PHASE_SPACE_COLLAPSE"}:
                 codes.add(c)
-        rmsd = prism_meas.get("md_ligand_rmsd_angstrom")
-        occ = prism_meas.get("md_contact_occupancy")
         hbond_occ = prism_meas.get("md_hbond_occupancy")
-        ddg = prism_meas.get("fep_ddg_kcal_mol")
-        dg = prism_meas.get("fep_dg_kcal_mol")
-        prot_rmsd = prism_meas.get("md_protein_rmsd_angstrom")
         strain = up_pred.get("strain_kcal_mol")
-
-        if rmsd is not None and occ is not None and rmsd < KINETIC_TRAP_RMSD_A and occ < KINETIC_TRAP_OCCUPANCY:
-            codes.add("KINETIC_TRAP_RISK")
-        if rmsd is not None and rmsd > POSE_UNBINDING_RMSD_A:
-            if prot_rmsd is not None and prot_rmsd > 3.0 and occ is not None and occ >= 0.70:
-                acc["prism_diagnostic"]["binding_stability_class"] = "PROTEIN_CONFORMATIONAL_DRIFT"
-            else:
-                codes.add("POSE_UNBINDING_RMSD")
-        if ddg is not None and ddg > UNFAVORABLE_FEP_DDG_KCAL_MOL:
-            codes.add("UNFAVORABLE_FEP_DDG")
-        elif dg is not None and dg > UNFAVORABLE_FEP_DG_KCAL_MOL:
-            codes.add("UNFAVORABLE_FEP_DG")
+        for row in measured_rows(acc["observations"]):
+            rmsd = row.get("md_ligand_rmsd_angstrom")
+            occ = row.get("md_contact_occupancy")
+            if rmsd is not None and occ is not None and rmsd < KINETIC_TRAP_RMSD_A and occ < KINETIC_TRAP_OCCUPANCY:
+                codes.add("KINETIC_TRAP_RISK")
+            if rmsd is not None and rmsd > POSE_UNBINDING_RMSD_A:
+                if row.get("md_protein_rmsd_angstrom", 0) > 3.0 and occ is not None and occ >= 0.70:
+                    acc["prism_diagnostic"]["binding_stability_class"] = "PROTEIN_CONFORMATIONAL_DRIFT"
+                else:
+                    codes.add("POSE_UNBINDING_RMSD")
+            if row.get("fep_ddg_kcal_mol", 0) > UNFAVORABLE_FEP_DDG_KCAL_MOL:
+                codes.add("UNFAVORABLE_FEP_DDG")
+            elif row.get("fep_dg_kcal_mol", 0) > UNFAVORABLE_FEP_DG_KCAL_MOL:
+                codes.add("UNFAVORABLE_FEP_DG")
 
         is_falsified = bool(codes) or acc["pose_hypothesis_falsified"]
         if is_falsified and strain is not None and strain >= STRAIN_CEILING_KCAL_MOL:
@@ -832,7 +841,13 @@ def _finalize_candidate_record(acc: dict[str, Any]) -> dict[str, Any]:
         if acc["pose_hypothesis_falsified"] and not codes:
             codes.add("POSE_HYPOTHESIS_FALSIFIED")
 
-    physically_viable = bool(protocol_converged and len(codes) == 0)
+    decision = candidate_feedback(
+        acc["candidate_id"], acc["observations"], sorted(codes), rejected=l0_reasons
+    )
+    if decision["direction"] == "review":
+        codes.clear()
+    # L0 checks data quality. A sound but inconclusive run is neither a success nor a failure.
+    physically_viable = {"positive": True, "negative": False, "review": None}[decision["direction"]]
 
     producers = list(acc["producer_tools"])
     if not producers and up_pred:
@@ -851,6 +866,7 @@ def _finalize_candidate_record(acc: dict[str, Any]) -> dict[str, Any]:
         "prism_diagnostic": dict(acc["prism_diagnostic"]),
         "falsification_codes": sorted(codes),
         "physically_viable": physically_viable,
+        "feedback": decision,
         "protocol_converged": protocol_converged,
         "l0_passed": protocol_converged,
         "l0_rejection_reasons": l0_reasons,
@@ -859,6 +875,73 @@ def _finalize_candidate_record(acc: dict[str, Any]) -> dict[str, Any]:
         "retired_pose_cluster": bool(acc["retired_pose_cluster"]),
         "producer_tools": producers,
     }
+
+
+def _campaign_stages(report: Mapping[str, Any], directory: Path) -> dict[str, Any]:
+    """Prefer the report's own snapshots. A missing stage in a new run is intentional."""
+    if isinstance(report.get("stages"), Mapping):
+        return dict(report["stages"])
+    stages = {}
+    for key, names in (
+        ("cat_to_prism_round1", ("stage2_cat_to_prism_round1.json",)),
+        ("cat_to_prism_round2", ("stage4_cat_to_prism_round2.json",)),
+        ("prism_to_cat", ("stage3_prism_to_cat.json", "prism_to_cat.json")),
+    ):
+        if key == "prism_to_cat" and "dmta_feedback" in report and report["dmta_feedback"] is None:
+            continue
+        if key == "cat_to_prism_round1" and (report.get("campaign_summary") or {}).get(
+            "round1_accepted_count"
+        ) == 0:
+            continue
+        for name in names:
+            path = directory / name
+            if path.is_file():
+                stages[key] = json.loads(path.read_text(encoding="utf-8"))
+                break
+    if report.get("dmta_feedback") and report.get("schema") == "md-dmta-campaign/1":
+        if stages.get("prism_to_cat", {}).get("dmta_feedback") != report["dmta_feedback"]:
+            raise ValueError(f"Missing or mismatched PRISM stage for campaign {report.get('campaign_id')}")
+    return stages
+
+
+def _ingest_campaign_stages(
+    stages: Mapping[str, Any],
+    cid: str,
+    ledger_dir: Path | None,
+    accumulators: dict[tuple[str, str], dict[str, Any]],
+    control_failed: bool,
+) -> None:
+    """Only import this round's upstream rows and PRISM measurement IDs from a shared ledger."""
+    for key in ("cat_to_prism_round1", "cat_to_prism_round2"):
+        stage = stages.get(key)
+        if isinstance(stage, Mapping):
+            _ingest_cat_to_prism_payload(stage, cid, accumulators)
+    prism = stages.get("prism_to_cat")
+    if not isinstance(prism, Mapping):
+        return
+    commit = prism.get("ledger_commit") or {}
+    ids = set(commit.get("measured_here_ids") or []) | set(commit.get("diagnostic_ids") or [])
+    if ledger_dir is not None and ids:
+        ledger = WorkspaceLedger(ledger_dir)
+        artifacts = {art.sha256 for art in ledger.list_artifacts()}
+        measurements = []
+        for record in ledger.list_measurements(view="all"):
+            if record.record_id not in ids:
+                continue
+            measurement = record.to_dict()
+            meta = measurement["metadata"]
+            if (meta.get("artifact_sha256") or meta.get("summary_sha256")) not in artifacts:
+                # Preserve the L0 unbacked-evidence rejection for this observation.
+                meta.pop("artifact_sha256", None)
+                meta.pop("summary_sha256", None)
+            measurements.append(measurement)
+        if len(measurements) != len(ids):
+            raise ValueError(f"Missing PRISM ledger measurements for campaign {cid}")
+        prism = {**prism, "measurements": measurements}
+    _ingest_prism_payload(
+        prism, cid, accumulators, require_artifact_sha=ledger_dir is not None,
+        control_failed_override=control_failed,
+    )
 
 
 def collect_physics_feedback_bundle(
@@ -871,99 +954,96 @@ def collect_physics_feedback_bundle(
     accumulators: dict[tuple[str, str], dict[str, Any]] = {}
     ingested_ledgers: set[Path] = set()
     campaign_ids: list[str] = []
+    ledger_names: set[str] = set()
 
     def _register_campaign(cid: str) -> None:
         if cid and cid not in campaign_ids:
             campaign_ids.append(cid)
 
-    # 1. Ingest campaign directories / campaign report JSONs
-    for idx, raw_cp in enumerate(campaign_paths):
-        cp = Path(raw_cp).expanduser().resolve()
-        camp_payload: Mapping[str, Any] | None = None
-        camp_dir: Path | None = None
-        if cp.is_file():
-            camp_payload = json.loads(cp.read_text(encoding="utf-8"))
-            camp_dir = cp.parent
-        elif cp.is_dir():
-            camp_dir = cp
-            for fname in (
-                "dmta_campaign_report.json",
-                "campaign_report.json",
-                "campaign_deliverable.json",
-            ):
-                cand_f = cp / fname
-                if cand_f.is_file():
-                    camp_payload = json.loads(cand_f.read_text(encoding="utf-8"))
-                    break
+    campaign_priorities: dict[str, set[str]] = {}
+    seen_campaigns: dict[str, Path] = {}
 
-        cid = (
-            str(camp_payload.get("campaign_id") or "").strip()
-            if isinstance(camp_payload, Mapping)
-            else ""
-        )
-        if not cid:
-            cid = cp.stem if cp.is_file() else (cp.name or f"campaign_{idx}")
-        ctrl_failed = _control_gate_failed(camp_payload)
-
-        # Discover backing ledger if present
-        candidate_ledger_dirs: list[Path] = []
-        if isinstance(camp_payload, Mapping) and camp_payload.get("ledger_dir"):
-            candidate_ledger_dirs.append(Path(str(camp_payload["ledger_dir"])).expanduser().resolve())
-        if camp_dir is not None:
-            candidate_ledger_dirs.append(resolve_ledger_dir(workspace=camp_dir))
-
-        used_ledger = False
-        for ldir in candidate_ledger_dirs:
-            if (ldir / "measurements.jsonl").is_file():
-                if ldir not in ingested_ledgers:
-                    ingested_ledgers.add(ldir)
-                    for name in sorted(_ingest_ledger_into_accumulators(
-                        ldir, cid, accumulators, campaign_control_failed=ctrl_failed
-                    )):
-                        _register_campaign(name)
-                used_ledger = True
-                break
-
-        if not used_ledger:
+    def blocked_reviews(ledger: WorkspaceLedger, only: str | None = None) -> bool:
+        # A failed review has no stage snapshot. Its event already carries a campaign ID.
+        found = False
+        for event in ledger.list_events(kind="prism_review_rejected"):
+            payload = event.payload
+            cid = payload["campaign_id"]
+            if only is not None and cid != only:
+                continue
+            found = True
             _register_campaign(cid)
-        if isinstance(camp_payload, Mapping):
-            stages = (
-                camp_payload.get("stages")
-                if isinstance(camp_payload.get("stages"), Mapping)
-                else {}
-            )
-            s2 = stages.get("cat_to_prism_round1")
-            if isinstance(s2, Mapping) and not used_ledger:
-                _ingest_cat_to_prism_payload(s2, cid, accumulators)
-            s3 = stages.get("prism_to_cat")
-            if isinstance(s3, Mapping) and not used_ledger:
-                _ingest_prism_payload(s3, cid, accumulators, control_failed_override=ctrl_failed)
-            elif isinstance(s3, Mapping) and used_ledger and ctrl_failed:
-                for (acc_cid, _), acc in accumulators.items():
-                    if acc_cid == cid:
-                        acc["control_gate_failed"] = True
+            for pid in payload["parent_ids"]:
+                acc = accumulators.setdefault((cid, pid), _new_candidate_accumulator(cid, pid))
+                acc["has_prism_observation"] = True
+                acc.setdefault("review_rejections", set()).update(payload["required"])
+        return found
 
-            if not stages and not used_ledger:
-                _ingest_prism_payload(
-                    camp_payload, cid, accumulators, control_failed_override=ctrl_failed
-                )
-
-        if camp_dir is not None and not used_ledger:
-            s2_file = camp_dir / "stage2_cat_to_prism_round1.json"
-            if s2_file.is_file():
-                _ingest_cat_to_prism_payload(
-                    json.loads(s2_file.read_text(encoding="utf-8")), cid, accumulators
-                )
-            for s3_name in ("stage3_prism_to_cat.json", "prism_to_cat.json"):
-                s3_file = camp_dir / s3_name
-                if s3_file.is_file():
-                    _ingest_prism_payload(
-                        json.loads(s3_file.read_text(encoding="utf-8")),
-                        cid,
-                        accumulators,
-                        control_failed_override=ctrl_failed,
-                    )
+    def ingest_campaign(cp: Path) -> None:
+        directory = cp if cp.is_dir() else cp.parent
+        source = cp
+        if cp.is_dir():
+            for name in ("dmta_campaign_report.json", "campaign_report.json", "campaign_deliverable.json"):
+                if (cp / name).is_file():
+                    source = cp / name
                     break
+        elif not cp.is_file():
+            raise FileNotFoundError(f"Missing physics campaign: {cp}")
+        report = json.loads(source.read_text(encoding="utf-8")) if source.is_file() else {}
+        if not isinstance(report, Mapping):
+            raise ValueError(f"Invalid campaign report: {source}")
+        cid = str(report.get("campaign_id") or "").strip() or cp.stem
+        if not report.get("campaign_id") and cid in seen_campaigns and source != seen_campaigns[cid]:
+            cid = f"{cid}-{hashlib.sha256(str(cp).encode()).hexdigest()[:10]}"
+        if cid in seen_campaigns:
+            if source == seen_campaigns[cid]:
+                return
+            raise ValueError(f"Duplicate campaign ID {cid!r} in distinct reports")
+        seen_campaigns[cid] = source
+        ctrl_failed = _control_gate_failed(report)
+        paths = [resolve_ledger_dir(workspace=directory)]
+        if report.get("ledger_dir"):
+            paths.insert(0, Path(str(report["ledger_dir"])).expanduser().resolve())
+        ledger_dir = next((p for p in paths if (p / "measurements.jsonl").is_file()), None)
+
+        if report.get("schema") == "md-dmta-campaign/1" and report.get("ok") is False:
+            if ledger_dir is not None and blocked_reviews(WorkspaceLedger(ledger_dir), cid):
+                ingested_ledgers.add(ledger_dir)
+                return
+            raise ValueError(f"Unsuccessful campaign {cid}")
+        # A standalone handoff may share its directory with unrelated campaign snapshots.
+        if report.get("schema") == "md-bridge-prism-to-cat/1" or "measurements" in report:
+            _register_campaign(cid)
+            _ingest_prism_payload(report, cid, accumulators, control_failed_override=ctrl_failed)
+            return
+        stages = _campaign_stages(report, directory)
+        if stages or report.get("schema") == "md-dmta-campaign/1":
+            _register_campaign(cid)
+            if ledger_dir is not None:
+                ingested_ledgers.add(ledger_dir)
+            _ingest_campaign_stages(stages, cid, ledger_dir, accumulators, ctrl_failed)
+            if isinstance(report.get("survivor_ids"), list):
+                eligible = set(report["survivor_ids"])
+                review = report.get("round2_retriage") or {}
+                if "priority_review_ids" in review:
+                    eligible.intersection_update(review["priority_review_ids"])
+                campaign_priorities[cid] = eligible
+        elif ledger_dir is not None:
+            # A blocked native review can leave only rejection events and no stage files.
+            if ledger_dir not in ingested_ledgers:
+                ingested_ledgers.add(ledger_dir)
+                for name in sorted(_ingest_ledger_into_accumulators(
+                    ledger_dir, cid, accumulators, campaign_control_failed=ctrl_failed
+                )):
+                    _register_campaign(name)
+        elif report:
+            _register_campaign(cid)
+            _ingest_prism_payload(report, cid, accumulators, control_failed_override=ctrl_failed)
+        else:
+            raise ValueError(f"No campaign report, stage files or ledger found at {cp}")
+
+    for raw_cp in campaign_paths:
+        ingest_campaign(Path(raw_cp).expanduser().resolve())
 
     # 2. Ingest explicit WorkspaceLedger directories
     for idx, raw_ld in enumerate(ledger_dirs):
@@ -976,10 +1056,26 @@ def collect_physics_feedback_bundle(
         if resolved_ld in ingested_ledgers or not (resolved_ld / "measurements.jsonl").is_file():
             continue
         ingested_ledgers.add(resolved_ld)
+        ledger = WorkspaceLedger(resolved_ld)
+        completed = ledger.list_events(kind="dmta_campaign_completed")
+        if completed:
+            blocked_reviews(ledger)
+            for event in completed:
+                path = Path(event.payload["deliverable_path"]).resolve()
+                if (
+                    not path.is_file()
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != event.payload["deliverable_sha256"]
+                ):
+                    raise ValueError(f"Missing or changed campaign deliverable: {path}")
+                ingest_campaign(path)
+            continue
         if resolved_ld.name == "ledger" and resolved_ld.parent.name == ".md_harness":
             cid = resolved_ld.parent.parent.name or f"ledger_{idx}"
         else:
             cid = resolved_ld.name or f"ledger_{idx}"
+        if cid in ledger_names or cid in campaign_ids:
+            cid = f"{cid}-{hashlib.sha256(str(resolved_ld).encode()).hexdigest()[:10]}"
+        ledger_names.add(cid)
         for name in sorted(_ingest_ledger_into_accumulators(resolved_ld, cid, accumulators)):
             _register_campaign(name)
 
@@ -987,11 +1083,16 @@ def collect_physics_feedback_bundle(
     for idx, raw_hp in enumerate(handoff_paths):
         hp = Path(raw_hp).expanduser().resolve()
         if not hp.is_file():
-            continue
+            raise FileNotFoundError(f"Missing physics handoff: {hp}")
         payload = json.loads(hp.read_text(encoding="utf-8"))
         if not isinstance(payload, Mapping):
+            raise ValueError(f"Invalid physics handoff: {hp}")
+        if payload.get("schema") == "md-dmta-campaign/1":
+            ingest_campaign(hp)
             continue
         cid = str(payload.get("campaign_id") or payload.get("run_id") or hp.stem or f"handoff_{idx}")
+        if not payload.get("campaign_id") and cid in campaign_ids:
+            cid = f"{cid}-{hashlib.sha256(str(hp).encode()).hexdigest()[:10]}"
         _register_campaign(cid)
         schema = str(payload.get("schema") or "")
         if schema == "md-bridge-cat-to-prism/1" or (
@@ -1008,6 +1109,9 @@ def collect_physics_feedback_bundle(
 
     for key in sorted(accumulators):
         rec = _finalize_candidate_record(accumulators[key])
+        cid, pid = key
+        if cid in campaign_priorities:
+            rec["campaign_review_eligible"] = pid in campaign_priorities[cid]
         if not rec["has_prism_observation"]:
             upstream_only_candidates.append(rec)
             continue
@@ -1018,7 +1122,7 @@ def collect_physics_feedback_bundle(
             rejected_l0_candidates.append(rec)
 
     viable_count = sum(1 for c in admitted_candidates if c["physically_viable"])
-    falsified_count = len(admitted_candidates) - viable_count
+    falsified_count = sum(c["physically_viable"] is False for c in admitted_candidates)
 
     return {
         "ok": True,
@@ -1035,6 +1139,7 @@ def collect_physics_feedback_bundle(
             "rejected_l0_count": len(rejected_l0_candidates),
             "upstream_only_count": len(upstream_only_candidates),
             "physically_viable_count": viable_count,
+            "review_count": len(prism_candidates) - viable_count - falsified_count,
             "physically_falsified_count": falsified_count,
         },
     }
@@ -1051,7 +1156,7 @@ def extract_structured_physics_findings(
     findings: list[dict[str, Any]] = []
 
     for cand in bundle.get("admitted_candidates") or []:
-        if not isinstance(cand, Mapping) or cand.get("physically_viable"):
+        if not isinstance(cand, Mapping) or cand.get("physically_viable") is not False:
             continue
         tid = str(cand.get("campaign_id") or default_task_id)
         cid = str(cand.get("candidate_id") or "candidate")
@@ -1305,6 +1410,7 @@ def distill_prism_to_physics_wiki(
         c
         for c in (bundle.get("admitted_candidates") or bundle.get("candidates") or [])
         if isinstance(c, Mapping)
+        and c.get("physically_viable") is not None
         and bool(c.get("protocol_converged"))
         and bool(c.get("l0_passed", True))
     ]
@@ -1718,6 +1824,7 @@ def calibrate_uncertainty_router_from_physics(
         c
         for c in (bundle.get("admitted_candidates") or bundle.get("candidates") or [])
         if isinstance(c, Mapping)
+        and c.get("physically_viable") is not None
         and bool(c.get("protocol_converged"))
         and bool(c.get("l0_passed", True))
     ]
@@ -1949,7 +2056,6 @@ def calibrate_uncertainty_router_from_physics(
             rho = _spearman_correlation(pw_wt_x, pw_y)
 
     up_fav = [p["upstream_score"] if higher_is_better else -p["upstream_score"] for p in pairs]
-    phys_fav = [-p["physical_metric"] for p in pairs]
 
     ranked_by_up = sorted(zip(up_fav, pairs, strict=True), key=lambda item: -item[0])
     top_half = [p for _, p in ranked_by_up[: max(1, math.ceil(len(pairs) / 2))]]
@@ -2110,6 +2216,7 @@ def export_physics_ucb_tool_rewards(bundle: Mapping[str, Any]) -> list[dict[str,
         c
         for c in (bundle.get("admitted_candidates") or bundle.get("candidates") or [])
         if isinstance(c, Mapping)
+        and c.get("physically_viable") is not None
         and bool(c.get("protocol_converged"))
         and bool(c.get("l0_passed", True))
     ]
@@ -2281,6 +2388,7 @@ def evolve_critic_from_physics(
         c
         for c in (bundle.get("admitted_candidates") or bundle.get("candidates") or [])
         if isinstance(c, Mapping)
+        and c.get("physically_viable") is not None
         and bool(c.get("protocol_converged"))
         and bool(c.get("l0_passed", True))
     ]
@@ -2469,6 +2577,55 @@ def _write_json_artifact(path: Path, payload: Any) -> str:
     return str(path)
 
 
+def _campaign_feedback(campaign_id: str, candidates: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Reduce only this campaign's L0 evidence to a non-mutating handoff."""
+    from md_harness.bridges.prism_to_cat import DMTA_FEEDBACK_SCHEMA, screening_limits
+
+    decisions = []
+    for candidate in candidates:
+        row = candidate["feedback"]
+        if row["direction"] == "positive" and candidate.get("campaign_review_eligible") is False:
+            # Keep the original L0 observation, but carry the later veto into both consumers.
+            row = {**row, "direction": "review", "codes": [*row["codes"], "CAMPAIGN_REVIEW_REQUIRED"]}
+        decisions.append(row)
+    fields = feedback_fields(decisions)
+    events = [row for row in decisions if row["direction"] == "negative"]
+    codes = {code for row in events for code in row["codes"]}
+    strains = [
+        c["upstream_predicted"]["strain_kcal_mol"] for c in candidates
+        if c["feedback"]["direction"] == "negative" and "strain_kcal_mol" in c["upstream_predicted"]
+    ]
+    limits = screening_limits(codes, strains, bool(events or fields["positive_parent_ids"]))
+    return {
+        "schema": DMTA_FEEDBACK_SCHEMA,
+        "campaign_id": campaign_id,
+        **fields,
+        "validated_survivor_ids": fields["positive_parent_ids"],
+        "validated_fep_winners": [
+            r["parent_id"] for r in decisions
+            if r["direction"] == "positive" and "FAVORABLE_FEP_DDG" in r["codes"]
+        ],
+        "falsified_count": len(events),
+        "falsification_codes": sorted(codes),
+        "falsification_events": events,
+        "molcat_veto_gates": {
+            **limits,
+            "excluded_parent_ids": [e["parent_id"] for e in events],
+            "require_explicit_3d_h": bool(events or fields["positive_parent_ids"]),
+            "retired_protonation_state_ids": sorted({
+                c["premise_scope"]["protonation_state_id"] for c in candidates
+                if c["retired_protonation_state"] and c["feedback"]["direction"] == "negative"
+                and c["premise_scope"].get("protonation_state_id")
+            }),
+            "retired_pose_clusters": sorted({
+                c["premise_scope"]["pose_cluster"] for c in candidates
+                if c["retired_pose_cluster"] and c["feedback"]["direction"] == "negative"
+                and c["premise_scope"].get("pose_cluster")
+            }),
+        },
+    }
+
+
 def run_multilevel_physics_rsi(
     *,
     ledger_dirs: Sequence[str | Path] = (),
@@ -2624,9 +2781,32 @@ def run_multilevel_physics_rsi(
                 out_root / "expanded_gandalf_anchors.json", l3_report["expanded_anchors"]
             )
 
+    # Empty rounds still count when deciding whether to publish a single-campaign file.
+    grouped: dict[str, list[dict[str, Any]]] = {cid: [] for cid in bundle["campaign_ids"]}
+    for candidate in bundle["candidates"]:
+        grouped[candidate["campaign_id"]].append(candidate)
+    by_campaign = {cid: _campaign_feedback(cid, rows) for cid, rows in grouped.items()}
+    single = next(iter(by_campaign.values())) if len(by_campaign) == 1 else None
+    if out_root is not None:
+        if single is not None:
+            written_files["dmta_feedback"] = _write_json_artifact(out_root / "dmta_feedback.json", single)
+        else:
+            # Replace a previous single-campaign file with a non-consumable index on reuse.
+            index = {}
+            for cid, feedback in by_campaign.items():
+                suffix = hashlib.sha256(cid.encode()).hexdigest()[:12]
+                path = out_root / "feedback" / f"{_slugify(cid)}-{suffix}.json"
+                index[cid] = _write_json_artifact(path, feedback)
+                written_files[f"feedback:{cid}"] = index[cid]
+            written_files["feedback_index"] = _write_json_artifact(
+                out_root / "dmta_feedback.json",
+                {"schema": "md-dmta-feedback-index/1", "campaign_files": index},
+            )
     report: dict[str, Any] = {
         "ok": True,
         "schema": MULTILEVEL_PHYSICS_RSI_SCHEMA,
+        "dmta_feedback": single,
+        "feedback_by_campaign": by_campaign,
         "pack_id": pack_id,
         "levels": norm_levels,
         "l0_bundle": bundle,

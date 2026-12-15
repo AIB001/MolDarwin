@@ -173,7 +173,9 @@ def _project_metrics(metrics: Mapping[str, Any], spec: Mapping[str, Any]) -> dic
                 if key in ev and ev[key] != int(raw):
                     raise ValueError("Conflicting count")
                 ev[key] = int(raw)
-        if all(key in ev for key in counts["fields"]):
+        if nested.get("passed") is False:
+            ev[counts["all_zero_flag"]] = False
+        elif all(key in ev for key in counts["fields"]):
             ev.setdefault(counts["all_zero_flag"], all(ev[k] == 0 for k in counts["fields"]))
     for name, paths in spec.get("absolute", {}).items():
         for path in paths:
@@ -210,6 +212,19 @@ def evaluate_contract_card(
     projection = DEFAULT_CONTRACT_CARDS.get(pillar, {}).get("projection", {})
     try:
         ev = _project_metrics(atom.metrics, projection)
+        if card.get("diagnostic_only"):
+            # Native method reports carry quality beside their numerical metrics.
+            nested = ev.get("metrics", {})
+            if not isinstance(nested, Mapping) or type(ev.get("quality_passed")) is not bool:
+                raise ValueError("Invalid diagnostic report")
+            for key in card.get("required_finite_metrics", []):
+                if key in nested:
+                    if key in ev and ev[key] != nested[key]:
+                        raise ValueError("Conflicting diagnostic metric")
+                    ev[key] = nested[key]
+        for key in card.get("required_finite_metrics", []):
+            if type(ev.get(key)) not in (float, int) or _finite(ev[key]) is None:
+                raise ValueError(f"Missing or invalid metric: {key}")
     except (TypeError, ValueError, OverflowError):
         return {
             "passed": False,
@@ -301,6 +316,8 @@ def fuse_evidence_atoms(
     valid = []
     seen = set()
     for atom in atoms:
+        if DEFAULT_CONTRACT_CARDS.get(atom.pillar.strip().lower(), {}).get("diagnostic_only"):
+            continue
         if not atom.provenance_ok or not atom.l0_passed:
             continue
         # Replaying an attributed observation cannot narrow the uncertainty interval.
@@ -498,7 +515,15 @@ def verify_entity_unified(
     next_pillar = NEXT_FIDELITY_PILLAR.get(dom_pillar, "wetlab_synthesis")
 
     # Step 3: VOI Decision & Exception-Only Subagent Escalation
-    if fused["same_tier_contradiction"] and fused["dominant_tier"] >= 4:
+    if fused["conflict_type"] == "NO_VALID_EVIDENCE":
+        verdict = "ESCALATE_UNCERTAIN"
+        conf = 0.0
+        basis = "no_decision_evidence"
+        route_to = "diagnostic_subagent"
+        storage = "ledger/verdicts/"
+        invoke_sub = True
+        reasons = ["DIAGNOSTIC_ONLY"]
+    elif fused["same_tier_contradiction"] and fused["dominant_tier"] >= 4:
         # Rare high-fidelity same-tier contradiction -> surgical diagnostic subagent
         verdict = "ESCALATE_UNCERTAIN"
         conf = round(1.0 - abs(2.0 * prob_viable - 1.0), 4)

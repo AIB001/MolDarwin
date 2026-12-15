@@ -142,15 +142,16 @@ def render_entry_doc(
     if profile.subagents:
         lines.append("")
         lines.append("## Specialist Subagents")
+        agent_base = agent_base_override or (".claude/agents" if host == "claude" else ".agents/agents")
+        if host == "codex":
+            lines.append("From this workspace, replace the example prompt with the assigned task.")
         for sub in profile.subagents:
-            if agent_base_override is not None:
-                pointer = f"`{agent_base_override}/{sub.name}.md`"
-            elif host == "claude":
-                pointer = f"`.claude/agents/{sub.name}.md`"
-            elif host == "antigravity":
-                pointer = f"`.agents/agents/{sub.name}.md`"
-            else:
-                pointer = f"`md-subagent run --role {sub.name}`"
+            pointer = f"`{agent_base}/{sub.name}.md`"
+            if host == "codex":
+                pointer += (
+                    f', `md-subagent run --host codex --role {sub.name} --source-workspace . '
+                    '--prompt "Check the available inputs and report missing prerequisites."`'
+                )
             lines.append(f"- `{sub.name}` ({pointer}): {sub.summary}")
 
     if executor_profile is not None:
@@ -206,13 +207,20 @@ def render_claude_agent(
     sub: SubagentSpec,
     sub_profile: ProfileSpec,
     sub_skills: Sequence[SkillSpec],
+    *,
+    skill_base: str = ".claude/skills",
 ) -> str:
-    """Compile a Claude Code .claude/agents/<name>.md definition from the subagent profile."""
+    """Compile a specialist definition with paths relative to the installed workspace."""
     description = sub.summary or sub_profile.summary
-    lines: list[str] = [
+    frontmatter = [
         "---",
         f"name: {sub.name}",
         f"description: {description}",
+    ]
+    if sub_skills and skill_base == ".claude/skills":
+        frontmatter.append(f"skills: {json.dumps([s.name for s in sub_skills])}")
+    lines = [
+        *frontmatter,
         "---",
         "",
         f"# Subagent: `{sub.name}` (profile `{sub_profile.name}`)",
@@ -231,9 +239,10 @@ def render_claude_agent(
 
     if sub_skills:
         lines.append("")
-        lines.append("## Pillar Skill")
+        lines.append("## Pillar Skills")
+        lines.append("Read these installed instructions before starting the task.")
         for skill in sub_skills:
-            lines.append(f"- `{skill.name}` (`skills/{skill.rel_path}/SKILL.md`): {skill.description}")
+            lines.append(f"- `{skill.name}` (`{skill_base}/{skill.name}/SKILL.md`): {skill.description}")
 
     lines.append("")
     lines.append("## Receipt Contract")
@@ -390,6 +399,32 @@ def _copy_skill_tree(skill: SkillSpec, dest_root: Path) -> list[Path]:
         shutil.copyfile(src_file, dst_file)
         written.append(dst_file)
     return written
+
+
+def _install_subagents(
+    profile: ProfileSpec,
+    root: Path,
+    target: Path,
+    host_dir: Path,
+    installed_paths: list[Path],
+) -> dict[str, list[str]]:
+    """Keep the lead's skill list separate from each specialist's installed skill trees."""
+    skills_by_role: dict[str, list[str]] = {}
+    skill_base = host_dir.relative_to(target) / "skills"
+    for sub in profile.subagents:
+        sub_profile = load_profile(sub.profile, repo_root=root)
+        sub_skills = [load_skill(rel, repo_root=root) for rel in sub_profile.skills]
+        for skill in sub_skills:
+            installed_paths.extend(_copy_skill_tree(skill, host_dir / "skills"))
+        agent_path = host_dir / "agents" / f"{sub.name}.md"
+        agent_path.parent.mkdir(parents=True, exist_ok=True)
+        agent_path.write_text(
+            render_claude_agent(sub, sub_profile, sub_skills, skill_base=skill_base.as_posix()),
+            encoding="utf-8",
+        )
+        installed_paths.append(agent_path)
+        skills_by_role[sub.name] = [skill.name for skill in sub_skills]
+    return skills_by_role
 
 
 def _record_file(path: Path, base: Path | None = None) -> dict[str, Any]:
@@ -551,22 +586,12 @@ def install_profile(
     )
     installed_paths.append(profile_json_path)
 
+    host_dir = target_path / (".claude" if host == "claude" else ".agents")
+    for skill in skills:
+        installed_paths.extend(_copy_skill_tree(skill, host_dir / "skills"))
+    subagent_skills = _install_subagents(profile, root, target_path, host_dir, installed_paths)
+
     if host == "claude":
-        skills_dest = target_path / ".claude" / "skills"
-        for skill in skills:
-            installed_paths.extend(_copy_skill_tree(skill, skills_dest))
-
-        if profile.subagents:
-            agents_dest = target_path / ".claude" / "agents"
-            agents_dest.mkdir(parents=True, exist_ok=True)
-            for sub in profile.subagents:
-                sub_profile = load_profile(sub.profile, repo_root=root)
-                sub_skills = [load_skill(rel, repo_root=root) for rel in sub_profile.skills]
-                agent_md = render_claude_agent(sub, sub_profile, sub_skills)
-                agent_path = agents_dest / f"{sub.name}.md"
-                agent_path.write_text(agent_md, encoding="utf-8")
-                installed_paths.append(agent_path)
-
         settings_path = target_path / ".claude" / "settings.json"
         settings_path.parent.mkdir(parents=True, exist_ok=True)
         settings_path.write_text(
@@ -575,21 +600,6 @@ def install_profile(
         )
         installed_paths.append(settings_path)
     elif host == "antigravity":
-        skills_dest = target_path / ".agents" / "skills"
-        for skill in skills:
-            installed_paths.extend(_copy_skill_tree(skill, skills_dest))
-
-        if profile.subagents:
-            agents_dest = target_path / ".agents" / "agents"
-            agents_dest.mkdir(parents=True, exist_ok=True)
-            for sub in profile.subagents:
-                sub_profile = load_profile(sub.profile, repo_root=root)
-                sub_skills = [load_skill(rel, repo_root=root) for rel in sub_profile.skills]
-                agent_md = render_claude_agent(sub, sub_profile, sub_skills)
-                agent_path = agents_dest / f"{sub.name}.md"
-                agent_path.write_text(agent_md, encoding="utf-8")
-                installed_paths.append(agent_path)
-
         agy_hooks_path = target_path / ".agents" / "hooks.json"
         agy_hooks_path.parent.mkdir(parents=True, exist_ok=True)
         agy_hooks_path.write_text(
@@ -598,10 +608,6 @@ def install_profile(
         )
         installed_paths.append(agy_hooks_path)
     else:
-        skills_dest = target_path / ".agents" / "skills"
-        for skill in skills:
-            installed_paths.extend(_copy_skill_tree(skill, skills_dest))
-
         if codex_home is not None:
             codex_home_path = Path(codex_home).expanduser().resolve()
             codex_skills_dest = codex_home_path / "skills"
@@ -633,6 +639,7 @@ def install_profile(
         "entry_doc_lines": len(entry_text.splitlines()),
         "skills": [skill.name for skill in skills],
         "subagents": [sub.name for sub in profile.subagents],
+        "subagent_skills": subagent_skills,
         "files": [_record_file(p, base=target_path) for p in sorted(set(installed_paths))],
         "external_files": [_record_file(p, base=None) for p in sorted(set(external_paths))],
     }
@@ -956,7 +963,7 @@ def export_antigravity_plugin(
         "displayName": display_name,
         "version": version,
         "description": (
-            "MolDarwin thin scientific harness for Antigravity: 4-pillar DMTA orchestration "
+            "MolDarwin thin scientific harness for Antigravity: 3-pillar DMTA orchestration "
             "(MolOrigin, MolCat, PRISM), GROMACS 2026 physics readouts, multi-level L0-L3 "
             "physics-grounded RSI, and transparent PreToolUse + GSR Stop-Gate hooks."
         ),
@@ -1004,18 +1011,8 @@ def export_antigravity_plugin(
     for skill in skills:
         written_files.extend(_copy_skill_tree(skill, skills_dest))
 
-    agent_names: list[str] = []
-    if profile.subagents:
-        agents_dest = out_path / "agents"
-        agents_dest.mkdir(parents=True, exist_ok=True)
-        for sub in profile.subagents:
-            sub_profile = load_profile(sub.profile, repo_root=root)
-            sub_skills = [load_skill(rel, repo_root=root) for rel in sub_profile.skills]
-            agent_md = render_claude_agent(sub, sub_profile, sub_skills)
-            agent_path = agents_dest / f"{sub.name}.md"
-            agent_path.write_text(agent_md, encoding="utf-8")
-            written_files.append(agent_path)
-            agent_names.append(sub.name)
+    subagent_skills = _install_subagents(profile, root, out_path, out_path, written_files)
+    agent_names = list(subagent_skills)
 
     hooks_manifest = _build_antigravity_hooks_manifest(
         profile,
@@ -1049,6 +1046,10 @@ def export_antigravity_plugin(
         f"- **Skills ({len(skills)})**: " + ", ".join(f"`{s.name}`" for s in skills),
         f"- **Subagents ({len(agent_names)})**: "
         + (", ".join(f"`{n}`" for n in agent_names) if agent_names else "none"),
+        *(
+            f"- `{role}` uses " + ", ".join(f"`{s}`" for s in names)
+            for role, names in subagent_skills.items()
+        ),
         f"- **Hooks**: {'`PreToolUse` + bounded `Stop` (`hooks.json`)' if hooks_manifest else 'none'}",
         "",
     ]
@@ -1070,6 +1071,7 @@ def export_antigravity_plugin(
         "rules_lines": len(rules_text.splitlines()),
         "skills": [s.name for s in skills],
         "subagents": agent_names,
+        "subagent_skills": subagent_skills,
         "hooks_enabled": bool(hooks_manifest),
         "files": [_record_file(p, base=out_path) for p in sorted(set(written_files))],
     }

@@ -21,6 +21,7 @@ from typing import Any
 ENV_GPU_POOL = "MOLDARWIN_GPU_POOL"
 ENV_GPU_STATE_DIR = "MOLDARWIN_GPU_STATE_DIR"
 
+_WORKLOADS = ("md", "fep", "docking", "generic", "pmf", "mmpbsa", "rest2")
 _DRY_RUN_TOKENS = frozenset({"", "none", "off", "cpu", "dry-run", "dry_run", "0-gpu", "zero"})
 
 
@@ -287,12 +288,11 @@ def compute_execution_plan(
     OpenMP spin-wait livelock) to choose safe multi-slot packing, leg scheduling, and flags.
     """
     wl = str(workload or "md").strip().lower()
-    if wl not in {"md", "fep", "docking", "generic"}:
-        raise GpuLeaseError("INVALID_WORKLOAD", f"Unsupported workload {workload!r}; use md|fep|docking|generic")
+    if wl not in _WORKLOADS:
+        raise GpuLeaseError("INVALID_WORKLOAD", f"Unsupported workload {workload!r}, use {'|'.join(_WORKLOADS)}")
 
     probe = probe_gpus(pool_override)
     gpus = list(probe.get("gpus") or [])
-    gpu_ids = list(probe.get("gpu_ids") or [])
     det_phys, logical_cores, cpu_topo_source = detect_physical_cpu_cores(cpu_count_override)
     physical_cores = int(physical_cores_override) if physical_cores_override is not None else det_phys
     if physical_cores_override is not None:
@@ -779,7 +779,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Autonomously compute hardware-adapted GPU packing, OMP threads, and GROMACS/FEP/docking flags",
     )
     _add_common(plan_p)
-    plan_p.add_argument("--workload", choices=("md", "fep", "docking", "generic"), default="md")
+    plan_p.add_argument("--workload", choices=_WORKLOADS, default="md")
     plan_p.add_argument("--n-tasks", type=int, default=8)
     plan_p.add_argument("--max-util-pct", type=int, default=85)
 
@@ -802,7 +802,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lease_p.add_argument(
         "--workload",
-        choices=("md", "fep", "docking", "generic"),
+        choices=_WORKLOADS,
         default="generic",
         help="Workload profile for auto multi-slot packing",
     )

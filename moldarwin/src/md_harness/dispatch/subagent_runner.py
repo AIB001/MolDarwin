@@ -16,7 +16,7 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +38,8 @@ RECEIPT_KEYS = (
 VALID_HOSTS = ("codex", "claude", "antigravity", "script")
 VALID_ROLES = ("molorigin", "molcat", "prism")
 VALID_STATUSES = frozenset({"ok", "error", "timeout", "partial", "running"})
+# Detached jobs can be accepted before their scientific results are available.
+DISPATCH_ACCEPTED = frozenset({"ok", "running"})
 
 ENV_RUNS_DIR = "MOLDARWIN_RUNS_DIR"
 ENV_CODEX_BIN = "MOLDARWIN_CODEX_BIN"
@@ -432,6 +434,46 @@ def _copy_profile_dir(src: Path, dst: Path) -> None:
             shutil.copy2(item, target)
 
 
+def _stage_installed_role(task: SubagentTask, workspace: Path) -> bool:
+    """Mount only the requested specialist's installed instructions in a model workspace."""
+    if task.host == "script" or task.role not in VALID_ROLES:
+        return False
+    root = Path(task.source_workspace or Path.cwd()).expanduser().resolve()
+    manifest_path = root / ".md_harness" / "md-harness-install.json"
+    if not manifest_path.is_file():
+        return False
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if task.role not in manifest.get("subagents", []):
+        return False
+    skills = manifest.get("subagent_skills", {}).get(task.role)
+    if not skills:
+        raise ValueError(f"Missing installed skills for {task.role}. Reinstall the lead profile.")
+    base = Path(".claude" if manifest["host"] == "claude" else ".agents")
+    agent = base / "agents" / f"{task.role}.md"
+    skill_dirs = {base / "skills" / name for name in skills}
+    required = {agent, *(folder / "SKILL.md" for folder in skill_dirs)}
+    for record in manifest["files"]:
+        rel = Path(record["path"])
+        if rel != agent and not any(rel.is_relative_to(folder) for folder in skill_dirs):
+            continue
+        src = root / rel
+        dst = workspace / ("AGENTS.md" if rel == agent else rel)
+        if (
+            ".." in rel.parts
+            or not src.resolve().is_relative_to(root)
+            or not dst.resolve().is_relative_to(workspace)
+            or not src.is_file()
+            or sha256_file(src) != record["sha256"]
+        ):
+            raise ValueError(f"Missing or modified {task.role} instructions: {rel}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        required.discard(rel)
+    if required:
+        raise ValueError(f"Incomplete {task.role} skill manifest")
+    return True
+
+
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -549,6 +591,11 @@ class SubagentRunner:
         cmd: list[str] = []
 
         try:
+            if _stage_installed_role(task, workspace_dir) and task.prompt:
+                task = replace(
+                    task,
+                    prompt="Read AGENTS.md and its linked specialist skills first.\n" + task.prompt,
+                )
             cmd = _build_host_command(task, workspace_dir=workspace_dir)
 
             if task.gpu_count > 0:
@@ -1078,10 +1125,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         sort_keys=True,
                     )
                 )
-                return 0 if receipt["status"] == "ok" else 1
+                return 0 if receipt["status"] in DISPATCH_ACCEPTED else 1
 
             receipts = runner.run_batch(tasks, parallel=args.parallel)
-            all_ok = all(r["status"] == "ok" for r in receipts)
+            all_ok = all(r["status"] in DISPATCH_ACCEPTED for r in receipts)
             payload = {
                 "ok": all_ok,
                 "count": len(receipts),
@@ -1101,7 +1148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.subcommand == "batch":
             tasks = _load_batch_spec(args.spec)
             receipts = runner.run_batch(tasks, parallel=args.parallel)
-            all_ok = all(r["status"] == "ok" for r in receipts)
+            all_ok = all(r["status"] in DISPATCH_ACCEPTED for r in receipts)
             payload = {
                 "ok": all_ok,
                 "count": len(receipts),

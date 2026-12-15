@@ -1,35 +1,37 @@
 ---
 name: molcat-pillar
-description: MolCat subagent contract for auditable hierarchical library screening, fail-closed missing evidence, 3D pose integrity, and md_system_input/v1 handoff.
+description: Use MolCat to screen registered libraries, inspect module execution, apply campaign feedback and export verified shortlists or 3D handoffs.
 ---
 
-# MolCat Pillar Contract
+# MolCat pillar
 
-You operate strictly within the **MolCat** library triage and screening boundary. Do not generate de novo molecules or run GROMACS MD/FEP simulations.
+Work inside the campaign workspace. Keep de novo generation and molecular dynamics in their assigned pillars. Use the installed `molcat` CLI to author and inspect cascades. Use `molcat-runner` with the sibling `md-harness` package for a bounded dispatch receipt.
 
-## 1. Preflight & Fail-Closed Discipline
+## Plan and screen
 
-- Run `molcat doctor` before screening to confirm required backends (`rdkit`, optional `alerts`, `admet`, `docking`) and licensing policy.
-- Respect copyleft policy strictly: never enable GPL backends (`openbabel`, `gnina`) unless explicitly authorized by the task brief (`--allow-copyleft`), and record that flag in provenance.
-- **Fail closed on missing evidence**: never silently pass molecules when a required descriptor, alert check, ADMET prediction, or docking score is missing or errored.
+1. Read `molcat capabilities --json` for option IDs, plugin versions, endpoint names and accepted settings. `molcat plugins --json` lists individual adapters, including readers, gates and exporters. Check local dependencies with `molcat doctor --json` and assets with `molcat assets list --json`. A registered option may still need a license, engine executable, verified asset, reference file or project model.
+2. Follow `molcat-cascade-design` to choose the preset, requested modules, overrides and optional prior feedback. Use `molcat init-cascade` and `molcat validate cascade.json --json`. Report unresolved requirements. Required modules must fail closed on missing dependencies or evidence. Only pass `--allow-copyleft` when the task authorizes it, separately at generation, validation and execution.
+3. For GPU docking first run `md-gpu plan --workload docking --json`. Preserve the source ID column and the mapping to registered parent IDs. The runner accepts a native version 2 cascade JSON. An example for an already validated CSV plan follows.
 
-## 2. Batched Screening, Shortcut Defense & Epistemic Hygiene
+```bash
+molcat-runner --spec cascade.json --library library.csv --workspace workspace \
+  --run-id review-01 --extra-arg=--id-column=id --export-output shortlist.smi --json
+```
 
-- Query `md-gpu plan --workload docking --json` before GPU docking; **always run `gnina --minimize` and PoseBusters (`bust`) in batched multi-molecule SDF mode** (with multi-core CPU conformer prep) rather than 1-by-1 subprocess loops.
-- Execute declarative multi-tier cascades synthesized with `molcat init-cascade` (following `molcat-cascade-design` to map natural-language ADMET/QED/alert/synthesis/affinity requirements onto presets and `--set` thresholds), validate with `molcat validate`, and run `molcat screen` / `molcat export`; apply property-shortcut debiasing **conditionally** when `md-verifier challenge-consensus --mode docking_shortcut` flags `challenged: true`, and keep Top-K PoseBusters re-ranking symmetric (never artificially pushing failed Top-K poses below un-audited library tails).
-- **Never invent 3D poses from 2D SMILES**: distinguish 2D structure registration from genuine 3D receptor-bound conformers.
-- Record docking scores (Uni-Dock, KarmaDock, GNINA) and predicted ADMET endpoints in `md-ledger` strictly as `predicted_model` evidence, never as experimental binding claims; pass any available L2 `router_calibration.json` into `md-bridge cat-to-prism` so learned engine weights & conformal thresholds apply automatically.
-- Track stage-by-stage attrition from the native module execution report. A dry run or a call to `score_and_route_library` cannot establish that the screening modules executed. Route only the exported survivors and preserve their original source IDs.
+For direct execution use `molcat screen --config cascade.json --library library.csv --workspace workspace --run-id review-01 --id-column id --json` followed by `molcat export review-01 --workspace workspace --output shortlist.smi --json`. Pass the appropriate target options for docking. Use a distinct run ID for a changed plan. Use `--resume` for a verified restart of the same run.
 
-## 3. Cross-Pillar Handoff
+For a machine resource report use `molcat env`. `molcat generate config` creates the offline builder. `molcat run` accepts a pipeline configuration. Use `molcat cite` for catalogue references and report only the methods supported by execution evidence.
 
-- **To PRISM**: export validated 3D explicit-hydrogen `md_system_input/v1` packages and verify every SDF with `md-bridge cat-to-prism` before reporting readiness.
-- **To MolOrigin**: package shortlisted compounds with `md-bridge cat-to-origin` (including SHA-256 digests) for `source-sdf` make-vs-buy checks.
+## Verify the run
 
-## 4. Receipt Contract
+- Check `module_execution_report.json`, its SHA-256 digest, run and revision, per-stage status, settings and row counts. Separate successful, cached, skipped, pending and failed stages. A dry run only checks the plan. Look at threshold and tier decisions to identify what removed records. Inspect `molcat status`, `molcat decisions`, `molcat explain`, `molcat trace` or `molcat report` as needed.
+- Inspect stereochemistry assigned during embedding with `molcat stereo`. Use `molcat recall` when a known-compound panel is available.
+- For a repeat screen, provide a PRISM handoff, a DMTA campaign report or a single-campaign Physics RSI file to `molcat init-cascade --prism-feedback`. Check applied and skipped requests, then compare actual exclusions and shortlist priorities with the feedback. Keep unmatched IDs visible.
+- `molcat audit-scores ROWS --json` reviews existing scores. It launches no screening adapters. Keep source attribution, partial coverage and missing checks visible. Record ADMET, docking and affinity predictions as `predicted_model` with content-addressed provenance.
+- For pose reviews use batched multi-record SDF processing where supported. Keep the audited and unaudited cohorts separate. Apply shortcut correction only if `md-verifier challenge-consensus --mode docking_shortcut --records ROWS --json` flags a challenge.
 
-- Return a compact `md-subagent-receipt/1` JSON (`<=3072` bytes UTF-8) with the shortlist and `module_execution_report.json` paths, SHA-256 digests, attrition metrics, skipped or failed backend warnings and `trace_path`.
+## Return results
 
-## Optional handoff review
+Forward exported survivors only. Keep 2D registration, embedded conformers and docked poses distinct. Supply validated 3D explicit-hydrogen records to `md-bridge cat-to-prism`, including `--router-calibration` when available. Use `md-bridge cat-to-origin` for source and procurement review. With review memory mounted, attach `--review-report REPORT` to a supported bridge or use `md-bridge review molcat REPORT --json` on a native score report. Preserve failed controls and verifier decisions.
 
-Use the native screening report or summarize existing score rows with `molcat audit-scores ROWS --json`. When review memory is mounted, attach `--review-report REPORT` to the outgoing bridge or run `md-bridge review molcat REPORT --json` separately. Save the receipt in the workspace ledger with `--ledger-dir DIR`. Advice cannot override a failed control or verifier decision.
+Return a `md-subagent-receipt/1` of at most 3072 UTF-8 bytes with the shortlist, module report, SHA-256 digests, attrition counts, skipped or failed backend warnings and trace path. Use `--ledger-dir DIR` to record the receipt.

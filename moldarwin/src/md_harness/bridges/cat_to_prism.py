@@ -23,6 +23,7 @@ DEFAULT_MIN_Z_SPREAD = 1e-4
 _HYDROGEN_SYMBOLS = frozenset({"H", "D", "T"})
 _SD_PROP_RE = re.compile(r"^>\s*<([^>]+)>")
 _SMILES_PROP_KEYS = (
+    "MOLCAT_PARENT_SMILES",
     "parent_smiles",
     "canonical_smiles",
     "rdkit_smiles",
@@ -33,6 +34,11 @@ _SMILES_PROP_KEYS = (
 _NON_MEASUREMENT_PROP_KEYS = frozenset(
     {
         "parent_id",
+        "molcat_parent_id",
+        "molcat_parent_smiles",
+        "molcat_source_id",
+        "source_id",
+        "source_candidate_id",
         "candidate_id",
         "ligand_id",
         "ligand",
@@ -176,6 +182,15 @@ def _lookup_prop_case_insensitive(props: Mapping[str, Any], key: str) -> Any:
         if str(k).strip().lower() == target:
             return v
     return None
+
+
+def _source_fields(props: Mapping[str, Any]) -> dict[str, str]:
+    """Keep the original library ID separate from the standardized parent ID."""
+    for key in ("MOLCAT_SOURCE_ID", "source_id", "source_candidate_id"):
+        value = _lookup_prop_case_insensitive(props, key)
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+            return {"source_id": str(value).strip()}
+    return {}
 
 
 def utc_iso() -> str:
@@ -560,6 +575,7 @@ def _evaluate_record(
             "record_index": record_index,
             "name": declared_parent_id or f"record_{record_index}",
             "parent_id": declared_parent_id,
+            **_source_fields(extra_properties or {}),
             "source_path": source_path,
             "file_sha256": file_sha256,
             "errors": errors,
@@ -569,6 +585,7 @@ def _evaluate_record(
     merged_props = _merge_extra_properties(parsed.properties, extra_properties)
     parent_id = str(
         declared_parent_id
+        or merged_props.get("MOLCAT_PARENT_ID")
         or merged_props.get("parent_id")
         or merged_props.get("candidate_id")
         or parsed.name
@@ -669,6 +686,7 @@ def _evaluate_record(
             "record_index": record_index,
             "name": name,
             "parent_id": parent_id,
+            **_source_fields(merged_props),
             "source_path": source_path,
             "file_sha256": file_sha256,
             "molblock_sha256": parsed.molblock_sha256,
@@ -685,6 +703,7 @@ def _evaluate_record(
             "record_index": record_index,
             "name": name,
             "parent_id": parent_id,
+            **_source_fields(merged_props),
             "source_path": source_path,
             "file_sha256": file_sha256,
             "molblock_sha256": parsed.molblock_sha256,
@@ -895,6 +914,7 @@ def _commit_cat_to_prism_to_ledger_batched(
 
             meta: dict[str, Any] = {
                 "source_path": str(rec["source_path"]),
+                **_source_fields(rec),
                 "artifact_sha256": source_sha,
                 "molblock_sha256": str(rec.get("molblock_sha256") or ""),
             }

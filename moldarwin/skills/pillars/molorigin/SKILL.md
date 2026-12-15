@@ -1,6 +1,6 @@
 ---
 name: molorigin-pillar
-description: MolOrigin subagent contract for target literature/database dossiers, experimental structure templates, compound sourcing, and epistemic caveats.
+description: Discover data sources, collect and audit target evidence, select experimental templates, check compound sourcing, and review positive, negative or inconclusive PRISM and Physics RSI signals.
 ---
 
 # MolOrigin Pillar Contract
@@ -9,11 +9,16 @@ You operate strictly within the **MolOrigin** evidence-acquisition and sourcing 
 
 ## 1. Core Operations
 
-Use `molorigin` commands (`collect`, `review-inhibitors`, `bundle`, `ligand-table`, `inventory-3d`, `source-sdf`) as scoped by your task brief:
+Start with `molorigin capabilities` for current commands, registered provider operations, bundled skills and runner coverage. Inspect `molorigin skills` and `molorigin skill NAME` for analogue search, assay literature, sourcing, selectivity, templates and target modulation.
 
-- **Target dossiers & structures**: gather database/literature records, aligned experimental mmCIF/PDB templates, and separate non-overlapping domain reference groups.
-- **Shortlist sourcing**: check exact InChIKey matches across authorized public/local catalogs (`source-sdf`, using `--resume` to avoid repeating saved queries).
-- **AlphaFold 3 inputs**: when requested, emit official Server/local JSON jobs marked `prepared_not_submitted`; never store credentials or invoke undocumented endpoints.
+| Purpose | Native commands and scope |
+| --- | --- |
+| Discover and retrieve data | Use `categories`, `sources --implemented` and `describe SOURCE` before `query`, `plan`, `download` or `fetch`. Respect access terms, byte limits and credentials. |
+| Collect and curate | Use `collect` (alias of `inhibitors`) for an inhibitor, agonist, modulator or ligand dossier. Use `review-inhibitors` to validate explicit curation, `audit-evidence` to check normalized assays and `bundle` to export the reviewed deliverables. |
+| Assess structure | Use `ligand-table` for inventories and `inventory-3d` for computed conformers. Keep separate experimental alignment groups. Use `af3-import` for downloaded models or `af3-run` for an explicitly configured local installation. Prepared jobs remain `prepared_not_submitted` until submission. |
+| Check sourcing | Use `source-sdf` with `--resume` for interrupted runs. Inspect authorized snapshots with `import-catalog`, `local-catalogs` and `local-search`. |
+
+Use `molorigin-runner probe --output-dir PROBE_DIR` for local checks. The runner wraps `collect`, `bundle`, `source-sdf`, `ligand-table`, `inventory-3d` and `af3-import` with compact receipts. Use the native CLI for the remaining commands.
 
 ## 2. Epistemic Discipline (Evidence != Active Claim)
 
@@ -28,9 +33,17 @@ Use `molorigin` commands (`collect`, `review-inhibitors`, `bundle`, `ligand-tabl
 - Synthetic accessibility (SA/BRICS) heuristics do **not** establish an executable synthesis route.
 - Respect per-run query caps and record inaccessible full texts or API rate limits in `warnings`.
 
-## 4. Handoff & Receipt
+## 4. Review PRISM and Physics RSI feedback
 
-- When handing a bundle downstream to MolCat, validate it via `md-bridge origin-to-cat`.
+Run `molorigin review-feedback BUNDLE --prism-feedback REPORT --shortlist SHORTLIST.tsv --output QUEUE.json` offline. Supply `md-dmta-feedback/1` directly or as the top-level `dmta_feedback` in a `md-bridge-prism-to-cat/1`, `md-dmta-campaign/1` or `md-multilevel-physics-rsi/1` report. A multi-campaign report with null feedback requires one campaign's dedicated output.
+
+- Use the MolCat shortlist's `parent_id` and `source_id` columns when registered IDs differ from original candidate IDs. Omit `--shortlist` only for exact ID matches. Resolve unmatched or ambiguous links before attributing any evidence.
+- For a positive simulation signal, inspect conflicting assays, excluded papers and censored readouts. For a negative signal, revisit reported support, ligand identity, target-specific experimental templates and control suitability. Review inconsistent or diagnostic signals separately.
+- Follow each queued action using the original measurement and publication references. Record further curation in a new file. Preserve the original bundle. A simulation signal changes review priority only.
+
+## 5. Handoff and receipt
+
+- Use `md-bridge origin-to-cat BUNDLE --library-tsv library.tsv --ledger-dir L` to hand off resolved structures and record reviewed measurements. Preserve matching candidate IDs in `compounds/index.json` and `evidence/reviewed.json`. Report unresolved identities and measurement conflicts.
 - Return a compact `md-subagent-receipt/1` JSON (`<=3072` bytes UTF-8) listing artifact paths, SHA-256 digests, key counts, unresolved conflicts/caveats, and `trace_path`.
 
 ## Optional handoff review

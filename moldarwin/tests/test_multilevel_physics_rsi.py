@@ -1458,8 +1458,15 @@ def test_grand_e2e_raw_gromacs_readout_to_dmta_campaign_to_multilevel_rsi_and_ne
     ro_receipt = json.loads(capsys.readouterr().out)
     assert ro_receipt["status"] == "ok"
     assert ro_receipt["metrics"]["control_gate_passed"] is True
-    assert ro_receipt["metrics"]["record_count"] == 4
+    # MD and FEP have independent convergence flags and provenance for each candidate.
+    assert ro_receipt["metrics"]["record_count"] == 2 * len(cand_specs)
     assert summary_out.is_file()
+    records = json.loads(summary_out.read_text(encoding="utf-8"))["records"]
+    for pid, *_ in cand_specs:
+        observations = [row for row in records if row["parent_id"] == pid]
+        assert len(observations) == 2
+        assert sum("ligand_rmsd_angstrom" in row for row in observations) == 1
+        assert sum("ddg_kcal_mol" in row for row in observations) == 1
 
     # 2. Run active DMTA campaign (L0) consuming prism_summary.json extracted from raw GROMACS outputs
     r1_sdf = tmp_path / "round1_candidates.sdf"

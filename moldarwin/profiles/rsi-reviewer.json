@@ -8,6 +8,7 @@
   ],
   "cli_tools": [
     "md-rsi",
+    "md-evo",
     "md-ledger",
     "md-verifier"
   ],

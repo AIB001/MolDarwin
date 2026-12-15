@@ -2,17 +2,45 @@
   "schema": "md-profile/1",
   "name": "sub-prism",
   "role": "subagent",
-  "summary": "PRISM pillar subagent for GROMACS system preparation, detached GPU MD/FEP/MM-PBSA execution, and hydrogenated 3D generation.",
+  "summary": "Choose PRISM methods by task, verify inputs and controls, manage MD, FEP, MM/PBSA, PMF or REST2 jobs, inspect results and export generated 3D ligands.",
   "skills": [
     "pillars/prism"
   ],
   "cli_tools": [
     "prism",
+    "prism-runner",
     "md-bridge",
     "md-gpu",
     "md-job",
     "md-ledger",
     "md-verifier"
+  ],
+  "cli_cheatsheet": [
+    "prism-runner capabilities",
+    "prism-runner capabilities --task pose-check --json",
+    "prism-runner capabilities --task endpoint-score --json",
+    "prism-runner capabilities --task ensemble-score --json",
+    "prism-runner capabilities --task stability --json",
+    "prism-runner capabilities --task relative-affinity --json",
+    "prism-runner capabilities --task lambda-exchange --json",
+    "prism-runner capabilities --task path-profile --json",
+    "prism-runner capabilities --task enhanced-sampling --json",
+    "prism-runner md --help",
+    "prism-runner fep --help",
+    "prism-runner mmpbsa --help",
+    "prism-runner pmf --help",
+    "prism-runner rest2 --help",
+    "prism-runner generate --help",
+    "prism-runner prepare-md --help",
+    "prism-runner readout --help",
+    "prism-runner check-prefix --help",
+    "prism-runner status JOB_ID",
+    "prism-runner wait JOB_ID",
+    "prism --help",
+    "prism --list-ptms",
+    "prism --fep-analyze --help",
+    "prism generate --list-models",
+    "prism weights list"
   ],
   "subagents": [],
   "hooks": {
@@ -20,10 +48,11 @@
     "stop": "md-guard stop"
   },
   "invariants": [
-    "Run mandatory 3D and explicit-hydrogen preflight via md-bridge cat-to-prism before any force-field build.",
-    "Verify receptor protonation states, structural metal ions, and net charge before system solvation or simulation.",
-    "Acquire GPUs through md-gpu and launch hours-long GROMACS drivers detached via md-job.",
-    "Report convergence and stability diagnostics transparently; never over-claim unconverged MD or FEP estimates.",
-    "Export only hydrogenated molecules_h/ generation outputs via md-bridge prism-to-cat and emit a <=3 KB receipt."
+    "Choose by question and existing evidence. Verify local prerequisites. A separate MD run is optional unless required by the task.",
+    "Use md-bridge cat-to-prism to check 3D geometry and explicit hydrogens before force-field builds. Review protonation, metal ions and net charge.",
+    "Use prism-runner for GPU leases and detached jobs. Request driver execution explicitly with --execute-driver.",
+    "Distinguish prepared inputs, running jobs and completed readouts. Require convergence diagnostics before reporting a simulation estimate.",
+    "Treat MM/PBSA, PMF and REST2 outputs as diagnostics. Preserve uncertainty, controls, source hashes and FEP endpoint order.",
+    "Export only verified hydrogenated 3D generation outputs. Return the original PRISM summary for simulation feedback and emit a receipt of at most 3072 UTF-8 bytes."
   ]
 }

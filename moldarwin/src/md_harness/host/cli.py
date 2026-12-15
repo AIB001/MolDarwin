@@ -1,4 +1,4 @@
-"""CLI entrypoint for `md-harness` (list-profiles, doctor, init, export-plugin)."""
+"""CLI entrypoint for profile installation and specialist discovery."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from md_harness.host.capabilities import PROBES, capabilities
 from md_harness.host.installer import export_antigravity_plugin, install_profile, run_doctor
 from md_harness.host.packs import list_packs, route_domain_pack
 from md_harness.host.profiles import list_profiles
@@ -28,6 +29,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", dest="json_global", help="Emit JSON output")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_caps = subparsers.add_parser("capabilities", help="Query the Lead's specialist interfaces")
+    p_caps.add_argument("--role", choices=tuple(PROBES), help="Query only this specialist")
+    p_caps.add_argument("--repo-root", type=Path, help="Path to moldarwin root")
+    p_caps.add_argument("--json", action="store_true", help="Include full native reports")
 
     p_list = subparsers.add_parser("list-profiles", help="List available declarative profiles")
     p_list.add_argument("--repo-root", type=Path, default=None, help="Path to moldarwin root")
@@ -132,6 +138,19 @@ def main(argv: list[str] | None = None) -> int:
     as_json = bool(getattr(args, "json", False) or args.json_global)
 
     try:
+        if args.command == "capabilities":
+            report = capabilities(role=args.role, repo_root=args.repo_root)
+            lines = []
+            for name, item in report["roles"].items():
+                lines.extend([
+                    f"{name} [{item.get('error', 'available')}] {item['summary']}",
+                    f"  Skills  {', '.join(item['skills'])}",
+                    f"  Tools   {', '.join(item['cli_tools'])}",
+                    f"  Query   {' '.join(item['command'])}",
+                ])
+            _emit(report, as_json, lines)
+            return 0
+
         if args.command == "list-profiles":
             profiles = list_profiles(repo_root=args.repo_root)
             payload = {

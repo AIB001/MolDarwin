@@ -12,6 +12,12 @@ This skill is mounted **strictly offline and asynchronously** in `rsi-reviewer`.
 - Diagnose exclusively on `dev` episode bundles (`md-episode/1` + compressed trace summaries + `grade_receipt`); keep the blind held-out set physically unseen during diagnosis.
 - Start every review with a **Claim-vs-Grader Differential Audit** (comparing what the agent claimed passed against what the grader measured) and cross-task failure clustering (`md-rsi summarize-episodes`).
 
+### Physics evidence in frozen episodes
+
+When a development episode includes PRISM outputs, inspect the stored L0 bundle and campaign-specific `dmta_feedback.json`. Check the identity mapping, per-repeat convergence and final vetoes against the original observations. Check that failed controls, diagnostic methods and inconsistent repeats stayed out of tool rewards. Verify both positive and negative outcomes against MolCat decisions and MolOrigin review tasks. Keep later manual interventions separate from measured results.
+
+Use `md-evo physics-rsi --campaign CAMPAIGN --output-dir REVIEW_DIR --json` for offline replay on an isolated copy. Inspect L1 proposals, L2 calibration support and L3 regression anchors independently. Preserve the frozen pack and original inputs.
+
 ## 2. Three Tracks & Anti-Bloat Hierarchy (Skill-First, Tool-Last)
 
 Classify every proposal into one track while enforcing strict anti-bloat discipline:

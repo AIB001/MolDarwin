@@ -338,6 +338,12 @@ def test_export_antigravity_plugin_and_live_hook_wrapper_execution(
     assert not rules_md.startswith("---")
     assert "`skills/pillar-boundaries/SKILL.md`" in rules_md
     assert "`agents/prism.md`" in rules_md
+    for role, names in summary["subagent_skills"].items():
+        definition = (plugin_dir / "agents" / f"{role}.md").read_text()
+        for name in names:
+            path = f"skills/{name}/SKILL.md"
+            assert f"`{path}`" in definition
+            assert (plugin_dir / path).is_file()
 
     # Execute bundled hooks.json command via `sh -c` from cwd=plugin_dir (Antigravity runtime contract)
     hooks_json = json.loads((plugin_dir / "hooks.json").read_text(encoding="utf-8"))

@@ -13,9 +13,9 @@ For a 30-second collaborator orientation and verification commands, see [`START_
 | Directory | Role | Capabilities |
 | :--- | :--- | :--- |
 | [`moldarwin/`](moldarwin/pyproject.toml) | **Thin Epistemic Harness (`md-harness`)** | Versioned scientific object ledger & 4-zone campaign layout (`ledger/`), transparent `PreToolUse` + bounded GSR `Stop` guards & Workspace Jail (`guards/`), hardware-adaptive GPU planner & bounded-receipt (`<= 3072` bytes) subagent dispatcher (`dispatch/`), fail-closed cross-pillar bridges & 3-Zone conformal router (`bridges/`), unified `O(E)` epistemic verifier & `<50 ms` Micro-Gandalf (`verifier/`), stateless medicinal-chemistry instruments (`instruments/`), tri-host compiler (`host/`), and multi-level `L0 -> L3` Physics-RSI (`rsi/`, `evo/`). |
-| [`molorigin/`](molorigin/README.md) | **Pillar 1: MolOrigin (`0.5.0`)** | 18 biomedical data providers, 10 workflows, native crystal template ranking, `Ki`/`IC50`/cellular assay conflict auditing (`src/molorigin/evidence_engine.py`), and bounded-receipt runner (`runner.py`). |
-| [`molcat/`](molcat/README.md) | **Pillar 2: MolCat (`0.1.0`)** | 59 screening plugins, declarative cascade funnel, content-addressed cache, batched multi-ligand SDF GPU docking (`UniDock` / `GNINA` / `PoseBusters`), conditional shortcut debiasing, L2 conformal routing, and causal `funnel_trace.jsonl` emitter (`src/molcat/screening_engine.py`, `runner.py`). |
-| [`prism/`](prism/README.md) | **Pillar 3: PRISM (`1.2.0`)** | 3D SBDD generation, GROMACS 2026 force-field system building, Blackwell `sm_120`-hardened coupled soft-core RBFE FEP & explicit-solvent MD (`physics_readout.py`, `runner.py`), protein-drift vs. unbinding defense, 2-replica positive control gates, and BAR/TI/MBAR cycle closure. |
+| [`molorigin/`](molorigin/README.md) | [MolOrigin specialist](moldarwin/skills/pillars/molorigin/SKILL.md) | Source discovery, evidence dossiers, assay conflict review, experimental templates, compound sourcing and independent review of physics feedback. |
+| [`molcat/`](molcat/README.md) | [MolCat specialist](moldarwin/skills/pillars/molcat/SKILL.md) | Registration, selectable filtering and prediction modules, docking, diversity selection, module execution evidence and feedback-aware repeat screens. |
+| [`prism/`](prism/README.md) | [PRISM specialist](moldarwin/skills/pillars/prism/SKILL.md) | System preparation, MD, standard or replica-exchange FEP, MM/PBSA, PMF, REST2, diagnostics and molecular generation. Inspect the inventory for native CLI, Python and MCP capabilities. |
 | [`benchmarks/`](benchmarks/README.md) | **Layered Evaluation Suite (Tiers 0–5)** | Decoupled evaluation covering epistemic governance, LIT-PCBA virtual screening, 12-family explicit-solvent MD & 21-window RBFE cycles, zero-wet-lab-leakage PRISM-empowered multi-round Physics-RSI (`6 Train -> 6 Blind`), real agent skill transfer (`n=6` unseen families), and unprompted production decision-trap verification ([`NMI_EXPERIMENTAL_PROTOCOL.md`](benchmarks/NMI_EXPERIMENTAL_PROTOCOL.md)). |
 | [`scripts/`](scripts/) | **Deployment & Orchestration** | Standalone remote deployment ([`deploy_standalone_remote.sh`](scripts/deploy_standalone_remote.sh)), reboot-idempotent 8-GPU PRISM-RSI queue ([`run_prism_rsi_master_queue.sh`](scripts/run_prism_rsi_master_queue.sh)), pillar contract verifier ([`sync_pillar_contracts.py`](scripts/sync_pillar_contracts.py)), and dashboard builder ([`generate_collaborator_dashboard.py`](scripts/generate_collaborator_dashboard.py)). |
 
@@ -23,12 +23,22 @@ For a 30-second collaborator orientation and verification commands, see [`START_
 
 ## Multi-Level Physics-Grounded RSI (`L0 -> L3`)
 
-MolDarwin closes the feedback loop from explicit-solvent molecular physics back into outer-loop agent evolution **without model weight updates** and **without wet-lab label leakage during training**:
+Run `md-harness capabilities --json` on the target installation. The Lead queries the three installed inventories independently. Use `--role prism` to restrict the query. A successful response describes registration. Check each specialist's prerequisites and actual execution evidence separately.
 
-1. **L0 (Epistemic Quarantine & Artifact Ledger)**: Provenance-verified `PRISM -> MolCat` readout ingestion enforcing 2-replica crystal positive-control gates, BAR/TI hysteresis & phase-space overlap checks, hybrid-topology dummy-bridge/net-charge audits, and thermodynamic cycle-closure validation (`md-bridge`, `md-verifier`).
-2. **L1 (Two-Pool Cross-Family Skill Compilation)**: Cross-family `Physics Wiki` (`exploration -> exploitation` promotion at `min_support >= 2` distinct protein families) compiling concise, bounded, untruncated `SKILL.md` operational guardrails (`md-evo physics-rsi`).
-3. **L2 (Pure-PRISM Engine Calibration & 3-Zone Conformal Routing)**: Pairwise RBFE `ddG` engine-reliability calibration with positive-only Bayesian prior shrinkage (`md-router-calibration/1`) and split-conformal 3-Zone (`SKIP_PHYSICS` / `BOUNDARY_MD` / `FULL_FEP`) uncertainty routing.
-4. **L3 (Meta-Harness & Critic Co-Evolution)**: Upstream `RuHarness` `VETO_GATE` counterexample synthesis verified by `<1 ms` Stage-1 `Micro-Gandalf`, `Gandalf` TPR/FPR regression anchors, `Path-Diff` causal attribution, and `Shuffled-Label Placebo` controls.
+Use the [Lead dispatch guide](moldarwin/skills/orchestration/parallel-dispatch-and-arbitration/SKILL.md) and [method selection guide](moldarwin/skills/orchestration/pillar-boundaries/SKILL.md) to choose the next task. The example uses an existing verified campaign, the original MolOrigin bundle and the full parent-to-source mapping, including removed candidates.
+
+```bash
+md-evo physics-rsi --campaign CAMPAIGN --output-dir physics --json
+molcat init-cascade --prism-feedback physics/dmta_feedback.json --output next.json --json
+molorigin review-feedback BUNDLE --prism-feedback physics/dmta_feedback.json --shortlist SHORTLIST.tsv --output queue.json
+```
+
+For multiple campaigns, select the appropriate file from the index in `physics/dmta_feedback.json`. Use a separate run ID to execute a validated new cascade. A review queue leaves the source dossier unchanged.
+
+1. L0 retains individual observations, checks provenance and quality, and separates supportive, adverse and unresolved evidence. A failed control, an inconclusive run or inconsistent repeats cannot earn a positive decision. MM/PBSA, PMF and REST2 currently supply diagnostic evidence.
+2. L1 proposes reusable findings and playbook changes from recurring evidence. Persistence requires an explicit request.
+3. L2 exports tool rewards and checks whether available score pairs support router calibration. Review the calibration before using it with `md-bridge cat-to-prism --route-uncertainty --router-calibration`.
+4. L3 evaluates proposed verifier changes against regression anchors. Review the resulting graph before adoption.
 
 ---
 

@@ -19,6 +19,7 @@ deliverables = ["rdkit>=2025.3,<2027", "gemmi>=0.7,<0.8", "biopython>=1.85,<2", 
 
 [project.scripts]
 molorigin = "molorigin.cli:main"
+molorigin-runner = "molorigin.runner:main"
 molorigin-mcp = "molorigin.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]

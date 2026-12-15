@@ -31,6 +31,7 @@ from molcat.cascade.defaults import (
     build_criterion,
     default_cascade,
 )
+from molcat.cascade.feedback import FEEDBACK_REPORT_SCHEMAS, apply_prism_feedback
 from molcat.cascade.lower import lower_cascade
 from molcat.cascade.models import CascadeConfig
 from molcat.contracts import DOCKING_SCORE_V1
@@ -584,7 +585,7 @@ def _apply_criterion_override(
                 f"criterion {criterion.get('id')!r} has no threshold gate to accept {key_path!r}",
                 code="INTENT_OVERRIDE_NO_GATE",
             )
-        gate_key = key_path[len("gate.") :]
+        gate_key = key_path.removeprefix("gate.").removeprefix("settings.")
         _set_nested(gate.setdefault("settings", {}), gate_key, value)
         return f"gate.{gate_key}"
 
@@ -660,6 +661,56 @@ def _tier_id(spec: CriterionSpec, option: BackendOption) -> str:
             code="INTENT_UNKNOWN_TARGET",
         )
     return tier_id
+
+
+def intent_capabilities(registry: PluginRegistry) -> dict[str, Any]:
+    """List actual catalogue bindings without assuming local engines or assets are ready."""
+    options: dict[str, dict[str, Any]] = {}
+    for spec in CRITERIA_BY_ID.values():
+        for option in spec.options:
+            registered = (
+                option.plugin_ref is not None
+                and option.plugin_ref in registry
+                and (option.gate_plugin is None or option.gate_plugin in registry)
+            )
+            options[option.id] = {
+                "criterion": spec.id,
+                "tier": _tier_id(spec, option),
+                "label": option.label,
+                "enable": option.id if registered else None,
+                "adapter_registered": registered,
+                "plugin_ref": option.plugin_ref,
+                "gate_plugin": option.gate_plugin,
+                "requires": list(option.requires),
+                "requires_assets": list(option.requires_assets),
+                "requires_license_optin": option.requires_license_optin,
+                "default_endpoints": [
+                    endpoint["endpoint_id"] for endpoint in option.defaults.get("endpoints", [])
+                ],
+                "default_gate_endpoint": option.gate_defaults.get("endpoint_id"),
+            }
+    return {
+        "schema": "molcat.capabilities/v1",
+        "counts": {
+            "registered_plugins": len(registry.entries()),
+            "criteria": len(CRITERIA_BY_ID),
+            "catalogue_options": len(options),
+            "registered_options": sum(o["adapter_registered"] for o in options.values()),
+        },
+        "presets": list(INTENT_PRESETS),
+        "options": options,
+        "aliases": dict(_ENABLE_ALIASES),
+        "feedback": {
+            "flag": "--prism-feedback",
+            "schemas": [*FEEDBACK_REPORT_SCHEMAS, "md-dmta-feedback/1"],
+            "positive": "shortlist tie-break among survivors",
+            "negative": "registered parent exclusion at the hard gate",
+        },
+        "scope": (
+            "Registration only. Check local readiness with doctor and validate, "
+            "and execution in the module report."
+        ),
+    }
 
 
 def _enable_criterion(
@@ -1071,114 +1122,8 @@ def build_intent_cascade(
             code="INTENT_EMPTY_CASCADE",
         )
 
-    # Accept either md-bridge-prism-to-cat/1 or md-dmta-feedback/1.
-    prism_feedback_meta: dict[str, Any] | None = None
-    applied_prism_overrides: list[dict[str, Any]] = []
-    if prism_feedback is not None:
-        raw_fb: Mapping[str, Any]
-        if isinstance(prism_feedback, (str, Path)):
-            fb_path = Path(prism_feedback).expanduser()
-            try:
-                raw_fb = json.loads(fb_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise ConfigError(
-                    f"unable to load PRISM feedback JSON from {fb_path}: {exc}",
-                    code="INTENT_PRISM_FEEDBACK_INVALID",
-                ) from exc
-        else:
-            raw_fb = prism_feedback
-        dmta_fb = (
-            raw_fb.get("dmta_feedback")
-            if isinstance(raw_fb.get("dmta_feedback"), Mapping)
-            else raw_fb
-        )
-        veto = (
-            dmta_fb.get("molcat_veto_gates")
-            if isinstance(dmta_fb.get("molcat_veto_gates"), Mapping)
-            else {}
-        )
-        fb_exprs: list[str] = list(veto.get("cascade_overrides") or [])
-        # Also synthesize finalize/gate overrides directly from numeric veto thresholds when present
-        if not fb_exprs:
-            if dmta_fb.get("falsified_count", 0) and int(dmta_fb["falsified_count"]) > 0:
-                fb_exprs.append("finalize.shortlist_select.max_per_scaffold=8")
-            if (
-                veto.get("max_strain_kcal_mol") is not None
-                and float(veto["max_strain_kcal_mol"]) < 8.0
-            ):
-                fb_exprs.append(
-                    f"docking_strain_energy.gate.settings.maximum={float(veto['max_strain_kcal_mol'])}"
-                )
-            if (
-                veto.get("max_pose_rmsd_angstrom") is not None
-                and float(veto["max_pose_rmsd_angstrom"]) < 3.5
-            ):
-                fb_exprs.append(
-                    f"redock_rmsd.gate.settings.maximum={float(veto['max_pose_rmsd_angstrom'])}"
-                )
-            if (
-                veto.get("min_contact_occupancy") is not None
-                and float(veto["min_contact_occupancy"]) > 0.30
-            ):
-                fb_exprs.append(
-                    f"docking_interactions.gate.settings.minimum={float(veto['min_contact_occupancy'])}"
-                )
-
-        for expr in fb_exprs:
-            try:
-                target, key_path, value = parse_override_expression(expr)
-            except ConfigError:
-                continue
-            if target == "finalize" and "." in key_path:
-                step_id, step_key = key_path.split(".", 1)
-                step_obj = next(
-                    (
-                        item
-                        for item in payload.get("finalize", {}).get("steps", [])
-                        if item.get("id") == step_id
-                    ),
-                    None,
-                )
-                if step_obj is not None:
-                    _set_nested(step_obj.setdefault("settings", {}), step_key, value)
-                    applied_prism_overrides.append(
-                        {
-                            "target": f"finalize.{step_id}",
-                            "path": step_key,
-                            "value": value,
-                            "source": "prism_feedback",
-                        }
-                    )
-                continue
-            criterion = _find_criterion(tiers, target)
-            if criterion is not None:
-                try:
-                    resolved = _apply_criterion_override(criterion, key_path, value)
-                    applied_prism_overrides.append(
-                        {
-                            "target": str(criterion.get("id")),
-                            "path": resolved,
-                            "value": value,
-                            "source": "prism_feedback",
-                        }
-                    )
-                except ConfigError:
-                    # Skip criteria whose gate schema differs in 2D-only / custom cascades
-                    pass
-
-        prism_feedback_meta = {
-            "schema": dmta_fb.get("schema"),
-            "falsified_count": int(dmta_fb.get("falsified_count") or 0),
-            "excluded_parent_ids": list(veto.get("excluded_parent_ids") or []),
-            "validated_survivor_ids": list(dmta_fb.get("validated_survivor_ids") or []),
-            "validated_fep_winners": list(dmta_fb.get("validated_fep_winners") or []),
-            "conserved_contact_residues": list(veto.get("conserved_contact_residues") or []),
-            "water_bridge_residues": list(veto.get("water_bridge_residues") or []),
-            "applied_overrides": applied_prism_overrides,
-        }
-
-    # Explicit --set overrides (applied after PRISM feedback so explicit caller intent wins)
-    applied_overrides: list[dict[str, Any]] = list(applied_prism_overrides)
+    # Resolve caller choices first so feedback cannot overwrite them.
+    applied_overrides: list[dict[str, Any]] = []
     for expr in overrides:
         target, key_path, value = parse_override_expression(expr)
         if target == "finalize":
@@ -1189,6 +1134,7 @@ def build_intent_cascade(
                 )
             elif "." in key_path:
                 step_id, step_key = key_path.split(".", 1)
+                step_key = step_key.removeprefix("settings.")
                 step_obj = next(
                     (
                         item
@@ -1271,6 +1217,13 @@ def build_intent_cascade(
         status = _report_optional_backend_status(opt_id, active_ids, active_registry)
         if status is not None:
             unavailable_optional.append(status)
+
+    prism_feedback_meta = None
+    if prism_feedback is not None:
+        prism_feedback_meta = apply_prism_feedback(
+            prism_feedback, tiers, payload["finalize"], applied_overrides
+        )
+        applied_overrides.extend(prism_feedback_meta["applied_overrides"])
 
     payload["tiers"] = tiers
     payload["name"] = (

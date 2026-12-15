@@ -96,6 +96,16 @@ class MdHandoffGateConfig(StrictFrozenModel):
 
     #: Refuse a pose that does not name the receptor it was scored against.
     require_receptor_for_pose: bool = True
+    retired_protonation_state_ids: tuple[str, ...] = ()
+
+    @field_validator("retired_protonation_state_ids", mode="before")
+    @classmethod
+    def _retired_states(cls, value: object) -> tuple[str, ...]:
+        if not isinstance(value, (list, tuple)) or any(
+            not isinstance(item, str) or not item.strip() for item in value
+        ):
+            raise ValueError("retired_protonation_state_ids requires non-empty state IDs")
+        return tuple(sorted(set(value)))
 
     @field_validator("allowed_sources", "allowed_hydrogens", mode="before")
     @classmethod
@@ -141,6 +151,7 @@ class MdHandoffGateConfig(StrictFrozenModel):
                 "allowed_sources": sorted(self.allowed_sources),
                 "allowed_hydrogens": sorted(self.allowed_hydrogens),
                 "require_receptor_for_pose": self.require_receptor_for_pose,
+                "retired_protonation_state_ids": self.retired_protonation_state_ids,
                 "semantics": "fitness-to-simulate-not-fitness-to-bind",
             }
         )
@@ -170,6 +181,11 @@ def _verdict(row: dict[str, Any], config: MdHandoffGateConfig) -> tuple[str, str
         return (
             f"MD_HANDOFF_STATUS_{status or 'MISSING'}",
             f"the producer could not supply a usable structure (status {status!r})",
+        )
+    if row.get("protonation_state_id") in config.retired_protonation_state_ids:
+        return (
+            "MD_HANDOFF_RETIRED_PROTONATION_STATE",
+            "the declared protonation state was retired by prior feedback",
         )
     source = str(row.get("coordinate_source") or "")
     if source not in config.allowed_sources:
@@ -217,6 +233,7 @@ def _detail(row: dict[str, Any], message: str) -> str:
             "message": message,
             "coordinate_source": row.get("coordinate_source"),
             "hydrogens": row.get("hydrogens"),
+            "protonation_state_id": row.get("protonation_state_id"),
             "hydrogen_count": row.get("hydrogen_count"),
             "heavy_atom_count": row.get("heavy_atom_count"),
             "formal_charge": row.get("formal_charge"),

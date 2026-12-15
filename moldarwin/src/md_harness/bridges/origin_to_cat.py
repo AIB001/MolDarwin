@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from md_harness.ledger.models import canonical_json_bytes
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
 from md_harness.verifier.critic import assay_context, publication_id
 
@@ -36,6 +37,8 @@ _UNRESOLVED_IDENTITY_MARKERS = frozenset(
         "unmatched",
         "unassigned",
         "conflict",
+        "identity_conflict",
+        "structure_unavailable",
         "error",
         "rdkit_error",
     }
@@ -90,6 +93,9 @@ def _is_finite_number(val: Any) -> bool:
 
 
 def _extract_potency_nm(row: Mapping[str, Any]) -> float | None:
+    # Preserve censored observations in the ledger without treating bounds as exact values.
+    if str(row.get("relation") or row.get("standard_relation") or "=").strip() != "=":
+        return None
     # Direct nM keys.
     for key in _NM_FIELDS:
         val = row.get(key)
@@ -140,6 +146,18 @@ def _flatten_potency_records(records: Sequence[Mapping[str, Any]]) -> list[dict[
                     merged = dict(item)
                     if _extract_compound_group_key(merged) is None and parent_key is not None:
                         merged["compound_id"] = parent_key
+                    accessions = row.get("target_accessions")
+                    if isinstance(accessions, list) and accessions:
+                        merged.setdefault("target_accessions", accessions)
+                        if not any(merged.get(k) for k in ("target_id", "target", "accession")):
+                            merged["target_id"] = accessions[0] if len(accessions) == 1 else "unspecified"
+                    # The reviewed schema cites the individual readout in a nested reference.
+                    # A compound-level PMID list can describe other readouts entirely.
+                    ref = merged.get("reference")
+                    if isinstance(ref, Mapping) and ref.get("source") == "europepmc":
+                        rid = str(ref.get("record_id") or "").strip()
+                        if rid and not publication_id(merged):
+                            merged["pmid" if rid.isdigit() else "publication_id"] = rid
                     merged.setdefault("_row_index", f"{idx}.{sub_idx}")
                     flattened.append(merged)
         if not nested_found:
@@ -363,7 +381,7 @@ def _verify_bundle_manifest(bundle_dir: Path) -> tuple[dict[str, Any], list[dict
 
 
 def _extract_smiles(row: Mapping[str, Any]) -> str:
-    for key in ("rdkit_smiles", "canonical_smiles", "smiles", "source_smiles"):
+    for key in ("smiles_rdkit", "rdkit_smiles", "canonical_smiles", "smiles", "smiles_source", "source_smiles"):
         val = row.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -402,13 +420,36 @@ def _resolve_sdf_candidates(
 def _collect_bundle_evidence_rows(
     root: Path,
     raw_compounds: Sequence[Mapping[str, Any]],
+    reviewed_candidates: Sequence[Mapping[str, Any]],
 ) -> list[Mapping[str, Any]]:
-    evidence_rows: list[Mapping[str, Any]] = list(raw_compounds)
+    # Native bundles separate structure identity (compounds/index.json) from
+    # the curated measurements (evidence/reviewed.json). Join by ID, never by
+    # display label. Do not count the index's summary PMID as another readout.
+    reviews = {
+        key: row
+        for row in reviewed_candidates
+        if (key := row.get("candidate_id") or row.get("parent_id") or row.get("compound_id"))
+    }
+    evidence_rows: list[Mapping[str, Any]] = []
+    for row in raw_compounds:
+        review = reviews.get(row.get("candidate_id") or row.get("parent_id") or row.get("compound_id"))
+        if review and review.get("measurements"):
+            combined = dict(row)
+            combined["measurements"] = list(review["measurements"])
+            if review.get("target_accessions"):
+                combined["target_accessions"] = review["target_accessions"]
+            for item in row.get("measurements") or []:
+                if item not in combined["measurements"]:
+                    combined["measurements"].append(item)
+            evidence_rows.append(combined)
+        else:
+            evidence_rows.append(row)
     for rel in (
         "evidence/activities.json",
         "evidence/measurements.json",
         "evidence/potency.json",
         "dossier.json",
+        "evidence/collection/dossier.json",
     ):
         path = root / rel
         if not path.is_file():
@@ -482,6 +523,19 @@ def _extract_literature_measurements_from_row(
     return extracted
 
 
+_READOUT_FIELDS = (
+    "assay", "context", "comparison_group", "reference", "relation", "error", "target_accessions",
+)
+
+
+def _measurement_provenance(row: Mapping[str, Any]) -> bytes:
+    """Keep distinct readouts at the same value while making replay idempotent."""
+    data = {key: row[key] for key in _READOUT_FIELDS if row.get(key) is not None}
+    if row.get("assay_id") is not None:
+        data["assay_id"] = str(row["assay_id"])
+    return canonical_json_bytes(data)
+
+
 def _commit_origin_to_cat_to_ledger(
     ledger_dir: str | Path,
     *,
@@ -492,13 +546,20 @@ def _commit_origin_to_cat_to_ledger(
     unresolved_compounds: Sequence[Mapping[str, Any]],
     retired_structures: Sequence[Mapping[str, Any]],
     evidence_rows: Sequence[Mapping[str, Any]],
+    conflicts: Sequence[Mapping[str, Any]],
     library_tsv_info: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     ledger = WorkspaceLedger(resolve_ledger_dir(ledger_dir=ledger_dir))
     ledger.init()
 
     attached_artifacts: list[Any] = []
-    for rel_name in ("dossier.json", "manifest.json"):
+    for rel_name in (
+        "dossier.json",
+        "manifest.json",
+        "compounds/index.json",
+        "evidence/reviewed.json",
+        "evidence/collection/dossier.json",
+    ):
         candidate_file = bundle_root / rel_name
         if candidate_file.is_file():
             art = attach_artifact_idempotent(
@@ -536,6 +597,7 @@ def _commit_origin_to_cat_to_ledger(
             candidates_existing += 1
         elif c_status == "conflict":
             candidate_conflicts.append(pid)
+            continue
 
         if comp.get("sdf_path"):
             sdf_p = Path(str(comp["sdf_path"]))
@@ -568,17 +630,18 @@ def _commit_origin_to_cat_to_ledger(
             if isinstance(val, str) and val.strip():
                 unresolved_keys.add(val.strip())
 
-    default_target = str(targets[0]) if targets else "unspecified"
+    default_target = str(targets[0]) if len(targets) == 1 else "unspecified"
     existing_lit = {
         (
             m.parent_id,
             m.endpoint,
             m.source,
             m.metadata.get("unit"),
-            round(float(m.value), 9) if _is_finite_number(m.value) else str(m.value),
+            m.value if _is_finite_number(m.value) else str(m.value),
             str(m.premise_scope.get("target_id", "")),
             str(m.premise_scope.get("assay_type", "")),
             str(m.premise_scope.get("structure_id", "")),
+            _measurement_provenance(m.metadata),
         )
         for m in ledger.list_measurements(evidence_class="literature", view="all")
     }
@@ -587,7 +650,7 @@ def _commit_origin_to_cat_to_ledger(
     flat_rows = _flatten_potency_records(evidence_rows)
     for row in flat_rows:
         raw_key = _extract_compound_group_key(row)
-        if raw_key is None or raw_key in unresolved_keys:
+        if raw_key is None or raw_key in unresolved_keys or raw_key in candidate_conflicts:
             continue
         parent_id = compound_lookup.get(raw_key)
         if parent_id is None:
@@ -624,7 +687,10 @@ def _commit_origin_to_cat_to_ledger(
             "assay_type": assay_type or "unspecified",
             "structure_id": structure_id or "unspecified",
         }
+        ref = row.get("reference")
         source_tag = f"molorigin:{pub_id}" if pub_id else "molorigin:bundle"
+        if not pub_id and isinstance(ref, Mapping) and ref.get("source") and ref.get("record_id"):
+            source_tag = f"molorigin:{ref['source']}:{ref['record_id']}"
 
         for ep_name, ep_val, ep_unit in extracted_items:
             dedup_sig = (
@@ -632,16 +698,20 @@ def _commit_origin_to_cat_to_ledger(
                 ep_name,
                 source_tag,
                 ep_unit,
-                round(float(ep_val), 9),
+                ep_val,
                 premise_scope["target_id"],
                 premise_scope["assay_type"],
                 premise_scope["structure_id"],
+                _measurement_provenance(row),
             )
             if dedup_sig in existing_lit:
                 continue
             existing_lit.add(dedup_sig)
 
             meta: dict[str, Any] = {"bundle_dir": str(bundle_root)}
+            for key in _READOUT_FIELDS:
+                if row.get(key) is not None:
+                    meta[key] = row[key]
             if pub_id:
                 meta["publication_id"] = pub_id
             if ep_unit:
@@ -659,6 +729,20 @@ def _commit_origin_to_cat_to_ledger(
                 premise_scope=premise_scope,
             )
             recorded_measurement_ids.append(meas.record_id)
+
+    recorded_conflicts = 0
+    if conflicts:
+        existing_conflicts = {
+            canonical_json_bytes(event.payload)
+            for event in ledger.list_events(kind="literature_conflict")
+        }
+        for conflict in conflicts:
+            payload = {"bundle_dir": str(bundle_root), **conflict}
+            signature = canonical_json_bytes(payload)
+            if signature not in existing_conflicts:
+                ledger.append_event("literature_conflict", payload)
+                existing_conflicts.add(signature)
+                recorded_conflicts += 1
 
     already_retired = {
         (r.premise_key, str(r.premise_value)) for r in ledger.list_retirements()
@@ -692,6 +776,7 @@ def _commit_origin_to_cat_to_ledger(
         "candidates_existing": candidates_existing,
         "candidate_conflicts": candidate_conflicts,
         "literature_measurements_recorded": len(recorded_measurement_ids),
+        "literature_conflicts_recorded": recorded_conflicts,
         "measurement_ids": recorded_measurement_ids,
         "retired_premise_count": len(retired_premise_results),
         "retired_premises": retired_premise_results,
@@ -1034,6 +1119,8 @@ def build_origin_to_cat_manifest(
     reviewed_path = root / "evidence" / "reviewed.json"
 
     raw_compounds: list[Mapping[str, Any]] = []
+    reviewed_candidates: list[Mapping[str, Any]] = []
+    reviewed_conflicts: list[Mapping[str, Any]] = []
     sdf_index_by_id: dict[str, list[Mapping[str, Any]]] = {}
 
     if compounds_index_path.is_file():
@@ -1058,16 +1145,20 @@ def build_origin_to_cat_manifest(
                     "message": f"Invalid compounds/index.json: {exc}",
                 }
             )
-    elif reviewed_path.is_file():
+    if reviewed_path.is_file():
         try:
             reviewed_data = _read_json(reviewed_path)
-            if isinstance(reviewed_data, Mapping):
-                raw_compounds = [
-                    row
-                    for row in (reviewed_data.get("candidates") or [])
-                    if isinstance(row, Mapping)
-                ]
-        except (OSError, json.JSONDecodeError) as exc:
+            if not isinstance(reviewed_data, Mapping):
+                raise ValueError("Expected an object")
+            reviewed_candidates = reviewed_data.get("candidates", [])
+            reviewed_conflicts = reviewed_data.get("conflicts", [])
+            for rows in (reviewed_candidates, reviewed_conflicts):
+                if not isinstance(rows, list) or not all(isinstance(row, Mapping) for row in rows):
+                    raise ValueError("Expected an array of objects")
+            if not compounds_index_path.is_file():
+                raw_compounds = reviewed_candidates
+        except (OSError, ValueError) as exc:
+            reviewed_candidates, reviewed_conflicts = [], []
             errors.append(
                 {
                     "code": "INVALID_REVIEWED_JSON",
@@ -1076,18 +1167,24 @@ def build_origin_to_cat_manifest(
             )
 
     for idx, row in enumerate(raw_compounds):
-        candidate_id = str(row.get("candidate_id") or row.get("parent_id") or f"cand_{idx:04d}")
+        candidate_id = str(
+            row.get("candidate_id") or row.get("parent_id") or row.get("compound_id") or f"cand_{idx:04d}"
+        )
         label = str(row.get("label") or candidate_id)
         identity_status = str(row.get("identity_status") or "").strip().lower()
         smiles = _extract_smiles(row)
         inchikey = str(row.get("inchikey") or row.get("InChIKey") or "").strip() or None
 
-        if identity_status in _UNRESOLVED_IDENTITY_MARKERS or not smiles:
-            reason = (
-                f"identity_status={identity_status}"
-                if identity_status in _UNRESOLVED_IDENTITY_MARKERS
-                else "missing_smiles_structure"
-            )
+        chemical_status = str(row.get("chemical_status") or "").strip().lower()
+        reason = None
+        if chemical_status in _UNRESOLVED_IDENTITY_MARKERS or chemical_status == "no_verified_structure":
+            # MolOrigin may already have populated SMILES before a failed identity check.
+            reason = f"chemical_status={chemical_status}"
+        elif identity_status in _UNRESOLVED_IDENTITY_MARKERS:
+            reason = f"identity_status={identity_status}"
+        elif not smiles:
+            reason = "missing_smiles_structure"
+        if reason:
             unresolved_compounds.append(
                 {
                     "candidate_id": candidate_id,
@@ -1149,12 +1246,40 @@ def build_origin_to_cat_manifest(
         )
 
     # 3. VeriHarness Literature Consensus Challenger.
-    evidence_rows = _collect_bundle_evidence_rows(root, raw_compounds)
+    evidence_rows = _collect_bundle_evidence_rows(root, raw_compounds, reviewed_candidates)
     consensus_report = challenge_literature_consensus(
         evidence_rows,
         spread_fold_threshold=spread_fold_threshold,
     )
     conflict_counterexamples = consensus_report["conflict_counterexamples"]
+    # Keep MolOrigin's adjudication and the original comparison group even if
+    # the caller selects a different threshold for the independent check.
+    by_candidate = {
+        finding["compound_id"]: finding
+        for finding in conflict_counterexamples
+        if finding["code"] == "POTENCY_SPREAD_CONFLICT"
+    }
+    for conflict in reviewed_conflicts:
+        cid = str(conflict.get("candidate_id") or conflict.get("compound_id") or "").strip()
+        if not cid:
+            continue
+        if cid not in by_candidate:
+            finding = {
+                "kind": "ARBITER_LITERATURE_CONFLICT",
+                "code": "MOLORIGIN_REVIEW_CONFLICT",
+                "severity": "warning",
+                "compound_id": cid,
+                "message": "MolOrigin review flagged conflicting measurements.",
+            }
+            conflict_counterexamples.append(finding)
+            by_candidate[cid] = finding
+        by_candidate[cid].setdefault("reviewed_conflicts", []).append(conflict)
+    if reviewed_conflicts:
+        consensus_report.update(
+            ok=not conflict_counterexamples,
+            conflict_count=len(conflict_counterexamples),
+            conflict_codes=sorted({ce["code"] for ce in conflict_counterexamples}),
+        )
     for ce in conflict_counterexamples:
         warnings.append(f"literature_conflict:{ce['code'].lower()}:{ce['compound_id']}")
 
@@ -1178,8 +1303,18 @@ def build_origin_to_cat_manifest(
             }
         )
 
+    elif not compounds and (library_tsv_out is not None or raw_compounds or reviewed_candidates):
+        errors.append(
+            {
+                "code": "NO_RESOLVED_COMPOUNDS",
+                "message": "No resolved compounds are available for the MolCat library.",
+            }
+        )
+
+    strict_block = strict and (bool(unresolved_structures) or bool(unresolved_compounds))
+    ok = not errors and not strict_block
     library_tsv_info: dict[str, Any] | None = None
-    if library_tsv_out is not None and compounds:
+    if ok and library_tsv_out is not None and compounds:
         tsv_path = Path(library_tsv_out).expanduser().resolve()
         tsv_path.parent.mkdir(parents=True, exist_ok=True)
         with tsv_path.open("w", encoding="utf-8", newline="") as handle:
@@ -1204,7 +1339,7 @@ def build_origin_to_cat_manifest(
 
     targets_list = [str(t) for t in (run_meta.get("targets") or [])]
     ledger_commit: dict[str, Any] | None = None
-    if ledger_dir is not None:
+    if ok and ledger_dir is not None:
         ledger_commit = _commit_origin_to_cat_to_ledger(
             ledger_dir,
             bundle_root=root,
@@ -1214,11 +1349,10 @@ def build_origin_to_cat_manifest(
             unresolved_compounds=unresolved_compounds,
             retired_structures=retired_structures,
             evidence_rows=evidence_rows,
+            conflicts=conflict_counterexamples,
             library_tsv_info=library_tsv_info,
         )
 
-    strict_block = strict and (len(unresolved_structures) > 0 or len(unresolved_compounds) > 0)
-    ok = len(errors) == 0 and not strict_block
     return {
         "schema": BRIDGE_SCHEMA,
         "ok": ok,

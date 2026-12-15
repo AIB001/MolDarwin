@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator
 from rdkit import rdBase
 
 from molcat.chemistry.datasets import (
@@ -33,6 +33,16 @@ class HardGatePluginConfig(StrictFrozenModel):
 
     policy: HardGatePolicy = Field(default_factory=HardGatePolicy)
     batch_size: int = Field(default=65_536, ge=1, le=1_000_000)
+    excluded_parent_ids: tuple[str, ...] = ()
+
+    @field_validator("excluded_parent_ids", mode="before")
+    @classmethod
+    def _parent_ids(cls, value: object) -> tuple[str, ...]:
+        if not isinstance(value, (list, tuple)) or any(
+            not isinstance(item, str) or not item.strip() for item in value
+        ):
+            raise ValueError("excluded_parent_ids requires a list of non-empty parent IDs")
+        return tuple(sorted(set(value)))
 
 
 class RDKitHardGatePlugin:
@@ -115,6 +125,7 @@ class RDKitHardGatePlugin:
             ) from error
         stage_input = require_single_input(request.inputs, contract_id=PARENT_V1.id)
         evaluator = HardGateEvaluator(config.policy)
+        unmatched = set(config.excluded_parent_ids)
         context.staging_root.mkdir(parents=True, exist_ok=True)
         database_path = context.staging_root / ".rdkit-hard-gate-index.sqlite3"
         if database_path.exists():
@@ -158,6 +169,21 @@ class RDKitHardGatePlugin:
                                 code="HARD_GATE_DUPLICATE_PARENT_ID",
                                 context={"parent_id": parent_id},
                             ) from error
+                        # Use registered identities only. A source row label does not
+                        # establish that two records represent the same parent.
+                        if parent_id in unmatched:
+                            unmatched.remove(parent_id)
+                            reject_count += 1
+                            self._decision(
+                                connection,
+                                parent_id=parent_id,
+                                stage_id=request.stage_id,
+                                outcome="REJECT",
+                                reason_code="EXCLUDED_PARENT_ID",
+                                rule_id="excluded_parent_ids",
+                                detail="registered parent is on the explicit exclusion list",
+                            )
+                            continue
                         evaluation = evaluator.evaluate(
                             parent_smiles if isinstance(parent_smiles, str) else ""
                         )
@@ -280,6 +306,10 @@ class RDKitHardGatePlugin:
                     "warning_count": warning_count,
                     "hard_gate_policy_id": policy_id,
                     "policy": policy_json,
+                    "parent_exclusions": {
+                        "matched": len(config.excluded_parent_ids) - len(unmatched),
+                        "unmatched_parent_ids": [*sorted(unmatched)],
+                    },
                     "rdkit_version": rdBase.rdkitVersion,
                 },
             )

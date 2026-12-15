@@ -1910,6 +1910,19 @@ def test_scientific_tool_ontology_dag_and_ucb_recommendation() -> None:
     assert {"curate-2d", "md-chem", "gen-3d-h", "source-sdf"} <= rec_ids_2d
     assert "fep-alchemical" not in rec_ids_2d
     assert "gpu-dock" not in rec_ids_2d
+    methods = {"mmpbsa", "pmf", "rest2"}
+    assert methods.isdisjoint(rec_ids_2d)
+    specialized = recommend_scientific_tools(
+        ["parameterized_topology_3d"],
+        history=[
+            {"tool": f"prism-runner {method} --execute-driver", "reward": 0.5}
+            for method in methods
+        ],
+    )
+    matched = {r["tool_id"]: r for r in specialized if r["tool_id"] in methods}
+    assert set(matched) == methods
+    assert all(r["trials"] == 1 and r["pillar"] == "prism" for r in matched.values())
+    assert all("relative_binding_free_energy" not in r["outputs_produced"] for r in matched.values())
 
     # UCB exploration-exploitation verification:
     # History has 5 mediocre trials of curate-2d (reward=0.2) and 5 high-reward trials of md-chem (reward=0.95),

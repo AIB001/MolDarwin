@@ -93,15 +93,16 @@ class ProfileSpec:
 
 
 def find_repo_root(repo_root: Path | str | None = None) -> Path:
-    """Locate the moldarwin root directory containing profiles/ and skills/."""
+    """Locate profile resources in an override, an installed wheel or a source checkout."""
     candidates: list[Path] = []
     if repo_root is not None:
         candidates.append(Path(repo_root).expanduser().resolve())
     env_root = os.environ.get("MOLDARWIN_ROOT")
     if env_root:
         candidates.append(Path(env_root).expanduser().resolve())
-    # moldarwin/src/md_harness/host/profiles.py -> parents[3] == moldarwin/
-    candidates.append(Path(__file__).resolve().parents[3])
+    package_root = Path(__file__).resolve().parents[1]
+    candidates.append(package_root)
+    candidates.append(package_root.parent.parent)
     candidates.append(Path.cwd().resolve())
 
     for root in candidates:

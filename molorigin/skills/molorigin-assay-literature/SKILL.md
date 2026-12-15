@@ -31,6 +31,12 @@ For each measurement record chemical identity or unresolved local label, target/
 
 Separate a reported observation, the authors' mechanistic interpretation and the agent's inference. A rescue experiment, direct-binding result and phenotype support different conclusions. Docking or AF3 predictions remain computational evidence. Do not infer inhibition versus agonism merely from a potency value.
 
+## Recheck a physics signal
+
+Use `molorigin review-feedback BUNDLE --prism-feedback REPORT --shortlist SHORTLIST.tsv --output QUEUE.json` for a local evidence review. Supply a single campaign's PRISM or Physics RSI feedback. The shortlist connects registered parent IDs to original source IDs. Omit it only when the reviewed candidate IDs match exactly.
+
+Follow each queued action. Recheck unresolved and excluded papers for a positive signal, and revisit the original supporting publications for a negative signal. Keep conflicting or ambiguous cases open. Check each paper's recorded reason for exclusion before interpreting its relevance. Keep simulation values separate from the reported measurements.
+
 ## Deliver
 
 When the host needs knowledge for a next choice, synthesize what the evidence

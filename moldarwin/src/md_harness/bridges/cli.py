@@ -138,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p2c = sub.add_parser(
         "prism-to-cat",
-        help="Validate PRISM molecules_h/ generation outputs and/or normalize MD/FEP summaries",
+        help="Validate PRISM molecules_h/ generation outputs and/or normalize method summaries",
     )
     p2c.add_argument(
         "--run-dir",
@@ -152,7 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         type=Path,
-        help="PRISM MD/FEP summary JSON path (repeatable)",
+        help="PRISM method summary JSON path (repeatable)",
     )
     p2c.add_argument("--model", action="append", default=[], help="Filter generation models")
     p2c.add_argument("--only-pass", action="store_true", help="Accept only audit_status=PASS")
@@ -226,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         type=Path,
-        help="PRISM MD/FEP summary JSON path (repeatable)",
+        help="PRISM method summary JSON path (repeatable)",
     )
     camp.add_argument(
         "--prism-run-dir",

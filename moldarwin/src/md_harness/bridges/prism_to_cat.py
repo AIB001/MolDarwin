@@ -10,6 +10,20 @@ from typing import Any
 
 from md_harness.ledger.models import MeasurementRecord
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+from md_harness.physics_feedback import (
+    FEP_HYSTERESIS_LIMIT_KCAL_MOL,
+    KINETIC_TRAP_CONTACT_OCCUPANCY,
+    KINETIC_TRAP_RMSD_ANGSTROM,
+    MIN_PHASE_SPACE_OVERLAP,
+    POSE_UNBINDING_RMSD_ANGSTROM,
+    PRISM_METRIC_MAP,
+    UNFAVORABLE_FEP_DDG_KCAL_MOL,
+    UNFAVORABLE_FEP_DG_KCAL_MOL,
+    candidate_feedback,
+    evidence_item,
+    feedback_fields,
+    topology_rejections,
+)
 from md_harness.verifier._pillar_cards import REPORT_SCHEMAS
 from md_harness.verifier.critic import resolve_disagreement
 
@@ -28,14 +42,6 @@ BRIDGE_SCHEMA = "md-bridge-prism-to-cat/1"
 DMTA_FEEDBACK_SCHEMA = "md-dmta-feedback/1"
 EVIDENCE_CLASS_MEASURED = "measured_here"
 EVIDENCE_CLASS_PREDICTED = "predicted_model"
-FEP_HYSTERESIS_LIMIT_KCAL_MOL = 1.5
-MIN_PHASE_SPACE_OVERLAP = 0.03
-KINETIC_TRAP_RMSD_ANGSTROM = 0.8
-KINETIC_TRAP_CONTACT_OCCUPANCY = 0.30
-POSE_UNBINDING_RMSD_ANGSTROM = 3.5
-UNFAVORABLE_FEP_DDG_KCAL_MOL = 1.5
-UNFAVORABLE_FEP_DG_KCAL_MOL = 0.0
-
 DEFAULT_MAX_STRAIN_KCAL_MOL = 8.0
 TIGHTENED_MAX_STRAIN_KCAL_MOL = 4.5
 DEFAULT_MAX_POSE_RMSD_ANGSTROM = 3.5
@@ -44,34 +50,28 @@ DEFAULT_MIN_CONTACT_OCCUPANCY = 0.30
 TIGHTENED_MIN_CONTACT_OCCUPANCY = 0.50
 
 _PLACEHOLDER_PREMISE_VALUES = frozenset(
-    {"", "unspecified_explicit_h", "unspecified", "default", "unknown", "none"}
+    {
+        "",
+        "unspecified_explicit_h",
+        "inherited_from_standardizer",
+        "prism_molecules_h",
+        "unspecified",
+        "default",
+        "unknown",
+        "none",
+    }
 )
 
 # Known PRISM MD/FEP/MM-PBSA metric keys mapped to standardized endpoint names and optional error keys.
-_PRISM_METRIC_MAP: dict[str, tuple[str, tuple[str, ...], str | None]] = {
-    "ddg_kcal_mol": ("fep_ddg_kcal_mol", ("ddg_err_kcal_mol", "ddg_err", "ddg_std", "ddg_sem", "uncertainty", "err", "std"), "kcal/mol"),
-    "ddg": ("fep_ddg_kcal_mol", ("ddg_err", "ddg_std", "ddg_sem", "uncertainty", "err", "std"), "kcal/mol"),
-    "delta_delta_g": ("fep_ddg_kcal_mol", ("delta_delta_g_err", "uncertainty", "err", "std"), "kcal/mol"),
-    "dg_kcal_mol": ("fep_dg_kcal_mol", ("dg_err_kcal_mol", "dg_err", "dg_std", "uncertainty", "err"), "kcal/mol"),
-    "dg": ("fep_dg_kcal_mol", ("dg_err", "dg_std", "uncertainty", "err"), "kcal/mol"),
-    "dg_complex_kcal_mol": ("fep_dg_complex_kcal_mol", ("dg_complex_err",), "kcal/mol"),
-    "dg_solvent_kcal_mol": ("fep_dg_solvent_kcal_mol", ("dg_solvent_err",), "kcal/mol"),
-    "hysteresis_kcal_mol": ("fep_hysteresis_kcal_mol", (), "kcal/mol"),
-    "mmpbsa_kcal_mol": ("mmpbsa_kcal_mol", ("mmpbsa_err", "mmpbsa_std", "uncertainty"), "kcal/mol"),
-    "mmgbsa_kcal_mol": ("mmgbsa_kcal_mol", ("mmgbsa_err", "mmgbsa_std", "uncertainty"), "kcal/mol"),
-    "ligand_rmsd_angstrom": ("md_ligand_rmsd_angstrom", ("ligand_rmsd_std", "rmsd_std"), "angstrom"),
-    "rmsd_angstrom": ("md_ligand_rmsd_angstrom", ("rmsd_std",), "angstrom"),
-    "ligand_rmsd_nm": ("md_ligand_rmsd_nm", ("ligand_rmsd_nm_std", "rmsd_nm_std"), "nm"),
-    "rmsd_nm": ("md_ligand_rmsd_nm", ("rmsd_nm_std",), "nm"),
-    "protein_rmsd_angstrom": ("md_protein_rmsd_angstrom", ("protein_rmsd_std",), "angstrom"),
-    "contact_occupancy": ("md_contact_occupancy", ("contact_occupancy_std",), "fraction"),
-    "hbond_occupancy": ("md_hbond_occupancy", ("hbond_occupancy_std",), "fraction"),
-    "min_distance_angstrom": ("md_min_distance_angstrom", (), "angstrom"),
-    "simulation_ns": ("md_simulation_ns", (), "ns"),
-}
+_QUALITY_FIELDS = (
+    "method", "result_type", "quality_passed", "diagnostic_only", "control_gate_passed",
+    "topology_l0_passed", "convergence_unreported", "converged", "status",
+    "binding_stability_class", "l0_plus_passed", "topology_l0_audit", "physics_l0_plus_audit",
+)
 
 _NON_ENDPOINT_META_KEYS = frozenset(
     {
+        *_QUALITY_FIELDS,
         "parent_id",
         "candidate_id",
         "ligand_id",
@@ -89,12 +89,9 @@ _NON_ENDPOINT_META_KEYS = frozenset(
         "err",
         "std",
         "sem",
-        "method",
         "engine",
         "backend",
         "estimator",
-        "status",
-        "converged",
         "notes",
         "metadata",
         "metrics",
@@ -403,7 +400,7 @@ def _is_finite_number(val: Any) -> bool:
 
 def _coerce_falsey_flag(val: Any) -> bool:
     """Return True only when ``val`` explicitly signals a non-converged/failed state."""
-    if val is False:
+    if val is False or val == 0:
         return True
     if isinstance(val, str):
         return val.strip().lower() in {"false", "0", "no", "failed", "diverged", "not_converged"}
@@ -431,41 +428,133 @@ def _to_float(val: Any) -> float | None:
     return numeric if math.isfinite(numeric) else None
 
 
-def _evaluate_convergence_gate(row: Mapping[str, Any]) -> dict[str, Any]:
+def _is_method_diagnostic(source: Mapping[str, Any]) -> bool:
+    """Recognize method labels and raw metric aliases even in older summaries."""
+    for key in ("method", "result_type"):
+        label = "".join(c for c in str(source.get(key, "")).lower() if c.isalnum())
+        if label.removeprefix("prism") in {"pmf", "rest2", "mmpbsa", "mmgbsa"}:
+            return True
+    for key in (*source, source.get("endpoint", "")):
+        metric = str(key).lower().removeprefix("prism_")
+        if metric == "delta_g_bind_kcal_mol" or metric.partition("_")[0] in {"pmf", "rest2", "mmpbsa", "mmgbsa"}:
+            return True
+    return False
+
+
+def _evaluate_convergence_gate(
+    row: Mapping[str, Any], inherited: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     """VeriHarness thermodynamic convergence + kinetic-trap gate for one summary row."""
-    source: dict[str, Any] = dict(row)
-    if isinstance(row.get("metadata"), Mapping):
-        merged = dict(row["metadata"])
-        merged.update(source)
-        source = merged
+    sources = [
+        s for s in (inherited, row.get("metadata"), row.get("prism_measured"), row.get("metrics"), row)
+        if isinstance(s, Mapping)
+    ]
+    source = {key: value for s in sources for key, value in s.items()}
+    if "endpoint" in row and "value" in row:
+        source[str(row["endpoint"])] = row["value"]
 
     warnings: list[str] = []
     downgrade = False
+    if any(
+        _is_method_diagnostic(s)
+        or s.get("diagnostic_only") is True
+        or s.get("evidence_class") == EVIDENCE_CLASS_PREDICTED
+        for s in sources
+    ):
+        warnings.append("method_diagnostic_only")
+        downgrade = True
+    for s in sources:
+        gate = s.get("control_gate")
+        if gate is False or (isinstance(gate, Mapping) and any(
+            gate.get(k) is False for k in ("ok", "passed", "passed_gate")
+        )):
+            warnings.append("control_gate_passed=false")
+            downgrade = True
+            break
+    network = source.get("fep_network")
+    if isinstance(network, Mapping) and network.get("network_converged") is False and any(
+        k.startswith("fep_") or k in ("ddg", "dg", "ddg_kcal_mol", "dg_kcal_mol", "delta_delta_g")
+        for k in source if k != "fep_network"
+    ):
+        warnings.append("network_converged=false")
+        downgrade = True
+    for metric, (endpoint, errors, _) in PRISM_METRIC_MAP.items():
+        if metric not in source or endpoint not in ("fep_ddg_kcal_mol", "fep_dg_kcal_mol"):
+            continue
+        error = next((source[k] for k in errors if source.get(k) is not None), None)
+        if error is not None and (not _is_finite_number(error) or error < 0):
+            warnings.append("invalid_energy_uncertainty")
+            downgrade = True
+    for key in ("quality_passed", "control_gate_passed", "topology_l0_passed", "l0_plus_passed"):
+        if any(_coerce_falsey_flag(s.get(key)) for s in sources):
+            warnings.append(f"{key}=false")
+            downgrade = True
+    if any(s.get("convergence_unreported") is True for s in sources):
+        warnings.append("convergence_unreported")
+        downgrade = True
+    for s in sources:
+        status = str(s.get("status", "")).strip().lower()
+        if status in {
+            "protocol_control_failed", "failed_quality", "failed", "diverged", "unverified",
+            "not_converged", "error", "incomplete", "running",
+        }:
+            warnings.append(f"status={status}")
+            downgrade = True
+            break
 
     hysteresis = _gate_number(
         source, ("fep_hysteresis_kcal_mol", "hysteresis_kcal_mol", "hysteresis")
     )
-    if hysteresis is not None and hysteresis > FEP_HYSTERESIS_LIMIT_KCAL_MOL:
+    if hysteresis is not None and abs(hysteresis) > FEP_HYSTERESIS_LIMIT_KCAL_MOL:
         warnings.append(
             f"fep_hysteresis_kcal_mol={hysteresis:g}>{FEP_HYSTERESIS_LIMIT_KCAL_MOL:g}"
         )
         downgrade = True
 
     overlap = _gate_number(
-        source, ("phase_space_overlap", "lambda_overlap", "phase_overlap", "phase_space_overlaps")
+        source, ("phase_space_overlap", "min_phase_space_overlap", "lambda_overlap", "phase_overlap", "phase_space_overlaps")
     )
     if overlap is not None and overlap < MIN_PHASE_SPACE_OVERLAP:
         warnings.append(f"phase_space_overlap={overlap:g}<{MIN_PHASE_SPACE_OVERLAP:g}")
         downgrade = True
 
-    if _coerce_falsey_flag(source.get("converged")):
+    if any(_coerce_falsey_flag(s.get("converged")) for s in sources):
         warnings.append("converged=false")
         downgrade = True
 
+    for s in sources:
+        reasons = topology_rejections(s)
+        if reasons:
+            warnings.extend(sorted(reasons))
+            downgrade = True
+        audit = s.get("physics_l0_plus_audit")
+        if isinstance(audit, Mapping) and audit.get("passed") is False:
+            warnings.append("physics_l0_plus_audit=failed")
+            downgrade = True
+    cycle = _gate_number(source, ("cycle_closure_error_kcal_mol", "max_cycle_closure_abs_kcal_mol"))
+    if cycle is not None and abs(cycle) > 2.5:
+        warnings.append("cycle_non_closure")
+        downgrade = True
+
     rmsd = _gate_number(
-        source, ("md_ligand_rmsd_angstrom", "ligand_rmsd_angstrom", "ligand_rmsd")
+        source, ("md_ligand_rmsd_angstrom", "ligand_rmsd_angstrom", "ligand_rmsd", "rmsd_angstrom")
     )
+    if rmsd is None:
+        rmsd_nm = _gate_number(source, ("md_ligand_rmsd_nm", "ligand_rmsd_nm", "rmsd_nm"))
+        if rmsd_nm is not None:
+            rmsd = 10.0 * rmsd_nm
     occupancy = _gate_number(source, ("md_contact_occupancy", "contact_occupancy"))
+    protein_rmsd = _gate_number(source, ("md_protein_rmsd_angstrom", "protein_rmsd_angstrom"))
+    if source.get("binding_stability_class") == "PROTEIN_CONFORMATIONAL_DRIFT" or (
+        rmsd is not None
+        and rmsd > POSE_UNBINDING_RMSD_ANGSTROM
+        and protein_rmsd is not None
+        and protein_rmsd > 3.0
+        and occupancy is not None
+        and occupancy >= 0.70
+    ):
+        warnings.append("PROTEIN_CONFORMATIONAL_DRIFT")
+        downgrade = True
     kinetic_trap = (
         rmsd is not None
         and occupancy is not None
@@ -568,7 +657,9 @@ def extract_prism_measurements(summary_path: str | Path) -> dict[str, Any]:
     top_meta: dict[str, Any] = {}
     top_scope: dict[str, Any] = {}
     if isinstance(data, Mapping):
-        for k in ("method", "engine", "backend", "estimator", "forcefield", "ligand_forcefield", "run_id"):
+        if isinstance(data.get("metadata"), Mapping):
+            top_meta.update({k: data["metadata"][k] for k in _QUALITY_FIELDS if k in data["metadata"]})
+        for k in (*_QUALITY_FIELDS, "engine", "backend", "estimator", "forcefield", "ligand_forcefield", "run_id"):
             if data.get(k) is not None:
                 top_meta[k] = data[k]
         if isinstance(data.get("premise_scope"), Mapping):
@@ -604,12 +695,15 @@ def extract_prism_measurements(summary_path: str | Path) -> dict[str, Any]:
             "artifact_sha256": file_hash,
             "summary_bytes": file_bytes,
         }
-        for mk in ("method", "engine", "backend", "estimator", "converged", "status", "ligand_a", "ligand_b"):
+        if isinstance(row.get("metrics"), Mapping):
+            row_base_meta.update({k: row["metrics"][k] for k in _QUALITY_FIELDS if k in row["metrics"]})
+        for mk in (*_QUALITY_FIELDS, "engine", "backend", "estimator", "ligand_a", "ligand_b"):
             if row.get(mk) is not None:
                 row_base_meta[mk] = row[mk]
         if isinstance(row.get("metadata"), Mapping):
             row_base_meta.update(dict(row["metadata"]))
 
+        row_base_meta.update(row_index=idx, summary_sha256=file_hash, artifact_sha256=file_hash)
         row_scope: dict[str, Any] = dict(top_scope)
         if isinstance(row.get("premise_scope"), Mapping):
             for sk, sv in row["premise_scope"].items():
@@ -619,11 +713,17 @@ def extract_prism_measurements(summary_path: str | Path) -> dict[str, Any]:
             if row.get(sk) is not None and str(row[sk]).strip():
                 row_scope[sk] = str(row[sk]).strip()
 
-        row_gates[idx] = _evaluate_convergence_gate(row)
+        row_gates[idx] = _evaluate_convergence_gate(
+            row, {**data, **top_meta} if isinstance(data, Mapping) else top_meta
+        )
+        if "control_gate_passed=false" in row_gates[idx]["warnings"]:
+            row_base_meta["control_gate_passed"] = False
 
         # Case 1: explicit (endpoint, value) measurement record.
         if "endpoint" in row and "value" in row:
             ep = str(row["endpoint"]).strip()
+            if ep in PRISM_METRIC_MAP:
+                ep = PRISM_METRIC_MAP[ep][0]
             val = row["value"]
             if not ep:
                 rejected.append(
@@ -673,12 +773,14 @@ def extract_prism_measurements(summary_path: str | Path) -> dict[str, Any]:
         for k, v in row.items():
             if k not in _NON_ENDPOINT_META_KEYS:
                 metric_sources[k] = v
-        if isinstance(row.get("metrics"), Mapping):
-            for k, v in row["metrics"].items():
-                metric_sources.setdefault(str(k), v)
+        for nested in ("prism_measured", "metrics"):
+            if isinstance(row.get(nested), Mapping):
+                for k, v in row[nested].items():
+                    if k not in _NON_ENDPOINT_META_KEYS or k in ("uncertainty", "err", "std", "sem"):
+                        metric_sources.setdefault(str(k), v)
 
         consumed_err_keys: set[str] = set()
-        for raw_key, (_, err_keys, _) in _PRISM_METRIC_MAP.items():
+        for raw_key, (_, err_keys, _) in PRISM_METRIC_MAP.items():
             if raw_key in metric_sources:
                 consumed_err_keys.update(err_keys)
 
@@ -686,8 +788,8 @@ def extract_prism_measurements(summary_path: str | Path) -> dict[str, Any]:
         for raw_key, raw_val in sorted(metric_sources.items()):
             if raw_key in consumed_err_keys or raw_key.endswith(("_err", "_std", "_sem")):
                 continue
-            if raw_key in _PRISM_METRIC_MAP:
-                endpoint_name, err_keys, unit = _PRISM_METRIC_MAP[raw_key]
+            if raw_key in PRISM_METRIC_MAP:
+                endpoint_name, err_keys, unit = PRISM_METRIC_MAP[raw_key]
             else:
                 if not isinstance(raw_val, (int, float)) or isinstance(raw_val, bool):
                     continue
@@ -942,6 +1044,53 @@ def _classify_binding_favorability(
     return None
 
 
+def screening_limits(
+    all_codes: set[str], falsified_strains: Sequence[float], has_measured: bool
+) -> dict[str, Any]:
+    """Apply identical physical limits to bridge and per-campaign feedback."""
+    has_pose_or_energy_falsification = bool(
+        all_codes
+        & {
+            "POSE_UNBINDING_RMSD",
+            "KINETIC_TRAP_RISK",
+            "UNFAVORABLE_FEP_DDG",
+            "UNFAVORABLE_FEP_DG",
+        }
+    )
+    max_strain = DEFAULT_MAX_STRAIN_KCAL_MOL
+    if has_pose_or_energy_falsification:
+        max_strain = TIGHTENED_MAX_STRAIN_KCAL_MOL
+        elevated_strains = [s for s in falsified_strains if s >= 3.0]
+        if elevated_strains:
+            max_strain = round(max(2.5, min(max_strain, min(elevated_strains) - 0.5)), 3)
+
+    max_pose_rmsd = (
+        TIGHTENED_MAX_POSE_RMSD_ANGSTROM
+        if bool(all_codes & {"POSE_UNBINDING_RMSD", "KINETIC_TRAP_RISK"})
+        else DEFAULT_MAX_POSE_RMSD_ANGSTROM
+    )
+    min_occupancy = (
+        TIGHTENED_MIN_CONTACT_OCCUPANCY
+        if bool(all_codes & {"POSE_UNBINDING_RMSD", "KINETIC_TRAP_RISK"})
+        else DEFAULT_MIN_CONTACT_OCCUPANCY
+    )
+
+    cascade_overrides: list[str] = []
+    if has_pose_or_energy_falsification:
+        cascade_overrides.append("finalize.shortlist_select.max_per_scaffold=8")
+    if max_strain < DEFAULT_MAX_STRAIN_KCAL_MOL:
+        cascade_overrides.append(f"pose_strain.gate.maximum={max_strain}")
+    # Keep trajectory drift and contact occupancy in the handoff for MD review.
+    # Independent redocking and static contacts do not measure those quantities.
+
+    return {
+            "max_strain_kcal_mol": max_strain if has_measured else None,
+            "max_pose_rmsd_angstrom": max_pose_rmsd if has_measured else None,
+            "min_contact_occupancy": min_occupancy if has_measured else None,
+            "cascade_overrides": cascade_overrides,
+    }
+
+
 def _synthesize_dmta_feedback_and_commit(
     *,
     ledger_dir: str | Path | None,
@@ -954,11 +1103,29 @@ def _synthesize_dmta_feedback_and_commit(
     for m in all_measurements:
         by_parent.setdefault(str(m["parent_id"]), []).append(m)
 
-    raw_falsifications: dict[str, tuple[list[str], list[str]]] = {}
+    # Keep raw observations available for review. Recompute the decision using
+    # only eligible rows, including when a parent has both good and failed runs.
+    raw_falsifications: dict[str, dict[str, list[str]]] = {}
+    actionable: dict[str, tuple[list[str], list[str]]] = {}
+    decisions = []
     for pid in sorted(by_parent):
         codes, reasons = _detect_parent_falsifications(by_parent[pid])
         if codes:
-            raw_falsifications[pid] = (codes, reasons)
+            raw_falsifications[pid] = {"codes": codes, "reasons": reasons}
+        eligible = [m for m in by_parent[pid] if m["evidence_class"] == EVIDENCE_CLASS_MEASURED]
+        codes, reasons = _detect_parent_falsifications(eligible)
+        observations = [
+            evidence_item(
+                m["endpoint"], m["value"], m["source"], m["metadata"],
+                m["evidence_class"] == EVIDENCE_CLASS_MEASURED,
+            )
+            for m in by_parent[pid]
+        ]
+        decision = candidate_feedback(pid, observations, codes)
+        decisions.append(decision)
+        if decision["direction"] == "negative":
+            actionable[pid] = (codes, reasons)
+    has_measured = any(row["direction"] != "review" for row in decisions)
 
     ledger: WorkspaceLedger | None = None
     attached_artifacts: list[Any] = []
@@ -972,6 +1139,8 @@ def _synthesize_dmta_feedback_and_commit(
         ledger.init()
 
         for prior in ledger.list_measurements(view="all"):
+            if (prior.metadata or {}).get("diagnostic_only"):
+                continue
             if prior.evidence_class in {"literature", "predicted_model"}:
                 prior_by_parent.setdefault(prior.parent_id, []).append(prior)
             if not prior.is_retired and prior.premise_scope:
@@ -980,7 +1149,7 @@ def _synthesize_dmta_feedback_and_commit(
                     if sk in prior.premise_scope and sk not in bucket:
                         bucket[sk] = prior.premise_scope[sk]
             if (
-                prior.parent_id in raw_falsifications
+                prior.parent_id in actionable
                 and "strain" in prior.endpoint.lower()
                 and _to_float(prior.value) is not None
             ):
@@ -1060,16 +1229,17 @@ def _synthesize_dmta_feedback_and_commit(
             or ""
         ).strip() or None
 
-        if prot_id and resolved_prot_by_parent.get(pid) is None:
-            resolved_prot_by_parent[pid] = prot_id
-        if pose_cluster and resolved_cluster_by_parent.get(pid) is None:
-            resolved_cluster_by_parent[pid] = pose_cluster
+        if m["evidence_class"] == EVIDENCE_CLASS_MEASURED:
+            if prot_id and resolved_prot_by_parent.get(pid) is None:
+                resolved_prot_by_parent[pid] = prot_id
+            if pose_cluster and resolved_cluster_by_parent.get(pid) is None:
+                resolved_cluster_by_parent[pid] = pose_cluster
 
         meta = dict(m.get("metadata") or {})
         if not meta.get("artifact_sha256") and meta.get("summary_sha256"):
             meta["artifact_sha256"] = meta["summary_sha256"]
 
-        is_falsified = pid in raw_falsifications
+        is_falsified = pid in actionable and m["evidence_class"] == EVIDENCE_CLASS_MEASURED
         commit_scope: dict[str, Any] = {"receptor_id": receptor_id}
         if structure_id:
             commit_scope["structure_id"] = structure_id
@@ -1132,9 +1302,12 @@ def _synthesize_dmta_feedback_and_commit(
     retired_pose_clusters: set[str] = set()
     retired_premise_pairs_seen: set[tuple[str, str]] = set()
 
-    for pid in sorted(raw_falsifications):
-        codes, reasons = raw_falsifications[pid]
-        ev_ids = [r.record_id for r in prism_records_by_parent.get(pid, [])]
+    for pid in sorted(actionable):
+        codes, reasons = actionable[pid]
+        ev_ids = [
+            r.record_id for r in prism_records_by_parent.get(pid, [])
+            if r.evidence_class == EVIDENCE_CLASS_MEASURED
+        ]
         prot_id = resolved_prot_by_parent.get(pid)
         pose_cluster = resolved_cluster_by_parent.get(pid)
         excluded_parent_ids.add(pid)
@@ -1193,7 +1366,10 @@ def _synthesize_dmta_feedback_and_commit(
 
     disagreement_resolutions: list[dict[str, Any]] = []
     if ledger is not None:
-        for pid in sorted(prism_records_by_parent):
+        for decision in decisions:
+            if decision["direction"] == "review":
+                continue
+            pid = decision["parent_id"]
             priors = prior_by_parent.get(pid, [])
             if not priors:
                 continue
@@ -1205,7 +1381,7 @@ def _synthesize_dmta_feedback_and_commit(
             if not measured_prism:
                 continue
 
-            is_falsified = pid in raw_falsifications
+            is_falsified = pid in actionable
             prism_classified: list[tuple[MeasurementRecord, str, float]] = []
             for m_rec in measured_prism:
                 cls_res = _classify_binding_favorability(
@@ -1278,53 +1454,20 @@ def _synthesize_dmta_feedback_and_commit(
             resolution = resolve_disagreement(signals)
             disagreement_resolutions.append({"parent_id": pid, **resolution})
 
-    all_codes = {code for codes, _ in raw_falsifications.values() for code in codes}
-    has_pose_or_energy_falsification = bool(
-        all_codes
-        & {
-            "POSE_UNBINDING_RMSD",
-            "KINETIC_TRAP_RISK",
-            "UNFAVORABLE_FEP_DDG",
-            "UNFAVORABLE_FEP_DG",
-        }
-    )
-    max_strain = DEFAULT_MAX_STRAIN_KCAL_MOL
-    if has_pose_or_energy_falsification:
-        max_strain = TIGHTENED_MAX_STRAIN_KCAL_MOL
-        elevated_strains = [s for s in falsified_strains if s >= 3.0]
-        if elevated_strains:
-            max_strain = round(max(2.5, min(max_strain, min(elevated_strains) - 0.5)), 3)
+    all_codes = {code for codes, _ in actionable.values() for code in codes}
+    validated_survivor_ids = [r["parent_id"] for r in decisions if r["direction"] == "positive"]
 
-    max_pose_rmsd = (
-        TIGHTENED_MAX_POSE_RMSD_ANGSTROM
-        if bool(all_codes & {"POSE_UNBINDING_RMSD", "KINETIC_TRAP_RISK"})
-        else DEFAULT_MAX_POSE_RMSD_ANGSTROM
-    )
-    min_occupancy = (
-        TIGHTENED_MIN_CONTACT_OCCUPANCY
-        if bool(all_codes & {"POSE_UNBINDING_RMSD", "KINETIC_TRAP_RISK"})
-        else DEFAULT_MIN_CONTACT_OCCUPANCY
-    )
-
-    validated_survivor_ids = sorted(
-        pid
-        for pid, recs in prism_records_by_parent.items()
-        if pid not in excluded_parent_ids
-        and any(r.evidence_class == EVIDENCE_CLASS_MEASURED for r in recs)
-    )
-
-    validated_fep_winners: list[str] = []
+    validated_fep_winners = [
+        r["parent_id"] for r in decisions if r["direction"] == "positive" and "FAVORABLE_FEP_DDG" in r["codes"]
+    ]
     conserved_contact_residues: set[str] = set()
     water_bridge_residues: set[str] = set()
     for pid, recs in prism_records_by_parent.items():
-        if pid in excluded_parent_ids:
+        if pid not in validated_survivor_ids:
             continue
         for r in recs:
             if r.evidence_class != EVIDENCE_CLASS_MEASURED:
                 continue
-            if r.endpoint == "fep_ddg_kcal_mol" and r.value <= -0.5:
-                if pid not in validated_fep_winners:
-                    validated_fep_winners.append(pid)
             meta = r.metadata if isinstance(r.metadata, Mapping) else {}
             for key in ("contact_residues", "hbond_residues", "conserved_contact_residues"):
                 vals = meta.get(key)
@@ -1335,19 +1478,11 @@ def _synthesize_dmta_feedback_and_commit(
                 if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
                     water_bridge_residues.update(str(v).strip() for v in vals if str(v).strip())
 
-    cascade_overrides: list[str] = []
-    if has_pose_or_energy_falsification:
-        cascade_overrides.append(f"finalize.shortlist_select.max_per_scaffold=8")
-    if max_strain < DEFAULT_MAX_STRAIN_KCAL_MOL:
-        cascade_overrides.append(f"docking_strain_energy.gate.settings.maximum={max_strain}")
-    if max_pose_rmsd < DEFAULT_MAX_POSE_RMSD_ANGSTROM:
-        cascade_overrides.append(f"redock_rmsd.gate.settings.maximum={max_pose_rmsd}")
-    if min_occupancy > DEFAULT_MIN_CONTACT_OCCUPANCY:
-        cascade_overrides.append(f"docking_interactions.gate.settings.minimum={min_occupancy}")
-
     dmta_feedback: dict[str, Any] = {
         "schema": DMTA_FEEDBACK_SCHEMA,
+        **feedback_fields(decisions),
         "auto_retire_falsified": auto_retire_falsified,
+        "raw_falsifications": raw_falsifications,
         "falsified_count": len(falsification_events),
         "falsification_codes": sorted(all_codes),
         "falsification_events": falsification_events,
@@ -1361,13 +1496,10 @@ def _synthesize_dmta_feedback_and_commit(
             "excluded_parent_ids": sorted(excluded_parent_ids),
             "retired_protonation_state_ids": sorted(retired_protonation_state_ids),
             "retired_pose_clusters": sorted(retired_pose_clusters),
-            "max_strain_kcal_mol": max_strain,
-            "max_pose_rmsd_angstrom": max_pose_rmsd,
-            "min_contact_occupancy": min_occupancy,
+            **screening_limits(all_codes, falsified_strains, has_measured),
             "conserved_contact_residues": sorted(conserved_contact_residues),
             "water_bridge_residues": sorted(water_bridge_residues),
-            "cascade_overrides": cascade_overrides,
-            "require_explicit_3d_h": True,
+            "require_explicit_3d_h": has_measured or bool(gen_report and gen_report.get("ok")),
         },
     }
 
@@ -1484,7 +1616,7 @@ def build_prism_to_cat_handoff(
 
     dmta_feedback: dict[str, Any] | None = None
     ledger_commit: dict[str, Any] | None = None
-    if not errors and (all_measurements or (gen_report is not None and gen_report.get("ok"))):
+    if not errors and gen_ok and summary_ok and (all_measurements or (gen_report is not None and gen_report.get("ok"))):
         dmta_feedback, ledger_commit = _synthesize_dmta_feedback_and_commit(
             ledger_dir=ledger_dir,
             auto_retire_falsified=auto_retire_falsified,

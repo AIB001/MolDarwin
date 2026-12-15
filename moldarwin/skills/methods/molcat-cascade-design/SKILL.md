@@ -1,48 +1,53 @@
 ---
 name: molcat-cascade-design
-description: Translate natural-language medicinal-chemistry requirements into declarative multi-tier MolCat screening cascades, module selection, and threshold tuning.
+description: Translate screening requirements into MolCat catalogue options, tier decisions, endpoint gates and a verified feedback-aware cascade.
 ---
 
-# Intent-Driven MolCat Cascade Design
+# MolCat cascade design
 
-Never collapse MolCat into a PAINS-only or docking-only shortcut. Translate the user's natural-language design objectives into a validated multi-tier `CascadeConfig` via `molcat init-cascade` so every relevant chemistry, physchem, drug-likeness, alert, synthesizability, ADMET, and 3D docking module executes with auditable thresholds.
+Read `molcat capabilities --json` first. Use `options` for catalogue choices, `plugins` for the settings supported by each versioned backend, and `counts` for their distinct totals. An option with `enable: null` has no registered adapter. Check local readiness separately with `molcat doctor --json`, `molcat assets list --json` and validation of the specific plan.
 
-## 1. Full MolCat Tier & Criterion Map
+## Choose a plan
 
-| Tier | Criterion IDs | Purpose & Key Tunable Parameters |
+Start with `balanced`, `oral-admet`, `cns`, `affinity-first` or `synth-first`. Presets adjust settings and suggest modules. The generated plan depends on installed packages, assets and engines. For a required option use one `--enable ID` per request and inspect the resulting criterion and gate. For a 2D-only screen use `--no-docking`. For docking without independent redocking use `--no-redock`.
+
+```bash
+molcat init-cascade --preset balanced --no-docking --output cascade.json --json
+molcat validate cascade.json --json
+```
+
+Use `--set TARGET.KEY=VALUE` for criterion settings, `--set TARGET.gate.KEY=VALUE` for a separate numeric gate, and `--set TIER.mode=all` when the task requires every arm of a tier to pass. Use the criterion IDs in `active_tiers` or the explicit option names supplied to `--enable`. Review `intent_enabled`, `intent_disabled`, `intent_omitted`, `unavailable_optional_backends` and all validation diagnostics before execution. Asset and engine readiness can still block a structurally valid cascade.
+
+## Native option map
+
+| Screening question | Option IDs for `--enable` | What to check |
 | --- | --- | --- |
-| `t1_chemistry` | `structure_validity` | RDKit parse/valence/element hard gate (terminal rejects only; `policy.flag_pains`). |
-| `t2_physchem` | `physchem_window`, `ring_topology`, optional `aromatic_ring_count` | `mw_min`, `mw_max`, `clogp_min`, `clogp_max`, `tpsa_max`, `hbd_max`, `hba_max`, `rotatable_bonds_max`, `absolute_formal_charge_max`; `max_rings`, `max_fused_rings`, `max_fused_ring_total`, `max_ring_system_size`. |
-| `t3_druglike` | `druglike_ro5_qed`, optional `druglike_oral_consensus` | `maximum_rule_of_five_violations`, `minimum_qed`, `failure_action` (`reject` vs `warn`). |
-| `t4_alerts` | `alerts_rdkit`, vendored `alerts_rd_filters`, optional `alerts_medchem`, `alerts_lilly_demerits` | `nih_action`, `brenk_action`, `pains_action`, `zinc_action`; `rd_filters` sets (`glaxo_action`, `bms_action`, `pains_action`, `dundee_action`). |
-| `t5_synthesis` | `synthesis_sa_score`, optional `synthesis_scscore` | Gate `maximum` (SA 1-10, lower is easier; SCScore 1-5). Late-stage `retrosynthesis_routes` (AiZynthFinder) requires an isolated environment. |
-| `t6_admet` | optional `admet_herg_ai`, `admet_herg_openadmet` | Predictive hERG join (`maximum` probability / pIC50). Only active when installed. |
-| `t7_structure_qc` | optional `structure_qc_chembl` | IUPAC InChI second-toolkit structural check (`reject_at_penalty`). |
-| `t8`-`t12` (3D) | `ligand_conformers`, `docking_score`, `redock_consistency`, `pose_strain`, `size_normalized_docking_score`, optional `docking_cnn_rescore` / `binding_affinity` | ETKDGv3, Uni-Dock/KarmaDock (`maximum` kcal/mol), redock RMSD (`<2.0 A`), MMFF94s `pose_strain`, ligand efficiency (`minimum`), GNINA (`--allow-copyleft`), Boltz-2. |
-| `finalize` | `shortlist_select` | `finalize.target_count`, `finalize.shortlist_select.max_per_scaffold`. |
+| Registration and structural integrity | `rdkit_hard_gate`, `chembl_structure_pipeline` | Terminal hard exclusions and separate ChEMBL quality decisions |
+| Physical properties and ring topology | `rdkit_property_range`, `mordred_descriptor_window`, `rdkit_ring_topology` | Property windows, descriptor and ring limits |
+| Drug-likeness | `rdkit_drug_likeness`, `medchem_rules` | The starter `druglike_ro5_qed` criterion has `minimum_qed`, Rule of Five violations and `failure_action` |
+| Structural alerts | `rdkit_structural_alerts`, `medchem_common_alerts`, `rd_filters`, `lilly_medchem` | Check PAINS and individual alert actions. Eli Lilly uses the medchem rule files plus separate Lilly executables and records demerits and rejections |
+| Synthetic accessibility | `rdkit_sa_score`, `scscore` | SA and SCScore use separate evidence. Their default two-arm tier accepts either passing result |
+| Retrosynthesis | `aizynthfinder` | Explicit late route search requires its executable, configuration and stocks. Inspect the route result separately from SA and SCScore |
+| Reference similarity | `rdkit_reference_similarity`, `fpsim2` | Reference input, similarity metric and actual filtering mode |
+| ADMET rules | `medchem_admet_rules` | Separate rule tier and combination policy |
+| ADMET predictions | `admet_ai_v2`, `openadmet`, `chemprop_checkpoint` | Inspect endpoint coverage, model identity, units, gate and tier mode |
+| Project model | `custom_onnx_bundle` | Validated ONNX bundle, digest and compatible endpoint gate |
+| Ligand preparation and docking | `rdkit_etkdgv3`, `unidock`, `karmadock` | Receptor, site, pose provenance, engine-specific score kind and direction |
+| Pose and target checks | `unidock_redock`, `mmff94s_local`, `native_normalized_score`, `unidock_panel` | Independent redocking, strain, size normalization, specificity panel and evidence source |
+| Rescoring and affinity | `gnina`, `boltz2_affinity` | GNINA requires copyleft opt-in. Boltz-2 requires the target sequence and model environment |
+| MD handoff | `molcat_handoff`, `molcat_handoff_conformer` | Docked pose versus conformer provenance, explicit hydrogens, receptor and handoff gate |
 
-## 2. Natural-Language Intent to Preset & Threshold Mapping
+The catalogue also lists `rascore`, `syba`, `syntheseus` and `custom_affinity_bundle` as research options without adapters. Check the installed inventory before promising any backend.
 
-Pick the closest preset first, then refine individual criteria with repeatable `--set TARGET.KEY=VALUE` flags:
+ADMET-AI declares 24 default outputs across absorption, distribution, metabolism, clearance and toxicity. The starter gate uses `herg_blocking` probability. OpenADMET uses `herg_pic50` with a different scale. When both starter arms are active the default `t6_admet` join accepts either passing result. A recorded endpoint only affects the decision if a gate consumes it. Check `default_endpoints` and `default_gate_endpoint` against the generated settings. A Chemprop checkpoint requires a compatible project bundle and its own gate. Use `molcat pins admet-ai --json` and `molcat model-bundle BUNDLE --json` for model identity checks.
 
-| User Design Intent | Preset | Typical `--set` / Flag Refinements |
-| --- | --- | --- |
-| General library triage (default) | `balanced` | Keep envelope physchem (`MW 150-650`, `QED >= 0.30`, `SA <= 5.0`); narrow only when target data justifies it. |
-| Strict oral ADMET / developability | `oral-admet` | Tighten `druglike_ro5_qed.minimum_qed=0.60`, `physchem_window.tpsa_max=120`, `physchem_window.clogp_max=4.0`, `synthesis_sa_score.maximum=3.8`; activates vendored `alerts_rd_filters`. |
-| CNS / blood-brain barrier (BBB) | `cns` | Tight BBB window (`MW <= 450`, `cLogP 1-4`, `TPSA <= 90`, `HBD <= 3`, `QED >= 0.60`); tighten `physchem_window.tpsa_max=75` for strict brain penetration. |
-| Affinity-first / PPI / beyond-Ro5 | `affinity-first` | Wide physchem/rings, soft-warn `druglike_ro5_qed.failure_action=warn`; tighten `docking_score.maximum=-9.5` or `pose_strain.maximum=6.5`. |
-| Easy synthesis / rapid wet-lab make | `synth-first` | Strict `synthesis_sa_score.maximum=3.2`, tight `finalize.shortlist_select.max_per_scaffold=8`; add `--enable scscore` only if asset is fetched. |
-| 2D ligand triage without a receptor | any + `--no-docking` | Strips `t8`-`t10` so `molcat screen` runs purely on 2D chemistry, ADMET, alerts, and synthesis. |
+## Reuse one campaign's feedback
 
-## 3. Mandatory 4-Step Workflow
+Pass `--prism-feedback FILE` to `molcat init-cascade`. Accepted inputs are a PRISM bridge report, a DMTA campaign report, a single-campaign Physics RSI report or standalone `dmta_feedback`. Use the campaign-specific output if an aggregate report contains a null feedback section.
 
-1. **Check availability** with `molcat doctor --json`. Use repeatable `--enable` options for required catalogue criteria or backend IDs. Supply their settings with `--set`. Explicit requests require local dependencies and assets. The host never downloads them automatically.
-2. **Generate the plan** with `molcat init-cascade --preset <preset> --output cascade.json --json`. Add the requested options and check the returned `active_tiers`, `intent_enabled`, `intent_disabled` and `unavailable_optional_backends`. Use `--no-docking` when the current step is 2D only. For a required route search, explicitly request `aizynthfinder` and provide its configured executable and configuration file. A preset recommendation alone does not schedule a route search.
-3. **Validate the plan** with `molcat validate cascade.json --json`. Inspect backend, asset and engine diagnostics even when `valid` is true. That field describes configuration validity. If the task explicitly authorizes copyleft backends, pass the opt-in flag separately at generation, validation and execution.
-4. **Verify execution** after `molcat screen --config cascade.json --library <path> --workspace <workspace> --run-id <id> --json`. Preserve the source ID column with `--id-column` when available. Read the returned `module_execution_report`, verify the run and revision, and record its digest. Distinguish cached, succeeded, skipped, pending and failed stages. Inspect the threshold and tier decision stages to identify filters that actually removed records. Forward only the exported survivors. Use `molcat decisions <id> --workspace <workspace> --json` for detailed attrition.
+Prefer the complete campaign report when available. It keeps later vetoes in force by restricting priority to survivors marked in `round2_retriage.priority_review_ids`. This review order alone does not run a new MolCat cascade. Retain the original MolCat shortlist with `parent_id` and `source_id` to trace both positive and excluded candidates back to MolOrigin.
 
-## 4. Scientific & Epistemic Guardrails
-
-- **Soft-warn vs hard-reject discipline**: Use hard rejects for broken chemistry (`t1`) and confirmed reactive hazards (NIH, Glaxo, BMS). Treat Brenk/PAINS/Ro5 as soft warnings (`warn`) when screening macrocycles, covalent leads, or scarce active series.
-- **Over-filtering recovery**: If any single non-chemistry tier rejects `>95%` of the library, diagnose which threshold caused collapse, relax or convert that criterion to `warn`, and log both attempts in `md-ledger`.
-- **Fail closed on unavailable optional modules**: Passing `--enable admet_ai` or `--enable aizynthfinder` when uninstalled fails closed by design. Never claim ML-ADMET, SCScore, or retrosynthesis ran if listed under `unavailable_optional_backends`; report the gap explicitly to the user or Lead.
+- Check `prism_feedback.applied_overrides` and `unapplied_overrides`. An explicit `--set` wins. A pose-strain ceiling can affect the matching kcal/mol gate. Trajectory drift and occupancy stay with MD review.
+- `excluded_parent_ids` uses exact registered identity at the hard gate. A conflicting exclusion blocks positive priority. Each ID in `positive_parent_ids` needs a matching positive `candidate_feedback` row with a sourced, finite observation. Survivor and FEP winner lists alone confer no priority.
+- Priority breaks seeded ties among surviving parents within a scaffold and within the same selection round. Scores, gate decisions, `finalize.target_count` and `finalize.shortlist_select.max_per_scaffold` still apply. Use `--set 'finalize.shortlist_select.priority_parent_ids=[]'` to disable priority.
+- After screening, reconcile `parent_exclusions` and `priority_selection` in the module execution report. Report unmatched IDs and eligible parents left out by quotas. Check actual stage statuses and decision counts before claiming a module ran. Never loosen a failed threshold solely to fill a shortlist.

@@ -11,31 +11,39 @@
     "orchestration/parallel-dispatch-and-arbitration"
   ],
   "cli_tools": [
+    "md-harness",
     "md-subagent",
+    "md-evo",
     "md-bridge",
     "md-gpu",
     "md-job",
     "md-ledger",
     "md-verifier"
   ],
+  "cli_cheatsheet": [
+    "md-harness capabilities --json",
+    "md-harness capabilities --role prism --json",
+    "md-bridge run-campaign --help",
+    "md-evo physics-rsi --campaign CAMPAIGN --output-dir physics --json"
+  ],
   "subagents": [
     {
       "name": "molorigin",
       "profile": "sub-molorigin",
-      "summary": "Evidence acquisition, target dossiers, experimental structure templates, and compound sourcing.",
-      "cli_tools": ["molorigin", "md-bridge", "md-ledger", "md-verifier"]
+      "summary": "Evidence acquisition, target dossiers, experimental structure templates, compound sourcing and independent review of positive, negative and uncertain PRISM signals.",
+      "cli_tools": ["molorigin", "molorigin-runner", "md-bridge", "md-ledger", "md-verifier"]
     },
     {
       "name": "molcat",
       "profile": "sub-molcat",
-      "summary": "Auditable hierarchical library screening, structural alerts, optional isolated GPU docking, and shortlist handoff.",
-      "cli_tools": ["molcat", "md-bridge", "md-ledger", "md-verifier"]
+      "summary": "Auditable hierarchical library screening, structural alerts, optional isolated GPU docking, shortlist handoff and evidence-gated follow-up screens.",
+      "cli_tools": ["molcat", "molcat-runner", "md-bridge", "md-gpu", "md-ledger", "md-verifier"]
     },
     {
       "name": "prism",
       "profile": "sub-prism",
-      "summary": "GROMACS system building, force-field parameterization, detached GPU MD/FEP/MM-PBSA, and hydrogenated 3D generation.",
-      "cli_tools": ["prism", "md-bridge", "md-gpu", "md-job", "md-ledger", "md-verifier"]
+      "summary": "PRISM system builds, MD, FEP (standard or repex), MM/PBSA, PMF, REST2, job monitoring, readout, and hydrogenated 3D generation.",
+      "cli_tools": ["prism", "prism-runner", "md-bridge", "md-gpu", "md-job", "md-ledger", "md-verifier"]
     }
   ],
   "hooks": {

@@ -910,8 +910,10 @@ def test_prism_execute_driver_two_phase(tmp_path: Path, capsys: Any) -> None:
             "--json",
         ]
     )
-    assert rc == 0
+    # The script ran, but a marker without any trajectory must not complete the job.
+    assert rc == 1
     receipt = json.loads(capsys.readouterr().out)
+    assert "missing_physics_summary" in receipt["warnings"]
     assert receipt["metrics"]["driver_executed"] is True
     assert receipt["metrics"]["driver_exit_code"] == 0
     assert (out_ok / "driver_marker.txt").is_file()

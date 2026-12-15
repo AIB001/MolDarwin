@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator
 
 from molcat.chemistry.datasets import (
     iter_contract_batches,
@@ -81,6 +81,16 @@ class HashBudgetConfig(StrictFrozenModel):
     target_count: int = Field(default=45_000, ge=1, le=10_000_000)
     seed: int = Field(default=20_260_823, ge=0, le=2**63 - 1)
     batch_size: int = Field(default=16_384, ge=1, le=250_000)
+    priority_parent_ids: tuple[str, ...] = ()
+
+    @field_validator("priority_parent_ids", mode="before")
+    @classmethod
+    def _priorities(cls, value: object) -> tuple[str, ...]:
+        if not isinstance(value, (list, tuple)) or any(
+            not isinstance(item, str) or not item.strip() for item in value
+        ):
+            raise ValueError("priority_parent_ids requires a list of non-empty parent IDs")
+        return tuple(sorted(set(value)))
 
 
 class ScaffoldRoundRobinConfig(HashBudgetConfig):
@@ -624,13 +634,17 @@ def _selection_response(
         policy_payload["include_chirality"] = config.include_chirality
     if explain_caps:
         policy_payload["decision_version"] = 2
+    priorities = set(config.priority_parent_ids)
+    priority_metadata: dict[str, Any] = {}
+    if priorities:
+        policy_payload["priority_parent_ids"] = sorted(priorities)
     quota_policy_id = "quota-policy:sha256:" + canonical_sha256(policy_payload)
     try:
         connection = open_stage_database(database_path)
         connection.executescript(
             f"""
             CREATE TABLE parents ({_parent_columns_sql()}, tie_break_key TEXT NOT NULL,
-                                  scaffold_key TEXT NOT NULL);
+                                  scaffold_key TEXT NOT NULL, priority INTEGER NOT NULL);
             CREATE TABLE chosen (
                 parent_id TEXT PRIMARY KEY NOT NULL,
                 basket_rank INTEGER NOT NULL,
@@ -652,7 +666,7 @@ def _selection_response(
                     try:
                         connection.execute(
                             """
-                            INSERT INTO parents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO parents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 parent_id, row.get("identity_policy_id"), row.get("parent_smiles"),
@@ -660,6 +674,7 @@ def _selection_response(
                                 row.get("stereo_key"),
                                 row.get("formula"),
                                 row.get("duplicate_count"), input_count, tie, key,
+                                int(parent_id in priorities),
                             ),
                         )
                     except sqlite3.IntegrityError as error:
@@ -671,24 +686,26 @@ def _selection_response(
                     input_count += 1
         if input_count == 0:
             raise PluginError("selection input contains no parents", code="SELECTION_EMPTY_INPUT")
+        # Only surviving parents can reach this point. Prefer a review candidate
+        # before the seeded tie-break, while preserving scaffold rounds and caps.
         if isinstance(config, ScaffoldRoundRobinConfig):
             connection.execute("""CREATE TABLE ranks AS
-                SELECT parent_id, tie_break_key, ROW_NUMBER() OVER (
-                    PARTITION BY scaffold_key ORDER BY tie_break_key, parent_id
+                SELECT parent_id, priority, tie_break_key, ROW_NUMBER() OVER (
+                    PARTITION BY scaffold_key ORDER BY priority DESC, tie_break_key, parent_id
                 ) AS within_scaffold FROM parents""")
             connection.execute(
                 """
                 INSERT INTO chosen(parent_id, basket_rank, global_rank)
                 WITH ranked AS (
-                    SELECT parent_id, tie_break_key, within_scaffold FROM ranks
+                    SELECT parent_id, priority, tie_break_key, within_scaffold FROM ranks
                 ), selected AS (
                     SELECT parent_id, within_scaffold, tie_break_key,
                            ROW_NUMBER() OVER (
-                               ORDER BY within_scaffold, tie_break_key, parent_id
+                               ORDER BY within_scaffold, priority DESC, tie_break_key, parent_id
                            ) - 1 AS global_rank
                     FROM ranked
                     WHERE within_scaffold <= ?
-                    ORDER BY within_scaffold, tie_break_key, parent_id
+                    ORDER BY within_scaffold, priority DESC, tie_break_key, parent_id
                     LIMIT ?
                 )
                 SELECT parent_id, within_scaffold - 1, global_rank FROM selected
@@ -702,9 +719,9 @@ def _selection_response(
                 """
                 INSERT INTO chosen(parent_id, basket_rank, global_rank)
                 SELECT parent_id,
-                       ROW_NUMBER() OVER (ORDER BY tie_break_key, parent_id) - 1,
-                       ROW_NUMBER() OVER (ORDER BY tie_break_key, parent_id) - 1
-                FROM parents ORDER BY tie_break_key, parent_id LIMIT ?
+                       ROW_NUMBER() OVER (ORDER BY priority DESC, tie_break_key, parent_id) - 1,
+                       ROW_NUMBER() OVER (ORDER BY priority DESC, tie_break_key, parent_id) - 1
+                FROM parents ORDER BY priority DESC, tie_break_key, parent_id LIMIT ?
                 """,
                 (config.target_count,),
             )
@@ -712,6 +729,19 @@ def _selection_response(
             selected_reason = "SELECTED_HASH_BUDGET"
         connection.commit()
         selected_count = connection.execute("SELECT COUNT(*) FROM chosen").fetchone()[0]
+        if priorities:
+            matches = dict(
+                connection.execute(
+                    "SELECT p.parent_id, c.global_rank FROM parents p "
+                    "LEFT JOIN chosen c USING (parent_id) WHERE p.priority = 1"
+                )
+            )
+            priority_metadata["priority_selection"] = {
+                "matched": len(matches),
+                "selected_parent_ids": sorted(k for k, rank in matches.items() if rank is not None),
+                "unselected_parent_ids": sorted(k for k, rank in matches.items() if rank is None),
+                "unmatched_parent_ids": sorted(priorities - matches.keys()),
+            }
         _write_parents(
             connection,
             context,
@@ -723,8 +753,11 @@ def _selection_response(
         quoted_reason = connection.execute("SELECT quote(?)", (selected_reason,)).fetchone()[0]
         rank_join = "LEFT JOIN ranks r USING (parent_id)" if explain_caps else ""
         basket_rank = "r.within_scaffold - 1" if explain_caps else "c.basket_rank"
-        cap_reason = (f"WHEN r.within_scaffold > {config.max_per_scaffold} THEN 'NOT_SELECTED_SCAFFOLD_CAP' "
-                      if explain_caps else "")
+        cap_reason = (
+            f"WHEN r.within_scaffold > {config.max_per_scaffold} THEN 'NOT_SELECTED_SCAFFOLD_CAP' "
+            if explain_caps and isinstance(config, ScaffoldRoundRobinConfig)
+            else ""
+        )
         write_query_parquet(
             connection,
             f"""
@@ -734,6 +767,7 @@ def _selection_response(
                    {basket_rank} AS basket_rank, c.global_rank, NULL AS pareto_front,
                    NULL AS priority_score,
                    CASE {cap_reason} WHEN c.parent_id IS NULL THEN 'NOT_SELECTED_BUDGET'
+                        WHEN p.priority = 1 THEN 'SELECTED_PRIORITY_PARENT'
                         ELSE {quoted_reason} END AS reason_code,
                    p.tie_break_key, {config.seed} AS seed
             FROM parents p LEFT JOIN chosen c USING (parent_id) {rank_join}
@@ -769,6 +803,7 @@ def _selection_response(
             "quota_policy_id": quota_policy_id,
             "strategy": strategy,
             "seed": config.seed,
+            **priority_metadata,
         },
     )
 
@@ -840,7 +875,9 @@ class NativeScaffoldRoundRobinSelectorPlugin:
 class NativeScaffoldRoundRobinSelectorV2Plugin(NativeScaffoldRoundRobinSelectorPlugin):
     """Same selected set; distinguish family cap from total budget for every loser."""
 
-    descriptor = NativeScaffoldRoundRobinSelectorPlugin.descriptor.model_copy(update={"version": "0.2.0"})
+    descriptor = NativeScaffoldRoundRobinSelectorPlugin.descriptor.model_copy(
+        update={"version": "0.2.0"}
+    )
 
 
 __all__ = [

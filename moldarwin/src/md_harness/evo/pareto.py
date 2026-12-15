@@ -262,6 +262,14 @@ def _prism_report_counts(report: Mapping[str, Any]) -> tuple[int, int, set[str]]
             if isinstance(acc, Mapping) and str(acc.get("parent_id") or "").strip():
                 eval_ids.add(str(acc["parent_id"]).strip())
 
+    if "candidate_feedback" in fb:
+        decisions = {r["parent_id"]: r["direction"] for r in fb["candidate_feedback"]}
+        return (
+            len(eval_ids.union(decisions)),
+            sum(d in {"positive", "negative"} for d in decisions.values()),
+            {pid for pid, direction in decisions.items() if direction == "positive"},
+        )
+
     converged_ids: set[str] = set()
     for pid, recs in by_pid.items():
         has_measured = any(str(r.get("evidence_class") or "") == "measured_here" for r in recs)
@@ -319,6 +327,10 @@ def extract_physics_campaign_fitness(
     survivor_rate: float | None = None
     convergence_rate: float | None = None
 
+    if schema == "md-multilevel-physics-rsi/1":
+        campaign_or_feedback = campaign_or_feedback["l0_bundle"]
+        schema = campaign_or_feedback["schema"]
+
     if schema == "md-physics-feedback-bundle/1" or (
         isinstance(campaign_or_feedback.get("candidates"), list)
         and any(
@@ -333,11 +345,13 @@ def extract_physics_campaign_fitness(
         converged_cands = [
             c
             for c in cands
-            if bool(c.get("protocol_converged")) and bool(c.get("l0_passed", True))
+            if c.get("physically_viable") is not None
+            and bool(c.get("protocol_converged")) and bool(c.get("l0_passed", True))
         ]
         converged_count = len(converged_cands)
         validated_survivor_count = sum(
-            1 for c in converged_cands if bool(c.get("physically_viable"))
+            1 for c in converged_cands
+            if bool(c.get("physically_viable")) and c.get("campaign_review_eligible") is not False
         )
         ok_flag = bool(campaign_or_feedback.get("ok", True))
         sauron_passed = (
@@ -379,6 +393,9 @@ def extract_physics_campaign_fitness(
             if isinstance(v, Mapping)
         ]
 
+        feedback = campaign_or_feedback.get("dmta_feedback")
+        if p2c is None and isinstance(feedback, Mapping) and "candidate_feedback" in feedback:
+            p2c = {"dmta_feedback": feedback}
         if p2c is not None:
             evaluated_count, converged_count, val_ids = _prism_report_counts(p2c)
             if "survivor_ids" in campaign_or_feedback and isinstance(
@@ -390,7 +407,10 @@ def extract_physics_campaign_fitness(
                     if str(x).strip()
                 }
                 val_ids &= camp_surv_set
-            if not val_ids and survivors:
+            review = campaign_or_feedback.get("round2_retriage")
+            if isinstance(review, Mapping) and "priority_review_ids" in review:
+                val_ids.intersection_update(review["priority_review_ids"])
+            if not val_ids and survivors and "candidate_feedback" not in (p2c.get("dmta_feedback") or {}):
                 val_ids = {
                     str(s.get("parent_id")).strip()
                     for s in survivors
@@ -476,6 +496,11 @@ def extract_physics_campaign_fitness(
         converged_count = int(
             campaign_or_feedback.get("converged_count") or evaluated_count
         )
+        if "candidate_feedback" in campaign_or_feedback:
+            evaluated_count, converged_count, val_ids = _prism_report_counts(
+                {"dmta_feedback": campaign_or_feedback}
+            )
+            validated_survivor_count = len(val_ids)
         ok_flag = bool(campaign_or_feedback.get("ok", True))
         sauron_passed = (
             bool(sauron_rec.get("passed"))

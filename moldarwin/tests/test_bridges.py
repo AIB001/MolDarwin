@@ -550,6 +550,82 @@ def test_prism_to_cat_veriharness_convergence_and_kinetic_trap_gate(tmp_path: Pa
         MeasurementRecord.from_dict(measurement)
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"method": "MM/PBSA", "ddg": 8.0},
+        {"method": "REST2", "ddg": 8.0},
+        {"method": "pmf", "ddg": 8.0},
+        {"result_type": "prism_pmf", "ddg": 8.0},
+        {"metrics": {"mmpbsa_kcal_mol": -4.0}},
+        {"metrics": {"mmpbsa": -4.0}},
+        {"metrics": {"rest2_exchange_events": 3}},
+        {"metrics": {"pmf_span_kcal_mol": 4.0}},
+        {"delta_g_bind_kcal_mol": -2.0},
+        {"endpoint": "delta_g_bind_kcal_mol", "value": -2.0},
+        {"metrics": {"method": "pmf", "quality_passed": False, "ddg": 8.0}},
+        {"metadata": {"control_gate_passed": False}, "ddg": 8.0},
+        {"status": "protocol_control_failed", "ddg": 8.0},
+        {"topology_l0_passed": False, "ddg": 8.0},
+        {"evidence_class": "predicted_model", "ddg": 8.0},
+        {"converged": False, "ddg": 8.0},
+        {"metrics": {"phase_space_overlap": 0.001, "ddg": 8.0}},
+        {"metrics": {"hysteresis_kcal_mol": 3.0, "ddg": 8.0}},
+        {"ligand_rmsd_angstrom": 5.0, "protein_rmsd_angstrom": 4.0, "contact_occupancy": 0.9},
+        {"rmsd_nm": 0.5, "protein_rmsd_angstrom": 4.0, "contact_occupancy": 0.9},
+    ],
+)
+def test_prism_diagnostics_alone_cannot_change_cascade(tmp_path: Path, fields: dict) -> None:
+    summary = tmp_path / "summary.json"
+    summary.write_text(json.dumps({"records": [{"parent_id": "P", **fields}]}))
+    result = build_prism_to_cat_handoff(summary_paths=[summary])
+    assert result["ok"] and result["measurements"]
+    for measurement in result["measurements"]:
+        assert measurement["evidence_class"] == EVIDENCE_CLASS_PREDICTED
+        assert measurement["metadata"]["diagnostic_only"]
+        if "quality_passed" in fields.get("metrics", {}):
+            assert measurement["metadata"]["quality_passed"] is False
+    feedback = result["dmta_feedback"]
+    assert feedback["falsified_count"] == 0
+    assert feedback["validated_survivor_ids"] == feedback["validated_fep_winners"] == []
+    gates = feedback["molcat_veto_gates"]
+    assert gates["excluded_parent_ids"] == gates["cascade_overrides"] == []
+    assert gates["max_strain_kcal_mol"] is None
+    assert not gates["require_explicit_3d_h"]
+
+
+def test_prism_failed_control_cannot_retire_a_pose_or_taint_a_repeat(tmp_path: Path) -> None:
+    ledger = WorkspaceLedger(tmp_path / "ledger")
+    ledger.init()
+    ledger.add_hypothesis(hypothesis_id="hyp_pose_P", claim="Retain pending validation")
+    failed = tmp_path / "failed.json"
+    failed.write_text(json.dumps({
+        "control_gate": {"passed_gate": False},
+        "records": [
+            {"parent_id": "P", "ddg": 6.0, "protonation_state_id": "bad_control"},
+            {"parent_id": "Q", "ddg": 9.0, "pose_cluster": "bad_pose"},
+        ],
+    }))
+    repeat = tmp_path / "repeat.json"
+    repeat.write_text(json.dumps({"records": [
+        {"parent_id": "P", "ddg": -2.0, "converged": True},
+        {"parent_id": "Q", "ddg": 5.0, "converged": True, "pose_cluster": "confirmed_pose"},
+    ]}))
+    report = build_prism_to_cat_handoff(summary_paths=[failed, repeat], ledger_dir=ledger.root)
+    assert report["ok"]
+    feedback = report["dmta_feedback"]
+    assert set(feedback["raw_falsifications"]) == {"P", "Q"}
+    assert feedback["validated_fep_winners"] == ["P"]
+    assert feedback["molcat_veto_gates"]["excluded_parent_ids"] == ["Q"]
+    assert feedback["molcat_veto_gates"]["retired_protonation_state_ids"] == []
+    assert feedback["molcat_veto_gates"]["retired_pose_clusters"] == ["confirmed_pose"]
+    assert ledger.get_hypothesis("hyp_pose_P").status == "active"
+    assert report["ledger_commit"]["diagnostic_recorded"] == 2
+    (event,) = feedback["falsification_events"]
+    assert len(event["evidence_record_ids"]) == 1
+    assert set(event["evidence_record_ids"]).isdisjoint(report["ledger_commit"]["diagnostic_ids"])
+
+
 def _make_3d_h_sdf_record(
     parent_id: str,
     smiles: str = "CCO",
@@ -945,8 +1021,10 @@ def test_prism_to_cat_vermem_provenance_cascade_falsification_and_disagreement(
 
     fb = handoff["dmta_feedback"]
     assert fb["schema"] == DMTA_FEEDBACK_SCHEMA
+    assert set(fb["raw_falsifications"]) == {"cand_diverged", "cand_trap", "cand_unbind"}
+    assert "HYSTERESIS_EXCEEDED" in fb["raw_falsifications"]["cand_diverged"]["codes"]
+    assert "HYSTERESIS_EXCEEDED" not in fb["falsification_codes"]
     assert set(fb["molcat_veto_gates"]["excluded_parent_ids"]) == {
-        "cand_diverged",
         "cand_trap",
         "cand_unbind",
     }

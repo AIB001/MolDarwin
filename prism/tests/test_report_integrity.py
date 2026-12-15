@@ -64,15 +64,16 @@ def test_missing_and_contradictory_flags_fail_closed():
     assert "failed_control_gate_passed" in inspect_report(report)[0]
 
 
-def test_late_failed_edge_overrides_first_valid_record():
+def test_late_failed_edge_vetoes_network_estimate_but_not_independent_edges():
     edges = [
         {"from_id": "a", "to_id": "b", "converged": True, "topology_l0_passed": True},
         {"from_id": "c", "to_id": "b", "converged": True, "topology_l0_passed": False},
     ]
     for network in ({}, {"relative_dg_kcal_mol": {"b": 0.0}, "network_converged": True}):
         report = compile_prism_bridge_summary(fep_edges=edges, fep_network=network)
-        rec = report["records"][0]
-        assert rec["converged"] is rec["topology_l0_passed"] is False
+        expected = [False] if network else [True, False]
+        assert [row["converged"] for row in report["records"]] == expected
+        assert [row["topology_l0_passed"] for row in report["records"]] == expected
         assert "failed_topology_l0_passed" in inspect_report(report)[0]
 
 
@@ -114,7 +115,7 @@ def test_original_failure_and_network_veto_survive_aggregation():
         fep_network={"network_converged": False},
     )
     assert report["records"][0]["status"] == "failed_quality_check"
-    assert all(not row["converged"] for row in report["records"])
+    assert [row["converged"] for row in report["records"]] == [False, True, False]
     assert "failed_network_convergence" in inspect_report(report)[0]
 
 
@@ -172,9 +173,13 @@ def test_aggregated_estimator_provenance_is_order_independent(network, other):
     ]
     for ordered in (edges, edges[::-1]):
         report = compile_prism_bridge_summary(fep_edges=ordered, fep_network=network)
-        specific = other.strip() == "private-a"
-        assert report["records"][0].get("estimator") == ("private-a" if specific else None)
-        assert report_signals(report)["estimator_coverage"] == float(specific)
+        if network:
+            specific = other.strip() == "private-a"
+            assert report["records"][0].get("estimator") == ("private-a" if specific else None)
+            assert report_signals(report)["estimator_coverage"] == float(specific)
+        else:
+            assert [r.get("estimator") for r in report["records"]] == [e["estimator"].strip() or None for e in ordered]
+            assert report_signals(report)["estimator_coverage"] == (1.0 if other.strip() else 0.5)
         assert ("mixed_estimators" in inspect_report(report)[1]) == (other == "private-b")
         details = review_details(report, ["mixed_estimators"])
         assert "private" not in json.dumps(details)

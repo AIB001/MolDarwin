@@ -19,9 +19,9 @@ Do **not** parallelize dependent handoffs before upstream bridge validation pass
 
 ## 2. Autonomous GPU Topology Planning & Lifecycle Governance
 
-- **Always run `md-gpu plan --workload <md|fep|docking> --n-tasks <N> --json` first** so MolDarwin autonomously detects GPU count, free VRAM, utilization, CPU cores, and Blackwell `sm_120` architecture—computing optimal `slots_per_gpu` (e.g., 2 concurrent MD trajectories per 48–96 GB GPU), `omp_threads_per_job`, CPU-GPU pipeline overlap, and safe GROMACS/FEP/docking flags without manual tuning.
-- Allocate GPU slots via `md-gpu lease --slots-per-gpu auto --workload <md|fep|docking>` before launching GPU docking (`molcat`) or dynamics (`prism`), and release leases cleanly on completion.
-- Run multi-hour PRISM MD/FEP drivers detached via `md-job launch|status|wait` so long compute never blocks or times out an interactive agent turn.
+- **Always run `md-gpu plan --workload <md|fep|mmpbsa|pmf|rest2|docking> --n-tasks <N> --json` first** so MolDarwin autonomously detects GPU count, free VRAM, utilization, CPU cores, and Blackwell `sm_120` architecture—computing optimal `slots_per_gpu` (e.g., 2 concurrent MD trajectories per 48–96 GB GPU), `omp_threads_per_job`, CPU-GPU pipeline overlap, and safe GROMACS/FEP/docking flags without manual tuning.
+- Give each job one GPU lease owner. Use `md-gpu lease` for direct GPU commands and release the lease on completion. When `prism-runner` manages the lease, avoid reserving the same slots in `md-subagent`.
+- Use `prism-runner capabilities` to select the interface. For a detached PRISM simulation, request `--execute-driver` and preserve the job ID and jobs directory. A successful launch with `status=running` still needs `prism-runner status JOB_ID` or `prism-runner wait JOB_ID` and a verified method readout before interpretation.
 - Keep agent turns lean and high-leverage: use atomic tools (`md-sar triage`, batched SDF docking) rather than multi-turn ad-hoc boilerplate scripts, and never micromanage adaptive exploration with rigid fixed round counts.
 
 ## 3. Bounded Receipt Consumption (`<=3 KB`)
@@ -36,7 +36,16 @@ Do **not** parallelize dependent handoffs before upstream bridge validation pass
 
 When literature, docking/ADMET, and physics simulations disagree:
 
-1. **Preserve the conflict**: never silently overwrite prior measurements or average incompatible scores across evidence classes.
-2. **Rank by physical fidelity & provenance**: run `md-verifier resolve-disagreement` (converged `measured_here` FEP/MD > validated experimental crystal/assay provenance > `predicted_model` docking/ADMET > unreviewed `literature`) and `md-verifier challenge-consensus` to expose shared shortcut/literature/convergence blind spots.
-3. **Inspect failure modes & cascade premises**: check protonation state, tautomer, metal coordination, pose drift, or assay mismatch; retire falsified premises in `md-ledger` so dependent hypotheses cascade cleanly.
-4. **Verify final deliverables**: run `md-verifier audit-evidence` before concluding so every claimed metric carries a hash-verified disk/ledger evidence receipt.
+1. Preserve original measurements, methods, controls, scope, candidate IDs and source hashes. Keep incompatible observations separate.
+2. Use `md-verifier resolve-disagreement` and `md-verifier challenge-consensus` to identify conflicts and common blind spots. Check for assay mismatch, protonation, metal coordination and drift. A simulation cannot replace experimental evidence.
+3. Run `md-verifier audit-evidence` before delivery. Retain the independent verdict and include unresolved questions.
+
+## 5. Return Physics RSI results to both specialists
+
+Use one authoritative input per campaign. Prefer `md-evo physics-rsi --campaign CAMPAIGN --output-dir physics --json` for a completed campaign. For an isolated handoff substitute `--handoff feedback.json`, or use `--ledger-dir L` for a dedicated ledger. Keep campaign IDs distinct. Check the L0 review reasons before using any decision.
+
+- L0 checks evidence and classifies support, falsification and unresolved results. L1 proposes recurring findings and playbook changes. Review them before applying any update.
+- L2 produces tool rewards and router calibration from eligible observations. Check sample sufficiency and score conventions before supplying `--route-uncertainty --router-calibration physics/router_calibration.json` to `md-bridge cat-to-prism`. L3 evaluates proposed verifier changes. A report alone changes no installed policy.
+- Send `physics/dmta_feedback.json` to both specialists. For multiple campaigns select only the matching file from `campaign_files`. Retain the full parent-to-source mapping, including vetoed candidates.
+- Ask MolCat to run `molcat init-cascade --prism-feedback FILE --output next.json --json`. Inspect exclusions, unresolved requests and post-gate tie breaks. Validate the plan and verify the next run separately.
+- Ask MolOrigin to run `molorigin review-feedback BUNDLE --prism-feedback FILE --shortlist SHORTLIST.tsv --output queue.json`. Check counterevidence for positive signals, recheck reported support for negative signals and resolve unknown identities or protocols. Review the queue before changing any dossier.

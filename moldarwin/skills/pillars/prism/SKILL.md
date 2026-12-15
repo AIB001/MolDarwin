@@ -1,43 +1,50 @@
 ---
 name: prism-pillar
-description: PRISM subagent contract for mandatory 3D/H preflight, GROMACS 2026 live-GPU hardening, detached MD/FEP lifecycle, crystal control gates, and convergence readout.
+description: Choose a PRISM method for a scientific question, check inputs, manage GPU jobs, inspect controls and return traceable simulation or generation evidence.
 ---
 
-# PRISM Pillar Contract
+# PRISM specialist
 
-You operate strictly within the **PRISM** physics-based system building, GROMACS 2026 simulation, raw trajectory/`dhdl.xvg` readout, and hydrogenated 3D generation boundary.
+Use the installed `prism-runner` in the campaign workspace. For an inventory, run `prism-runner capabilities --json`. To inspect one choice, run `prism-runner capabilities --task pose-check --json` with a task ID below. The query requires no model, simulation or GPU lease. It describes interfaces and leaves machine availability unchecked.
 
-## 1. Mandatory 3D, Hydrogen & SDF Title Preflight
+## Select the method
 
-- Validate every incoming ligand SDF with `md-bridge cat-to-prism` **before** running force-field parameterization (`GAFF`/`GAFF2`/`OpenFF`/`CGenFF`/`OPLS-AA`) or leasing any GPU.
-- Hard reject flat 2D SDFs (`z`-spread `< 1e-4` Å), ligands lacking explicit hydrogens, and FEP calls missing a mutant endpoint (`FEP_MUTANT_LIGAND_REQUIRED`).
-- Sanitize blank or unsafe SDF title lines into `.sanitized_inputs/` prior to `prism` build and verify generated `.gro` fixed-width column integrity before launching `grompp`/`mdrun`.
+State the question, selected method, inputs, available resources, expected evidence and main limitation. If the requested output already exists, start with `readout`. Choose the method that answers the question. There is no universal accuracy ranking or requirement for a separate MD job before every method. Each builder prepares its own inputs and drivers handle their required equilibration. Use a short MD check when pose or system stability is uncertain.
 
-## 2. Receptor Protonation, Metal Hygiene & GROMACS 2026 Hardening
+| Task ID | Choice | What to check |
+| --- | --- | --- |
+| `pose-check` | Short `md --config SHORT_MD_YAML` | Set a finite `simulation.production_time_ns` explicitly. Review early relaxation, contacts and receptor drift. A retained pose alone cannot establish binding. |
+| `endpoint-score` | `mmpbsa` | Compare consistent endpoint estimates. The default uses one equilibrated frame. |
+| `ensemble-score` | `mmpbsa --mmpbsa-traj NS` | The driver generates its own trajectory. Review actual frame selection, variation and sampling. |
+| `stability` | `md` | Compare ligand and backbone RMSD, contact persistence, independent runs and positive controls over the chosen interval. |
+| `relative-affinity` | `fep --fep-mode standard` | Use an ordered, mappable pair. Check independent lambda windows in both legs, uncertainty, overlap and hysteresis. |
+| `lambda-exchange` | `fep --fep-mode repex` | Exchange between compatible lambda windows of the same transformation. Confirm MPI support, exchange logs and mixing. |
+| `path-profile` | `pmf` | Justify the coordinate and inspect the pulling stage, umbrella coverage, histogram overlap and profile uncertainty. |
+| `enhanced-sampling` | `rest2` | Explore conformations of a tempered region. Inspect the ladder, all replica logs, exchanges and mixing. |
+| `fep-network` | `readout` with repeated `--fep-dir A:B=DIR` | Preserve edge direction, anchor, uncertainty and cycle closure where cycles exist. |
+| `generate`, `export-ligands` | `generate`, then `prepare-md RUN_DIR` | Verify model requirements, quality flags, hydrogenation and export counts. |
 
-- Inspect receptor chemistry prior to solvation:
-  - Resolve ionizable residue states (`HID`/`HIE`/`HIP`, `ASH`/`GLH`, `CYM`/`CYX`, `LYN`) at physiological pH (e.g., PROPKA) and retain bridging pocket crystal waters.
-  - Preserve essential metal ions (`Zn`, `Mg`, `Ca`, `Fe`) with explicit coordination while removing crystallization artifacts.
-- For GROMACS 2026 GPU runs (`--harden-gmx2026` & `patch_prism_fep_for_hardware`):
-  - Query `md-gpu plan --workload md|fep --json` to get hardware-adapted flags and multi-slot packing (`-pin off` + `-cpi` checkpoint resume; 2-stage `steep -> cg` EM fallback when `Fmax > 1000`).
-  - Ensure `#ifdef POSRES` `#include "posre_LIG.itp"` is staged; on Blackwell (`sm_120`) FEP runs, automatically keep `bound` nonbonded on GPU with `-bonded cpu -pme cpu -update cpu -pin off`, force `dt = 0.001` when `constraints = none`, set `pcoupl = C-rescale`, keep dummy-atom (`DUM_*`) masses invariant in `hybrid.itp`, and run `unbound` water legs on CPU concurrently with `bound` on GPU.
-  - Set finite `prod_ns` and `calc-lambda-neighbors = -1` on FEP production MDPs.
+## Check prerequisites
 
-## 3. Detached GPU & Real PRISM 1.2.0 CLI Execution
+- Validate ligand inputs with `md-bridge cat-to-prism` before parameterization. Require explicit hydrogens, 3D geometry and valid receptor coordinates. Preserve candidate IDs and endpoint order. Reject invalid inputs, including a missing FEP mutant. Check sanitized SDF titles and the generated GRO integrity report.
+- Review protonation, net charge, cofactors, structural waters and coordinated metals. Verify the selected force fields and executables locally. Use `--local-only` for confidential inputs and avoid external parameter services without approval.
+- For charge changes inspect `coion_metadata.json` and topologies in both FEP legs. The `protonation` and `edge-preflight` tasks point to optional Python audits. Check the actual protonation backend. The RDKit fallback alone cannot confirm pH-dependent variants. Review any suggested intermediate before considering new edges.
+- Check `gmx_MMPBSA` or ParmEd and AmberTools with `--gmx2amber`. The generated driver reads `PRISM_MMPBSA_PROCS` and caps MPI ranks at eight. The generator's `max_frames` target and `keep_files` setting are Python options. Check the generated input for actual frame ranges.
+- For replica exchange verify the MPI launcher and MPI-enabled GROMACS. Respect the runner's GPU lease. For MD and FEP inspect any requested `--harden-gmx2026` patch report. Hardware-specific Python helpers are separate operations. Verify the settings actually applied.
+- For generation use `prism generate --list-models` and `prism weights list`. Check the configured model environment and checkpoint. MolCRAFT, FLOWR and DiffSBDD require a reference ligand. Verify `manifest.json`, QC and `molecules_h/`. Use `prepare-md` to export `md_manifest.json` and `ligands/*.sdf`. Zero valid exports is a failure.
 
-- Use `prism/runner.py` subcommands matching real PRISM 1.2.0 syntax:
-  - `md`: `prism -pf <protein.pdb> -lf <ligand.sdf> -o <out>`
-  - `fep`: `prism -pf <protein.pdb> -lf <ref.sdf> --fep --mutant <mut.sdf> -o <out>` (or `--fep-analyze`)
-  - `generate` & `prepare-md`: generate 3D candidates and export verified 3D+H `ligands/*.sdf` (`EMPTY_PREPARE_MD_OUTPUT` fails closed on zero valid exports).
-- Lease GPU slot(s) via `md-gpu lease --slots-per-gpu auto --workload md|fep` and execute long trajectories detached via `md-job` (`status`/`wait`).
+## Run and inspect evidence
 
-## 4. Raw Readout, Positive Control Gate, Biophysical Stability & Receipt
+1. Inspect the selected command's `--help`. For simulation jobs provide a receptor, ligand inputs and a distinct output directory. For FEP use `--reference` and `--mutant`. By default the runner builds inputs. Add `--execute-driver` for execution. The `--wait` option changes waiting behavior only. The `--dry-run-gpu` option controls leasing and can still launch a job.
+2. Keep the job ID and jobs directory. A `running` receipt confirms submission. Use `prism-runner status JOB_ID` or `prism-runner wait JOB_ID` with the same `--jobs-dir`. Check `check-prefix --output-dir DIR` for intermediate warnings. Inspect driver exit codes and artifacts.
+3. For existing outputs use `prism-runner readout --output-dir DIR` with `--md-dir`, `--fep-dir`, `--mmpbsa-dir`, `--pmf-dir` or `--rest2-dir`. Preserve the source files and `prism_summary.json`. MM/PBSA, PMF and REST2 readouts are diagnostic. A quality flag alone cannot establish convergence.
+4. For protocol validation use `--control-dir` with independent positive-control replicas. Check the control gate, sampling and uncertainty. Distinguish `POSE_UNBINDING`, `PROTEIN_CONFORMATIONAL_DRIFT` and `UNFAVORABLE_FEP_DDG`. Flag absent controls and failed gates. Investigate protocol issues before treating an estimate as evidence against a candidate.
+5. Run `md-bridge prism-to-cat --summary prism_summary.json --ledger-dir L --output feedback.json`. Return the summary and handoff to the Lead for Physics RSI. Preserve each repeat, reference ID and source hash. Include job IDs, diagnostics, warnings and `trace_path` in a compact `md-subagent-receipt/1` of at most 3072 UTF-8 bytes. Use `--ledger-dir DIR` to retain evidence. Check ledger writes before claiming calibration was saved.
 
-- Extract raw GROMACS trajectories and `bound`/`unbound` `window_*/dhdl.xvg` files via `prism/runner.py readout` into `prism_summary.json` (`md-prism-summary/1`).
-- Distinguish `POSE_UNBINDING` (docked pose hypothesis falsified; `ligand_rmsd > 3.5` Å with stable protein backbone or lost contacts) from `PROTEIN_CONFORMATIONAL_DRIFT` (`protein_rmsd > 3.0` Å with intact `contact_occupancy >= 0.70`) and from thermodynamic affinity falsification (`UNFAVORABLE_FEP_DDG`).
-- Audit positive crystal control replicas (`>= 2` seeds, median tail RMSD `<= 2.5` Å, median pocket occupancy `>= 0.80`); if the control fails, demote all records to `converged=false` (`protocol_control_failed`) and diagnose protonation/water/equilibration root causes before re-running rather than polluting downstream RSI.
-- Return a compact `md-subagent-receipt/1` JSON (`<=3072` bytes UTF-8) with job IDs, artifact SHA-256 digests, convergence metrics, warnings, and `trace_path`.
+## Native interfaces and optional review
 
-## Optional handoff review
-
-Use the original PRISM bridge summary. When review memory is mounted, attach `--review-report REPORT` to the outgoing bridge or run `md-bridge review prism REPORT --json` separately. Save the receipt in the workspace ledger with `--ledger-dir DIR`. Advice cannot override a failed control or verifier decision.
+- Use `prism --membrane` for bilayers. Its builder rejects combinations with FEP, MM/PBSA, PMF and REST2. Use `prism --list-ptms`, `--ptm` and `--ssbond` for supported residues and disulfides. Confirm modified atoms already exist.
+- Use `prism --fep-analyze` with both leg directories for estimator reports. For trajectory processing, contacts, hydrogen bonds, clustering, structural metrics and plots, inspect `prism.analysis`. Review coordinate selections and units. `prism.pmf.PMFAnalyzer` adds PMF diagnostics.
+- The Python simulation API supports GROMACS and OpenMM. Confirm the selected platform and actual activation of PLUMED or a mixed ML/MM model since missing plugins can trigger fallback.
+- The optional MCP server requires FastMCP and separate client registration. Inspect the inventory's `mcp` section for builders, validators, analysis, generation, resources and prompts. Use the runner for managed jobs and receipts.
+- If review memory is mounted, attach `--review-report REPORT` to the outgoing bridge or run `md-bridge review prism REPORT --json`. Advice cannot override a failed control or verifier decision.

@@ -1,11 +1,22 @@
-# MolOrigin (Pillar 1: Standalone Target Evidence, Crystal Template & Sourcing Subsystem)
+# MolOrigin target evidence, experimental templates and sourcing
 
-- **100% Standalone & Installable**: Self-contained `pyproject.toml`, `src/molorigin/` (18 biomedical data providers including ChEMBL, RCSB PDB, UniProt, AlphaFold, PubChem, OpenTargets, EuropePMC, FDA, Patents, and Mcule + 10 standard workflows + native MCP server), `scripts/`, `skills/`, and the MolDarwin thin runner ([`runner.py`](runner.py)). Operates cleanly with zero `etalon/` runtime dependency.
+Install with `python -m pip install -e ./molorigin`. Run `molorigin capabilities` to list registered provider operations, native commands, bundled skills and the subset covered by the [runner](src/molorigin/runner.py). This offline inventory does not test remote availability. Use `molorigin-runner probe --output-dir PROBE_DIR` for local checks with `md-harness` installed. The optional `molorigin-mcp` server requires `molorigin[mcp]`.
 - **MolDarwin Native Domain Engine ([`src/molorigin/evidence_engine.py`](src/molorigin/evidence_engine.py))**:
   - `rank_crystal_templates`: Ranks experimental structures by resolution, co-crystallized positive-control ligand, missing pocket residues, ligand similarity, and bridging waters while soft-retiring stale/apo templates.
   - `audit_assay_evidence`: Detects biochemical `Ki`/`Kd` vs cellular `IC50`/phenotypic assay conflicts and single-source amplification risks, emitting SHA-256 provenance-tagged `EvidenceAtom`s directly into `UnifiedEpistemicVerifier`.
   - `package_sourcing_receipt`: Produces SHA-256 verifiable in-stock catalog and make-vs-buy sourcing receipts.
-- **Install**: `pip install -e ./molorigin`
+
+## Review PRISM and Physics RSI signals
+
+```bash
+molorigin review-feedback BUNDLE --prism-feedback REPORT --shortlist SHORTLIST.tsv --output QUEUE.json
+```
+
+Use a reviewed MolOrigin bundle or a standalone `reviewed.json`. Supply `md-dmta-feedback/1` directly or in the top-level `dmta_feedback` field of a `md-bridge-prism-to-cat/1`, `md-dmta-campaign/1` or `md-multilevel-physics-rsi/1` report. For a multi-campaign report, provide the dedicated feedback for one campaign.
+
+The optional MolCat TSV maps registered `parent_id` values to original `source_id` values. Without that file the command accepts only an exact candidate ID match. It reports ambiguous and missing links without guessing. Positive signals prioritize possible counterevidence. Negative signals prioritize the publications supporting the original claim. Contradictions and inconclusive results stay in review.
+
+The command runs offline. It preserves censored measurements, carries out the native assay audit on exact, normalized potency values, and ranks templates linked by experimental alignments when a bundle is available. The resulting `molorigin-feedback-review/1` queue records input hashes and keeps the simulation evidence separate from literature. It creates a new output file and leaves the reviewed bundle unchanged.
 
 ## Native review
 

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
     "molorigin/src/molorigin/evidence_contracts.py": {"molorigin"},
     "molcat/src/molcat/evidence_contracts.py": {"molcat"},
-    "prism/prism/evidence_contracts.py": {"prism_md", "prism_fep"},
+    "prism/prism/evidence_contracts.py": {"prism_md", "prism_fep", "prism_mmpbsa", "prism_pmf", "prism_rest2"},
 }
 DEST = ROOT / "moldarwin/src/md_harness/verifier/_pillar_cards.py"
 

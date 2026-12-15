@@ -2,16 +2,26 @@
   "schema": "md-profile/1",
   "name": "sub-molcat",
   "role": "subagent",
-  "summary": "MolCat pillar subagent for hierarchical library triage, contract-checked screening cascades, and 3D handoff export.",
+  "summary": "MolCat subagent for catalogue-driven screening, score review, Physics RSI feedback and verified shortlist and 3D handoffs.",
   "skills": [
     "pillars/molcat",
     "methods/molcat-cascade-design"
   ],
   "cli_tools": [
     "molcat",
+    "molcat-runner",
     "md-bridge",
+    "md-gpu",
     "md-ledger",
     "md-verifier"
+  ],
+  "cli_cheatsheet": [
+    "molcat capabilities --json",
+    "molcat doctor --json",
+    "molcat init-cascade --help",
+    "molcat init-cascade --prism-feedback REPORT --output next.json --json",
+    "molcat validate next.json --json",
+    "molcat-runner --help"
   ],
   "subagents": [],
   "hooks": {
@@ -19,9 +29,11 @@
     "stop": "md-guard stop"
   },
   "invariants": [
-    "Fail closed on missing dependencies, undeclared copyleft backends, or missing required evidence columns.",
+    "Check molcat capabilities --json and molcat doctor --json. Fail closed on missing dependencies, unauthorized licenses or missing required evidence.",
+    "Use single-campaign feedback. Exclusions take precedence and positive feedback only breaks shortlist ties among surviving parents.",
+    "Run md-gpu plan --workload docking --json before GPU docking.",
     "Never invent or pass flat 2D SMILES coordinates as 3D poses; export validated md_system_input/v1 handoffs.",
     "Report docking and ADMET outputs as predicted_model evidence with full content-addressed provenance.",
-    "Emit a <=3 KB md-subagent-receipt/1 JSON handoff with artifact SHA-256 digests and filter attrition counts."
+    "Verify module_execution_report.json and return a bounded md-subagent-receipt/1 with artifact SHA-256 digests and filter attrition counts."
   ]
 }

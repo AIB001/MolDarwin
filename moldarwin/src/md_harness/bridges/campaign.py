@@ -9,12 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
+from md_harness.physics_feedback import candidate_feedback, evidence_item
 from md_harness.verifier.critic import audit_deliverable_evidence
 
 from .cat_to_origin import build_cat_to_origin_manifest
 from .cat_to_prism import (
+    _SMILES_PROP_KEYS,
     DEFAULT_MIN_Z_SPREAD,
     _parse_numeric_value,
+    _source_fields,
     attach_artifact_idempotent,
     sha256_bytes,
     sha256_file,
@@ -78,16 +81,43 @@ def _extract_candidate_pose_cluster(
     return None
 
 
-def _has_favorable_measured_override(parent_id: str, ledger: WorkspaceLedger) -> bool:
-    for meas in ledger.list_measurements(
-        parent_id=parent_id, evidence_class=EVIDENCE_CLASS_MEASURED, view="active"
-    ):
-        num = _parse_numeric_value(meas.value)
-        if num is None:
+def _review_priorities(
+    report: Mapping[str, Any] | None, excluded: set[str]
+) -> tuple[set[str], set[str]]:
+    """Match positive calls to this handoff. Only a favorable FEP call can override routing."""
+    if not report or not report.get("ok") or not report.get("dmta_feedback"):
+        return set(), set()
+    feedback = report["dmta_feedback"]
+    requested = set(feedback.get("positive_parent_ids") or []) - excluded
+    if not requested:
+        return set(), set()
+    rows = feedback.get("candidate_feedback") or []
+    requested.difference_update(row["parent_id"] for row in rows if row["direction"] != "positive")
+    measured: dict[str, list[dict[str, Any]]] = {}
+    for m in report.get("measurements") or []:
+        meta = m.get("metadata") or {}
+        if (
+            m["parent_id"] in requested
+            and m.get("evidence_class") == EVIDENCE_CLASS_MEASURED
+            and not meta.get("diagnostic_only")
+        ):
+            measured.setdefault(m["parent_id"], []).append(
+                evidence_item(m["endpoint"], m["value"], m["source"], meta, True)
+            )
+    priority: set[str] = set()
+    overrides: set[str] = set()
+    for row in rows:
+        pid = row["parent_id"]
+        if pid not in measured:
             continue
-        if meas.endpoint in {"fep_ddg_kcal_mol", "fep_dg_kcal_mol"} and num <= 0.0:
-            return True
-    return False
+        matching = [m for m in measured[pid] if m in (row.get("evidence") or [])]
+        decision = candidate_feedback(pid, matching, [])
+        codes = set(decision["codes"]).intersection(row.get("codes") or [])
+        if decision["direction"] == "positive" and codes:
+            priority.add(pid)
+            if "FAVORABLE_FEP_DDG" in codes:
+                overrides.add(pid)
+    return priority, overrides
 
 
 def run_dmta_campaign(
@@ -328,6 +358,7 @@ def run_dmta_campaign(
     # ------------------------------------------------------------------
     # Stage 4: Round-2 Re-Triage + Sourcing Packaging + Sauron Audit
     # ------------------------------------------------------------------
+    round1_reject_cheap_count = len(reject_cheap_ids)
     if round2_candidates:
         stage4_round2_preflight = preflight(round2_candidates)
         record("cat_to_prism_round2", "STAGE4_ROUND2_PREFLIGHT_FAILED", stage4_round2_preflight)
@@ -376,10 +407,24 @@ def run_dmta_campaign(
                     "properties": {"canonical_smiles": rec.get("canonical_smiles") or ""},
                 },
             )
+    rejected_round2: set[str] = set()
     if stage4_round2_preflight is not None:
+        rejected_round2 = {
+            str(rec["parent_id"])
+            for rec in stage4_round2_preflight.get("rejected") or []
+            if rec.get("parent_id")
+        }
         for rec in stage4_round2_preflight.get("accepted") or []:
-            candidate_pool[str(rec["parent_id"])] = dict(rec)
-    if not candidate_pool:
+            pid = str(rec["parent_id"])
+            rejected_round2.discard(pid)
+            candidate_pool[pid] = {**_source_fields(candidate_pool.get(pid, {})), **rec}
+    priority_ids, router_overrides = _review_priorities(
+        stage3_report if candidate_pool else None, excluded_parents
+    )
+    # Never repopulate an empty preflight with unvalidated or stale ledger entries.
+    if not candidate_pool and not (
+        stage1_report or r1_inputs or round2_candidates or prism_generation_manifest
+    ):
         for cand in ledger.list_candidates(unique=True):
             candidate_pool[cand.parent_id] = {
                 "parent_id": cand.parent_id,
@@ -397,6 +442,8 @@ def run_dmta_campaign(
         strain_val = _extract_candidate_strain(pid, entry, ledger)
         reasons: list[str] = []
 
+        if pid in rejected_round2:
+            reasons.append("ROUND2_PREFLIGHT_REJECTED")
         if pid in excluded_parents:
             reasons.append("EXCLUDED_BY_PRISM_FALSIFICATION")
         if prot_id and prot_id in retired_prots:
@@ -412,7 +459,7 @@ def run_dmta_campaign(
         if short_hyp is not None and short_hyp.status in {"falsified", "gated", "superseded"}:
             reasons.append(f"SHORTLIST_HYPOTHESIS_{short_hyp.status.upper()}")
 
-        if pid in reject_cheap_ids and not _has_favorable_measured_override(pid, ledger):
+        if pid in reject_cheap_ids and pid not in router_overrides:
             reasons.append("UNCERTAINTY_ROUTER_REJECT_CHEAP")
 
         if (
@@ -425,7 +472,7 @@ def run_dmta_campaign(
         cand_ledger = ledger.get_candidate(pid)
         smiles_str = cand_ledger.smiles if cand_ledger is not None else None
         if not smiles_str and isinstance(entry.get("properties"), Mapping):
-            for sk in ("parent_smiles", "canonical_smiles", "SMILES", "smiles"):
+            for sk in _SMILES_PROP_KEYS:
                 sv = entry["properties"].get(sk)
                 if isinstance(sv, str) and sv.strip():
                     smiles_str = sv.strip()
@@ -435,6 +482,7 @@ def run_dmta_campaign(
             vetoed_candidates.append(
                 {
                     "parent_id": pid,
+                    **_source_fields(entry),
                     "smiles": smiles_str,
                     "protonation_state_id": prot_id or None,
                     "pose_cluster": pose_cluster,
@@ -447,6 +495,7 @@ def run_dmta_campaign(
             survivors.append(
                 {
                     "parent_id": pid,
+                    **_source_fields(entry),
                     "smiles": smiles_str,
                     "protonation_state_id": prot_id or None,
                     "pose_cluster": pose_cluster,
@@ -458,16 +507,29 @@ def run_dmta_campaign(
                 }
             )
 
+    # Stable review ordering only, after applying every veto. Scores stay unchanged.
+    survivors.sort(key=lambda s: s["parent_id"] not in priority_ids)
     survivor_ids = [s["parent_id"] for s in survivors]
+    campaign["dmta_feedback"] = dmta_feedback
+    campaign["round2_retriage"] = {
+        "molcat_cascade_executed": False,
+        "priority_review_ids": [pid for pid in survivor_ids if pid in priority_ids],
+        "soft_router_override_ids": [
+            pid for pid in survivor_ids if pid in reject_cheap_ids and pid in router_overrides
+        ],
+    }
 
     # Optional Stage 4b: package surviving SMILES shortlist via cat-to-origin bridge.
     survivors_with_smiles = [s for s in survivors if s.get("smiles")]
     if package_sourcing and survivors_with_smiles:
         with shortlist_tsv.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=["parent_id", "smiles"], delimiter="\t")
+            fields = ["parent_id", "smiles"]
+            if any(s.get("source_id") for s in survivors_with_smiles):
+                fields.append("source_id")
+            writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
             writer.writeheader()
             for item in survivors_with_smiles:
-                writer.writerow({"parent_id": item["parent_id"], "smiles": item["smiles"]})
+                writer.writerow({key: item.get(key) for key in fields})
         stage4_sourcing = build_cat_to_origin_manifest(
             shortlist_tsv,
             package_dir=out_root / "sourcing_package",
@@ -518,7 +580,7 @@ def run_dmta_campaign(
             "round1_accepted_count": stage2_report["accepted_count"] if stage2_report else 0,
             "round1_accept_high_conf_count": len(accept_high_conf_ids),
             "round1_prism_escalated_count": len(prism_escalation_ids),
-            "round1_reject_cheap_count": len(reject_cheap_ids),
+            "round1_reject_cheap_count": round1_reject_cheap_count,
             "prism_falsified_count": (dmta_feedback["falsified_count"] if dmta_feedback else 0),
             "round2_survivor_count": len(survivors),
             "round2_vetoed_count": len(vetoed_candidates),

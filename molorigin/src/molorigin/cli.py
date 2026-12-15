@@ -25,6 +25,16 @@ def build_parser():
     )
     parser.add_argument("--no-cache", action="store_true", help="Disable response cache")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
+    caps = sub.add_parser("capabilities", help="Describe native and runner interfaces offline")
+    caps.add_argument("--json", action="store_true", help="JSON is the default output")
+    feedback = sub.add_parser(
+        "review-feedback", help="Review PRISM or Physics RSI feedback against local evidence"
+    )
+    feedback.add_argument("bundle", type=Path, help="MolOrigin bundle or reviewed JSON")
+    feedback.add_argument("--prism-feedback", type=Path, required=True)
+    feedback.add_argument("--shortlist", type=Path, help="MolCat parent_id/source_id TSV")
+    feedback.add_argument("--output", type=Path, help="Write a new review queue JSON")
+    feedback.add_argument("--json", action="store_true", help="JSON is the default output")
     audit = sub.add_parser("audit-evidence", help="Audit one entity's local records offline")
     audit.add_argument("entity_id")
     audit.add_argument("records", type=Path, help="JSON array of assay records")
@@ -152,9 +162,62 @@ def build_parser():
     return parser
 
 
+def capabilities():
+    """Report registered interfaces without opening a network client."""
+    from .providers import PROVIDERS
+    from .runner import build_parser as runner_parser
+    from .skills import list_skills
+    from .workflows.feedback import ENVELOPES, FEEDBACK_SCHEMA
+
+    def commands(parser):
+        sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+        return sorted(sub.choices)
+
+    return {
+        "ok": True,
+        "schema": "md-molorigin-capabilities/1",
+        "commands": commands(build_parser()),
+        "feedback_schemas": [FEEDBACK_SCHEMA, *sorted(ENVELOPES)],
+        "runner": {
+            "entry": "molorigin-runner",
+            "requires": "md-harness",
+            "commands": commands(runner_parser()),
+            "scope": "Bounded retries, local probes and compact workspace receipts.",
+        },
+        "methods": {
+            "discovery": "List sources and inspect query schemas, access and download plans.",
+            "collection": "Collect public target, structure, assay and publication evidence.",
+            "review": "Retain conflicting identities, censored measurements and assay contexts.",
+            "review-feedback": "Recheck simulation signals against a local reviewed bundle.",
+            "structures": "Separate experimental templates, computed conformers and AF3 models.",
+            "sourcing": "Inspect catalog snapshots. Live stock and delivery need confirmation.",
+        },
+        "mcp": {"entry": "molorigin-mcp", "requires": "molorigin[mcp]"},
+        "skills": [row["name"] for row in list_skills()["skills"]],
+        "providers": {
+            name: {"query": sorted(provider.operations), "download": sorted(provider.downloads)}
+            for name, provider in sorted(PROVIDERS.items())
+        },
+        "scope": "Evidence acquisition and review. Simulations cannot validate activity.",
+    }
+
+
 def main(argv=None):
     try:
         args = build_parser().parse_args(argv)
+        if args.command == "capabilities":
+            print(json.dumps(capabilities(), indent=2))
+            return 0
+        if args.command == "review-feedback":
+            from .workflows.feedback import review_feedback
+
+            result = review_feedback(args.bundle, args.prism_feedback, shortlist=args.shortlist)
+            output = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False)
+            if args.output:
+                with args.output.open("x", encoding="utf-8") as file:
+                    file.write(output + "\n")
+            print(output)
+            return 0
         if args.command == "audit-evidence":
             from .evidence_engine import audit_assay_evidence
 

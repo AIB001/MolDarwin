@@ -6,6 +6,74 @@ import math
 import sys
 
 CONTRACT_CARDS = {
+    "prism_mmpbsa": {
+        "schema": "md-domain-contract-card/1",
+        "pillar": "prism_mmpbsa",
+        "diagnostic_only": True,
+        "protocol_gate_metrics": ["quality_passed"],
+        "required_finite_metrics": ["mmpbsa_kcal_mol"],
+        "nodes": [
+            {
+                "id": "mmpbsa_quality_passed",
+                "kind": "VETO_GATE",
+                "metric": "quality_passed",
+                "op": "==",
+                "threshold": True,
+            }
+        ],
+    },
+    "prism_pmf": {
+        "schema": "md-domain-contract-card/1",
+        "pillar": "prism_pmf",
+        "diagnostic_only": True,
+        "protocol_gate_metrics": ["quality_passed", "pmf_bins", "pmf_windows", "pmf_min_overlap", "pmf_span_kcal_mol"],
+        "required_finite_metrics": ["pmf_bins", "pmf_windows", "pmf_min_overlap", "pmf_span_kcal_mol"],
+        "nodes": [
+            {
+                "id": "pmf_quality_passed",
+                "kind": "VETO_GATE",
+                "metric": "quality_passed",
+                "op": "==",
+                "threshold": True,
+            },
+            {"id": "pmf_bins", "kind": "VETO_GATE", "metric": "pmf_bins", "op": ">=", "threshold": 2},
+            {"id": "pmf_windows", "kind": "VETO_GATE", "metric": "pmf_windows", "op": ">=", "threshold": 2},
+            {"id": "pmf_min_overlap", "kind": "VETO_GATE", "metric": "pmf_min_overlap", "op": ">", "threshold": 0},
+            {"id": "pmf_min_overlap_max", "kind": "VETO_GATE", "metric": "pmf_min_overlap", "op": "<=", "threshold": 1},
+            {"id": "pmf_span_kcal_mol", "kind": "VETO_GATE", "metric": "pmf_span_kcal_mol", "op": ">=", "threshold": 0},
+        ],
+    },
+    "prism_rest2": {
+        "schema": "md-domain-contract-card/1",
+        "pillar": "prism_rest2",
+        "diagnostic_only": True,
+        "protocol_gate_metrics": ["quality_passed", "rest2_replicas", "rest2_exchange_events", "rest2_accepted_swaps"],
+        "required_finite_metrics": ["rest2_replicas", "rest2_exchange_events", "rest2_accepted_swaps"],
+        "nodes": [
+            {
+                "id": "rest2_quality_passed",
+                "kind": "VETO_GATE",
+                "metric": "quality_passed",
+                "op": "==",
+                "threshold": True,
+            },
+            {"id": "rest2_replicas", "kind": "VETO_GATE", "metric": "rest2_replicas", "op": ">=", "threshold": 2},
+            {
+                "id": "rest2_exchange_events",
+                "kind": "VETO_GATE",
+                "metric": "rest2_exchange_events",
+                "op": ">=",
+                "threshold": 1,
+            },
+            {
+                "id": "rest2_accepted_swaps",
+                "kind": "VETO_GATE",
+                "metric": "rest2_accepted_swaps",
+                "op": ">=",
+                "threshold": 1,
+            },
+        ],
+    },
     "prism_md": {
         "schema": "md-domain-contract-card/1",
         "pillar": "prism_md",
@@ -70,7 +138,7 @@ CONTRACT_CARDS = {
         "projection": {
             "counts": {
                 "source": "topology_l0_audit",
-                "fields": ["dummy_bridge_count", "teleported_real_bond_count"],
+                "fields": ["dummy_bridge_count", "teleported_real_bond_count", "zero_length_vanishing_bond_count"],
                 "all_zero_flag": "topology_l0_passed",
             },
             "absolute": {
@@ -85,6 +153,7 @@ CONTRACT_CARDS = {
             "topology_l0_passed",
             "dummy_bridge_count",
             "teleported_real_bond_count",
+            "zero_length_vanishing_bond_count",
             "abs_net_charge_change",
         ],
         "adaptive_refinement_metrics": [
@@ -123,6 +192,13 @@ CONTRACT_CARDS = {
                 "id": "pfep_teleported_bond",
                 "kind": "VETO_GATE",
                 "metric": "teleported_real_bond_count",
+                "op": "==",
+                "threshold": 0,
+            },
+            {
+                "id": "pfep_vanishing_bond",
+                "kind": "VETO_GATE",
+                "metric": "zero_length_vanishing_bond_count",
                 "op": "==",
                 "threshold": 0,
             },
@@ -172,6 +248,63 @@ REVIEW_SKILLS = {
     "control_evidence_incomplete": "Check paired replica counts and the original control gate receipt.",
     "mixed_estimators": "Report estimator provenance separately for each group of records.",
 }
+
+
+def _method_quality(row: dict) -> bool:
+    """Check specialized diagnostics without assuming convergence or binding."""
+    result = row.get("result_type")
+    method = row.get("method")
+    expected = f"prism_{method}"
+    card = CONTRACT_CARDS.get(expected, {})
+    metrics = row.get("metrics")
+    if not card.get("diagnostic_only"):
+        if result is not None and result not in ("prism_md", "prism_fep"):
+            return False
+        # Reject re-labelled diagnostic metrics even if both labels were stripped.
+        if isinstance(metrics, dict) and any(
+            key in metrics for other in CONTRACT_CARDS.values() for key in other.get("required_finite_metrics", ())
+        ):
+            return False
+        return True
+    if result != expected or row.get("quality_passed") is not True:
+        return False
+    meta = row.get("metadata")
+    if not isinstance(metrics, dict) or not isinstance(meta, dict) or meta.get("diagnostic_only") is not True:
+        return False
+    for key in card["required_finite_metrics"]:
+        value = metrics.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            return False
+    artifacts = meta.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        return False
+    paths = set()
+    for entry in artifacts:
+        if not isinstance(entry, dict) or not entry.get("path"):
+            return False
+        path = entry["path"]
+        if not isinstance(path, str) or path in paths:
+            return False
+        paths.add(path)
+        digest = entry.get("sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or set(digest) - set("0123456789abcdef"):
+            return False
+    if method == "pmf" and len(paths) < 2:
+        return False
+    if method == "rest2" and len(paths) < metrics["rest2_replicas"]:
+        return False
+    for node in card["nodes"]:
+        if node["metric"] == "quality_passed":
+            continue
+        val = metrics[node["metric"]]
+        limit = node["threshold"]
+        if not {">": val > limit, ">=": val >= limit, "<=": val <= limit}[node["op"]]:
+            return False
+    if "mmpbsa_std" in metrics:
+        sd = metrics["mmpbsa_std"]
+        if type(sd) not in (int, float) or not math.isfinite(sd) or sd < 0:
+            return False
+    return True
 
 
 def _review(report: dict) -> tuple[set[str], dict, dict[str, float]]:
@@ -226,6 +359,8 @@ def _review(report: dict) -> tuple[set[str], dict, dict[str, float]]:
     missing = named = 0
     estimators = set()
     for row in records:
+        if not _method_quality(row):
+            required.add("invalid_method_quality")
         meta = row.get("metadata", {})
         if not isinstance(meta, dict):
             raise ValueError("Invalid PRISM record metadata")

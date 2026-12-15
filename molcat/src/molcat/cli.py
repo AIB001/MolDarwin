@@ -71,6 +71,8 @@ from molcat.cascade import (
 from molcat.cascade.citations import render_citations, uncited_options
 from molcat.cascade.execution import execution_report, publish_report, report_path
 from molcat.cascade.funnel import FunnelReport, build_funnel
+from molcat.cascade.intent import intent_capabilities
+from molcat.cascade.introspect import config_fields
 from molcat.cascade.library import reader_settings
 from molcat.cascade.target import docking_requirements, merge_target, resolve_target
 from molcat.config import PipelineConfig
@@ -571,8 +573,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Optional PRISM->MolCat handoff or dmta_feedback JSON to tighten cascade "
-            "constraints from MD/FEP readouts"
+            "PRISM handoff, DMTA campaign, single-campaign Physics RSI report or "
+            "dmta_feedback JSON for exclusions, supported thresholds and shortlist tie-breaking"
         ),
     )
     init_cascade.add_argument(
@@ -595,6 +597,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     plugins = commands.add_parser("plugins", help="List reviewed built-in stage plugins")
     plugins.add_argument("--json", action="store_true", dest="json_output")
+
+    capabilities = commands.add_parser(
+        "capabilities", help="Map screening options to registered plugins and supported settings"
+    )
+    capabilities.add_argument("--json", action="store_true", dest="json_output")
 
     cite = commands.add_parser(
         "cite",
@@ -889,6 +896,7 @@ def build_parser() -> argparse.ArgumentParser:
     recall.add_argument("run_id")
     recall.add_argument("--workspace", type=Path, default=_DEFAULT_WORKSPACE)
     recall.add_argument("--json", action="store_true", dest="json_output")
+    capabilities.set_defaults(command_names=sorted(commands.choices))
     return parser
 
 
@@ -1127,6 +1135,8 @@ def _init_cascade(
         _json_dump(payload, sys.stdout)
         return 0
 
+    for item in summary.get("prism_feedback", {}).get("unapplied_overrides", []):
+        print(f"PRISM feedback skipped {item['target']} ({item['reason']})", file=sys.stderr)
     if output is None:
         sys.stdout.write(rendered)
         return 0
@@ -1321,6 +1331,32 @@ def _plugins(*, as_json: bool) -> int:
         print(f"Built-in plugins ({len(rows)}):")
         for row in rows:
             print(f"  {row['key']:<48} {row['kind']:<14} {row['display_name']}")
+    return 0
+
+
+def _capabilities(*, as_json: bool, commands: list[str]) -> int:
+    registry = create_builtin_registry()
+    result = intent_capabilities(registry)
+    if as_json:
+        result["commands"] = commands
+        result["plugins"] = {
+            entry.key: {
+                "kind": entry.descriptor.kind.value,
+                "settings": sorted(config_fields(entry.key, registry=registry)),
+            }
+            for entry in registry.entries()
+        }
+        _json_dump(result, sys.stdout)
+    else:
+        counts = result["counts"]
+        print(
+            f"{counts['registered_plugins']} plugins, {counts['criteria']} criteria, "
+            f"{counts['registered_options']}/{counts['catalogue_options']} options registered"
+        )
+        for key, option in result["options"].items():
+            action = f"--enable {key}" if option["adapter_registered"] else f"{key} (no adapter)"
+            print(f"  {option['tier']:<24} {action:<42} {option['label']}")
+        print(result["scope"])
     return 0
 
 
@@ -3161,6 +3197,8 @@ def _dispatch_canonical(arguments: argparse.Namespace) -> int:
         )
     if arguments.command == "plugins":
         return _plugins(as_json=arguments.json_output)
+    if arguments.command == "capabilities":
+        return _capabilities(as_json=arguments.json_output, commands=arguments.command_names)
     if arguments.command == "cite":
         return _cite(arguments.output)
     if arguments.command == "doctor":

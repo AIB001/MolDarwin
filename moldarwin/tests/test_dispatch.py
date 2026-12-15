@@ -377,6 +377,37 @@ def test_subagent_cli_bare_parallel_flag_and_host_profiles(
     assert 'model_reasoning_effort="high"' in codex_m["summary"]
 
 
+@pytest.mark.parametrize(
+    ("mode", "statuses", "expected"),
+    [
+        ("run", ["running"], 0),
+        ("run", ["ok", "running"], 0),
+        ("batch", ["running", "ok"], 0),
+        ("batch", ["running", "error"], 1),
+        ("run", ["partial"], 1),
+        ("run", ["timeout"], 1),
+    ],
+)
+def test_subagent_detached_launch_exit_code(
+    mode: str, statuses: list[str], expected: int, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = tmp_path / "tasks.json"
+    tasks = [
+        {
+            "role": "prism",
+            "command": [sys.executable, "-c", f"print({json.dumps({'status': status})!r})"],
+        }
+        for status in statuses
+    ]
+    spec.write_text(json.dumps(tasks))
+    rc = subagent_main([mode, "--spec", str(spec), "--runs-dir", str(tmp_path / "runs")])
+    assert rc == expected
+    payload = json.loads(capsys.readouterr().out)
+    if "receipts" in payload:
+        assert payload["ok"] is (expected == 0)
+    assert [r["status"] for r in payload.get("receipts", [payload])] == statuses
+
+
 def test_subagent_timeout_and_strict_3072_byte_receipt_cap(tmp_path: Path) -> None:
     runs_dir = tmp_path / "cap_runs"
     runner = SubagentRunner(runs_dir=runs_dir)

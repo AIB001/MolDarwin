@@ -22,6 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 analytics = ["duckdb>=1.1,<2"]
+runner = ["md-harness>=0.1.0"]
 # Optional backends the user chooses in the builder.  Nothing here is
 # installed, downloaded, or imported unless a cascade actually selects it, and
 # every adapter fails closed with an install hint when its package is absent.
@@ -90,6 +91,7 @@ dev = [
 
 [project.scripts]
 molcat = "molcat.cli:app"
+molcat-runner = "molcat.runner:main"
 
 [project.entry-points."molcat.plugins"]
 

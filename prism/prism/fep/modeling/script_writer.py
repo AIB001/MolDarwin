@@ -83,7 +83,7 @@ def _get_execution_settings(config: Optional[dict]) -> dict:
     fep_config = dict(config.get("fep", {}))
 
     num_gpus = _detect_num_gpus(exec_config)
-    mode = str(exec_config.get("mode", "standard")).strip().lower()
+    mode = str(os.environ.get("PRISM_FEP_MODE") or exec_config.get("mode", "standard")).strip().lower()
     if mode not in {"standard", "repex"}:
         raise ValueError(f"Unsupported execution.mode: {mode}")
 
@@ -239,7 +239,9 @@ def _write_leg_execution_scripts(
     # Multi-GPU single-edge window pool: PRISM_GPU_IDS="0,1,2" distributes windows across GPUs
     # while running up to PARALLEL_WINDOWS concurrent windows per GPU.
     GPU_POOL=()
-    if [ -n "${{PRISM_GPU_IDS:-}}" ]; then
+    if [[ -v MOLDARWIN_GPU_IDS ]]; then
+        IFS=',' read -r -a GPU_POOL <<< "$MOLDARWIN_GPU_IDS"
+    elif [ -n "${{PRISM_GPU_IDS:-}}" ]; then
         IFS=',' read -r -a GPU_POOL <<< "${{PRISM_GPU_IDS}}"
     elif [ -n "${{PRISM_TARGET_GPU_ID:-}}" ]; then
         IFS=',' read -r -a GPU_POOL <<< "${{PRISM_TARGET_GPU_ID}}"
@@ -343,7 +345,11 @@ def _write_leg_execution_scripts(
             local gpu_id="$5"
             local slot_idx="$6"
     
-            export CUDA_VISIBLE_DEVICES="${{gpu_id}}"
+            if [[ -v MOLDARWIN_GPU_IDS && -z "$MOLDARWIN_GPU_IDS" ]]; then
+                export CUDA_VISIBLE_DEVICES=""
+            else
+                export CUDA_VISIBLE_DEVICES="${{gpu_id}}"
+            fi
             local em_gpu_args="-pin off"
             if [[ "${{MDRUN_GPU_ARGS}}" == *"-nb gpu"* ]]; then
                 em_gpu_args="-nb gpu -pme cpu -pin off"
@@ -856,7 +862,7 @@ run_leg() {{
     local gpu_id
     gpu_id=$(resolve_gpu_id)
     local cpu_offset="${{PRISM_CPU_OFFSET:-$((gpu_id * OMP_NUM_THREADS))}}"
-    export CUDA_VISIBLE_DEVICES="${{gpu_id}}"
+    export CUDA_VISIBLE_DEVICES="${{MOLDARWIN_GPU_IDS-${{gpu_id}}}}"
 
     echo ""
     echo "╔═══════════════════════════════════════════════════════════════════════════╗"

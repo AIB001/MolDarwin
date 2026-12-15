@@ -79,6 +79,8 @@ def execution_report(
     settings = {stage.id: stage.config for stage in lowered.pipeline.stages}
     origins = {origin.stage_id: origin for origin in lowered.origins}
     stages = []
+    exclusion_results: dict[str, Any] = {}
+    priority_results: dict[str, Any] = {}
     for saved in state.stages:
         origin = origins[saved.stage_id]
         step = counts[saved.stage_id]
@@ -90,8 +92,12 @@ def execution_report(
             params = manifest.metadata.get("plugin_config")
             if isinstance(params, dict):
                 effective = params
+            response = manifest.metadata.get("response_metadata")
+            if isinstance(response, dict) and effective.get("excluded_parent_ids"):
+                exclusion_results[saved.stage_id] = response.get("parent_exclusions")
+            if isinstance(response, dict) and effective.get("priority_parent_ids"):
+                priority_results[saved.stage_id] = response.get("priority_selection")
             if origin.role == "ingest":
-                response = manifest.metadata.get("response_metadata")
                 digest = response.get("source_blob_sha256") if isinstance(response, dict) else None
                 if digest is not None and digest != library_sha256:
                     raise PipelineError(
@@ -117,6 +123,13 @@ def execution_report(
         "library_sha256": library_sha256,
         "library": lowered.library_path,
         "requested": cascade.metadata.get("intent_enabled", []),
+        **(
+            {"prism_feedback": cascade.metadata["prism_feedback"]}
+            if "prism_feedback" in cascade.metadata
+            else {}
+        ),
+        **({"parent_exclusions": exclusion_results} if exclusion_results else {}),
+        **({"priority_selection": priority_results} if priority_results else {}),
         "stages": stages,
         "skipped": _skipped(cascade),
         "funnel": funnel.as_dict(),

@@ -1009,6 +1009,15 @@ def test_pure_python_md_pbc_kabsch_and_3cycle_fep_readout_and_control_gate_into_
         tmp_path / "md_cand_weak", drift_per_frame_A=3.0, pbc_jump=False
     )
 
+    # Native localrun.sh writes production trajectories into a nested directory.
+    native_root = tmp_path / "native"
+    _write_md_traj_dir(
+        native_root / "GMX_PROLIG_MD" / "prod", drift_per_frame_A=0.0, pbc_jump=True
+    )
+    native = phys_mod.extract_md_readout(native_root)
+    assert native["parent_id"] == "native"
+    assert native["ligand_rmsd_angstrom"] < 1
+
     ro_winner = phys_mod.extract_md_readout(winner_md_dir, parent_id="cand_winner")
     assert ro_winner["schema"] == "md-prism-md-readout/1"
     assert ro_winner["analysis_backend"] == "pure_python_multiframe_gro"
@@ -1202,3 +1211,48 @@ def test_pure_python_md_pbc_kabsch_and_3cycle_fep_readout_and_control_gate_into_
     ledger_demoted = WorkspaceLedger(ledger_bad_ctrl_dir)
     assert len(ledger_demoted.list_measurements(evidence_class="measured_here")) == 0
     assert len(ledger_demoted.list_measurements(evidence_class="predicted_model")) >= 5
+
+
+@pytest.mark.parametrize(
+    ("method", "options", "expected"),
+    [
+        (
+            "mmpbsa",
+            ["--gmx2amber", "--mmpbsa-traj", "3"],
+            {"gmx2amber": True, "mmpbsa_traj_ns": 3.0},
+        ),
+        ("rest2", ["--replica-number", "4", "--t-ref", "310"], {"n_replicas": 4, "t_ref": 310.0}),
+        (
+            "pmf",
+            ["--pull-vector", "7", "12", "--pull-mode", "pocket"],
+            {"pullvec": (7, 12), "pull_mode": "pocket"},
+        ),
+    ],
+)
+def test_specialized_methods_reach_native_builder(
+    tmp_path: Path, method: str, options: list[str], expected: dict
+) -> None:
+    _, runner = _load_prism_modules()
+    protein, ligand = tmp_path / "receptor.pdb", tmp_path / "ligand.sdf"
+    protein.write_text(VALID_PDB)
+    ligand.write_text(VALID_3D_H_SDF)
+    args = runner.build_parser().parse_args(
+        [
+            method,
+            "--protein",
+            str(protein),
+            "--ligand",
+            str(ligand),
+            "--output-dir",
+            str(tmp_path),
+            *options,
+        ]
+    )
+    cmd = runner._build_prism_command(args, tmp_path)
+    with _isolated_real_prism_cli() as (cli, _, _, builder):
+        cli.main(cmd[1:])
+        kw = builder.call_args.kwargs
+        for name in ("rest2", "pmf", "mmpbsa", "fep"):
+            assert kw[name + "_mode"] is (name == method)
+        for key, value in expected.items():
+            assert kw[key] == value

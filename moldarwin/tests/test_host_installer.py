@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import shutil
 from pathlib import Path
 
 import pytest
 
+from md_harness.dispatch.cli import subagent_main
 from md_harness.host import (
     find_repo_root,
     install_profile,
@@ -170,6 +173,63 @@ def test_lead_e2e_mounts_orchestration_and_agents_without_rsi(tmp_path: Path) ->
     assert "parallel-dispatch-and-arbitration" not in remaining_skills
 
 
+@pytest.mark.parametrize("host", ["claude", "antigravity", "codex"])
+def test_lead_installs_and_dispatches_specialist_skills(
+    host: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "lead"
+    manifest = install_profile(host, "lead-e2e", target)
+    base = ".claude" if host == "claude" else ".agents"
+    entry = (target / "AGENTS.md").read_text()
+    files = {f["path"] for f in manifest["files"]}
+    assert set(manifest["subagent_skills"]) == {"molcat", "molorigin", "prism"}
+    for role, names in manifest["subagent_skills"].items():
+        agent = f"{base}/agents/{role}.md"
+        assert agent in files and f"`{agent}`" in entry
+        text = (target / agent).read_text()
+        skills = [load_skill(rel) for rel in load_profile(f"sub-{role}").skills]
+        assert names == [s.name for s in skills]
+        if host == "claude":
+            assert json.loads(parse_skill_frontmatter(text)[0]["skills"]) == names
+        for skill in skills:
+            path = f"{base}/skills/{skill.name}/SKILL.md"
+            assert path in files and f"`{path}`" in text
+            assert (target / path).read_bytes() == skill.source_path.read_bytes()
+    assert verify_target_install(target)["ok"]
+
+    fake = tmp_path / "fake_host"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "assert 'AGENTS.md' in ' '.join(sys.argv)\n"
+        "assert 'sub-molcat' in Path('AGENTS.md').read_text()\n"
+        "print(json.dumps({'status': 'ok', 'metrics': {"
+        "'skills': sorted(p.parent.name for p in Path.cwd().rglob('SKILL.md'))}}))\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.chdir(target)
+    if host == "codex":
+        commands = re.findall(r"`md-subagent (run [^`]+)`", entry)
+        assert len(commands) == 3
+        argv = shlex.split(next(cmd for cmd in commands if "--role molcat" in cmd))
+    else:
+        argv = ["run", "--host", host, "--role", "molcat", "--prompt", "Review inputs."]
+    argv.extend(["--host-bin", str(fake)])
+    assert subagent_main(argv) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["metrics"]["skills"] == ["molcat-cascade-design", "molcat-pillar"]
+
+    damaged = target / base / "skills" / "molcat-pillar" / "SKILL.md"
+    damaged.write_text("changed after installation")
+    assert not verify_target_install(target)["ok"]
+    assert subagent_main(argv) == 1
+    assert "modified molcat" in json.loads(capsys.readouterr().out)["summary"]
+    install_profile(host, "lead-smdd", target)
+    assert not damaged.exists()
+    assert not (target / base / "agents").exists()
+
+
 def test_pillar_and_rsi_profiles_are_strictly_isolated(tmp_path: Path) -> None:
     expected = {
         "sub-molorigin": ["molorigin-pillar"],
@@ -263,6 +323,9 @@ def test_md_verifier_mounted_in_e2e_subagents_and_reviewer_not_lead_smdd() -> No
     e2e = load_profile("lead-e2e", repo_root=root)
     for sub in e2e.subagents:
         assert "md-verifier" in sub.cli_tools, f"md-verifier missing in subagent {sub.name}"
+        assert sub.cli_tools == load_profile(sub.profile, repo_root=root).cli_tools
+    assert "md-gpu" in load_profile("sub-molcat", repo_root=root).cli_tools
+    assert "prism-runner" in load_profile("sub-prism", repo_root=root).cli_tools
     smdd = load_profile("lead-smdd", repo_root=root)
     assert "md-verifier" not in smdd.cli_tools
     assert "md-ledger" not in smdd.cli_tools

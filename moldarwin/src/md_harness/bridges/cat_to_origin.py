@@ -14,6 +14,7 @@ from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
 
 from .cat_to_prism import (
     DEFAULT_MIN_Z_SPREAD,
+    _source_fields,
     attach_artifact_idempotent,
     parse_molblock,
     register_candidate_idempotent,
@@ -24,6 +25,12 @@ from .cat_to_prism import (
 )
 
 BRIDGE_SCHEMA = "md-bridge-cat-to-origin/1"
+
+
+def _record_hash(record: str, source: Mapping[str, str]) -> str:
+    if source:
+        record += "\t" + source["source_id"]
+    return sha256_bytes(record.encode())
 
 
 def _pick_column(header: list[str], candidates: tuple[str, ...]) -> str | None:
@@ -44,10 +51,11 @@ def _parse_delimited_shortlist(
         reader = csv.DictReader(handle, delimiter=delimiter)
         fieldnames = list(reader.fieldnames or [])
         smiles_col = _pick_column(
-            fieldnames, ("parent_smiles", "canonical_smiles", "smiles", "smi")
+            fieldnames, ("molcat_parent_smiles", "parent_smiles", "canonical_smiles", "smiles", "smi")
         )
         id_col = _pick_column(
-            fieldnames, ("parent_id", "candidate_id", "source_candidate_id", "molecule_id", "id", "name")
+            fieldnames,
+            ("molcat_parent_id", "parent_id", "candidate_id", "source_candidate_id", "molecule_id", "id", "name"),
         )
         ik_col = _pick_column(fieldnames, ("inchikey", "standard_inchi_key", "inchi_key"))
         if smiles_col is None:
@@ -78,16 +86,17 @@ def _parse_delimited_shortlist(
                 )
                 continue
             inchikey = str(row.get(ik_col) or "").strip() if ik_col is not None else ""
-            rec_digest = sha256_bytes(f"{pid}\t{smiles}\t{inchikey}".encode())
+            source = _source_fields(row)
             candidates.append(
                 {
                     "index": idx,
                     "parent_id": pid,
+                    **source,
                     "smiles": smiles,
                     "inchikey": inchikey or None,
                     "has_3d": None,
                     "hydrogen_count": None,
-                    "record_sha256": rec_digest,
+                    "record_sha256": _record_hash(f"{pid}\t{smiles}\t{inchikey}", source),
                 }
             )
     return candidates, rejected
@@ -96,13 +105,19 @@ def _parse_delimited_shortlist(
 def _parse_smi_shortlist(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     candidates: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
-    for idx, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+    for idx, raw_line in enumerate(path.read_text(encoding="utf-8-sig").splitlines()):
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        parts = stripped.split()
+        # MolCat's .smi is a TSV, optionally with a header and original library ID.
+        # Preserve whitespace inside source IDs, including on headerless exports.
+        tabular = "\t" in raw_line
+        parts = [part.strip() for part in raw_line.split("\t")] if tabular else stripped.split()
+        if not candidates and [part.lower() for part in parts[:2]] == ["smiles", "parent_id"]:
+            continue
         smiles = parts[0]
-        pid = parts[1] if len(parts) >= 2 else f"cand_{idx + 1:05d}"
+        pid = parts[1] if len(parts) >= 2 and parts[1] else f"cand_{idx + 1:05d}"
+        source = {"source_id": parts[2]} if tabular and len(parts) >= 3 and parts[2] else {}
         if not smiles:
             rejected.append(
                 {
@@ -113,16 +128,16 @@ def _parse_smi_shortlist(path: Path) -> tuple[list[dict[str, Any]], list[dict[st
                 }
             )
             continue
-        rec_digest = sha256_bytes(f"{pid}\t{smiles}".encode())
         candidates.append(
             {
                 "index": idx,
                 "parent_id": pid,
+                **source,
                 "smiles": smiles,
                 "inchikey": None,
                 "has_3d": None,
                 "hydrogen_count": None,
-                "record_sha256": rec_digest,
+                "record_sha256": _record_hash(f"{pid}\t{smiles}", source),
             }
         )
     return candidates, rejected
@@ -152,14 +167,16 @@ def _parse_json_shortlist(path: Path) -> tuple[list[dict[str, Any]], list[dict[s
     rejected: list[dict[str, Any]] = []
     for idx, row in enumerate(rows):
         pid = str(
-            row.get("parent_id")
+            row.get("MOLCAT_PARENT_ID")
+            or row.get("parent_id")
             or row.get("candidate_id")
             or row.get("id")
             or row.get("name")
             or f"cand_{idx + 1:05d}"
         ).strip()
         smiles = str(
-            row.get("parent_smiles")
+            row.get("MOLCAT_PARENT_SMILES")
+            or row.get("parent_smiles")
             or row.get("canonical_smiles")
             or row.get("smiles")
             or ""
@@ -175,16 +192,17 @@ def _parse_json_shortlist(path: Path) -> tuple[list[dict[str, Any]], list[dict[s
                 }
             )
             continue
-        rec_digest = sha256_bytes(f"{pid}\t{smiles}\t{inchikey or ''}".encode())
+        source = _source_fields(row)
         candidates.append(
             {
                 "index": idx,
                 "parent_id": pid,
+                **source,
                 "smiles": smiles,
                 "inchikey": inchikey,
                 "has_3d": None,
                 "hydrogen_count": None,
-                "record_sha256": rec_digest,
+                "record_sha256": _record_hash(f"{pid}\t{smiles}\t{inchikey or ''}", source),
             }
         )
     return candidates, rejected
@@ -198,7 +216,8 @@ def _parse_sdf_shortlist(path: Path) -> tuple[list[dict[str, Any]], list[dict[st
     for idx, block in enumerate(blocks):
         parsed = parse_molblock(block)
         pid = (
-            parsed.properties.get("parent_id")
+            parsed.properties.get("MOLCAT_PARENT_ID")
+            or parsed.properties.get("parent_id")
             or parsed.properties.get("candidate_id")
             or parsed.name
             or f"cand_{idx + 1:05d}"
@@ -208,13 +227,15 @@ def _parse_sdf_shortlist(path: Path) -> tuple[list[dict[str, Any]], list[dict[st
                 {
                     "record_index": idx,
                     "parent_id": pid,
+                    **_source_fields(parsed.properties),
                     "code": "UNREADABLE_SDF",
                     "detail": parsed.parse_error or "Zero atoms in SDF record.",
                 }
             )
             continue
         smiles = (
-            parsed.properties.get("parent_smiles")
+            parsed.properties.get("MOLCAT_PARENT_SMILES")
+            or parsed.properties.get("parent_smiles")
             or parsed.properties.get("canonical_smiles")
             or parsed.properties.get("SMILES")
             or parsed.properties.get("smiles")
@@ -229,6 +250,7 @@ def _parse_sdf_shortlist(path: Path) -> tuple[list[dict[str, Any]], list[dict[st
             {
                 "index": idx,
                 "parent_id": pid,
+                **_source_fields(parsed.properties),
                 "name": parsed.name or pid,
                 "smiles": smiles,
                 "inchikey": inchikey,
@@ -370,21 +392,13 @@ def build_cat_to_origin_manifest(
         else:
             dest_tsv = pkg_root / "shortlist_smiles.tsv"
             with dest_tsv.open("w", encoding="utf-8", newline="") as handle:
-                writer = csv.DictWriter(
-                    handle,
-                    fieldnames=["parent_id", "smiles", "inchikey", "record_sha256"],
-                    delimiter="\t",
-                )
+                fields = ["parent_id", "smiles", "inchikey", "record_sha256"]
+                if any(c.get("source_id") for c in candidates):
+                    fields.append("source_id")
+                writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
                 writer.writeheader()
                 for cand in candidates:
-                    writer.writerow(
-                        {
-                            "parent_id": cand["parent_id"],
-                            "smiles": cand.get("smiles") or "",
-                            "inchikey": cand.get("inchikey") or "",
-                            "record_sha256": cand["record_sha256"],
-                        }
-                    )
+                    writer.writerow({key: cand.get(key) for key in fields})
             packaged_smiles_path = str(dest_tsv)
             packaged_smiles_sha256, _ = sha256_file(dest_tsv)
             warnings.append("smiles_only_requires_sdf_conversion_before_molorigin_source_sdf")
