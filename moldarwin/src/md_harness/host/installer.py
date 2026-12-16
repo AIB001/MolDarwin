@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
+from md_harness.host.native import native_hooks, render_codex_agent
 from md_harness.host.packs import (
     DomainPackSpec,
     list_packs,
@@ -28,9 +31,18 @@ from md_harness.host.profiles import (
     load_skill,
     validate_profile,
 )
+from md_harness.host.workspace import (
+    CLAUDE_IMPORT,
+    HOOK_FILES,
+    MANIFEST,
+    commit_workspace,
+    json_bytes,
+    project_file,
+    verify_shared,
+)
 
 INSTALL_MANIFEST_SCHEMA = "md-harness-install/1"
-VALID_HOSTS = frozenset({"claude", "codex", "antigravity"})
+VALID_HOSTS = frozenset({"claude", "codex", "both", "antigravity"})
 MAX_ENTRY_DOC_LINES = 65
 ANTIGRAVITY_PLUGIN_ALLOWED_FIELDS = frozenset(
     {
@@ -143,11 +155,21 @@ def render_entry_doc(
         lines.append("")
         lines.append("## Specialist Subagents")
         agent_base = agent_base_override or (".claude/agents" if host == "claude" else ".agents/agents")
-        if host == "codex":
-            lines.append("From this workspace, replace the example prompt with the assigned task.")
+        if host in {"codex", "claude", "both"}:
+            lines.append(
+                "Use native specialists for scoped reviews. Use md-subagent for isolated runs "
+                "and verified receipts. Dispatch each task once."
+            )
+        if host == "both":
+            lines.append("Claude Code uses the matching copies under .claude/skills and .claude/agents.")
+        if host in {"codex", "both"}:
+            lines.append("The following isolated command examples use Codex. Replace the prompt for each task.")
         for sub in profile.subagents:
             pointer = f"`{agent_base}/{sub.name}.md`"
-            if host == "codex":
+            if host in {"codex", "both"}:
+                pointer += f', `.codex/agents/{sub.name}.toml`'
+                if host == "both":
+                    pointer += f', `.claude/agents/{sub.name}.md`'
                 pointer += (
                     f', `md-subagent run --host codex --role {sub.name} --source-workspace . '
                     '--prompt "Check the available inputs and report missing prerequisites."`'
@@ -253,34 +275,6 @@ def render_claude_agent(
     return "\n".join(lines) + "\n"
 
 
-def _build_claude_settings(profile: ProfileSpec) -> dict[str, Any]:
-    hooks_cfg: dict[str, Any] = {}
-    if profile.hooks.pre_tool:
-        hooks_cfg["PreToolUse"] = [
-            {
-                "matcher": ".*",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": profile.hooks.pre_tool,
-                    }
-                ],
-            }
-        ]
-    if profile.hooks.stop:
-        hooks_cfg["Stop"] = [
-            {
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": profile.hooks.stop,
-                    }
-                ]
-            }
-        ]
-    return {"hooks": hooks_cfg}
-
-
 def _build_codex_hooks_manifest(profile: ProfileSpec) -> dict[str, Any]:
     return {
         "schema": "md-codex-hooks/1",
@@ -338,50 +332,10 @@ def _build_antigravity_hooks_manifest(
     return {"moldarwin-guard": guard_spec}
 
 
-def _cleanup_previous_install(target: Path) -> None:
-    manifest_path = target / ".md_harness" / "md-harness-install.json"
-    if not manifest_path.is_file():
-        return
-    try:
-        prev = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return
-
-    target_resolved = target.resolve()
-    for entry in prev.get("files", []):
-        rel = entry.get("path")
-        if not isinstance(rel, str):
-            continue
-        candidate = (target / rel).resolve()
-        try:
-            candidate.relative_to(target_resolved)
-        except ValueError:
-            continue
-        if candidate.is_file():
-            candidate.unlink()
-
-    # Remove empty managed directories so switching profiles leaves no stale skill/agent folders
-    for managed_dir in (
-        target / ".claude" / "skills",
-        target / ".claude" / "agents",
-        target / ".agents" / "skills",
-        target / ".agents" / "agents",
-    ):
-        if managed_dir.is_dir():
-            for child in sorted(managed_dir.rglob("*"), reverse=True):
-                if child.is_dir():
-                    try:
-                        child.rmdir()
-                    except OSError:
-                        pass
-            try:
-                managed_dir.rmdir()
-            except OSError:
-                pass
-
-
 def _copy_skill_tree(skill: SkillSpec, dest_root: Path) -> list[Path]:
     """Copy a skill folder (SKILL.md + any sibling references/scripts) to dest_root/<skill.name>/."""
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", skill.name):
+        raise ValueError(f"Invalid skill name: {skill.name!r}")
     src_dir = skill.source_path.parent
     dst_dir = dest_root / skill.name
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -407,11 +361,14 @@ def _install_subagents(
     target: Path,
     host_dir: Path,
     installed_paths: list[Path],
+    *, codex: bool = False,
 ) -> dict[str, list[str]]:
     """Keep the lead's skill list separate from each specialist's installed skill trees."""
     skills_by_role: dict[str, list[str]] = {}
     skill_base = host_dir.relative_to(target) / "skills"
     for sub in profile.subagents:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", sub.name):
+            raise ValueError(f"Invalid specialist name: {sub.name!r}")
         sub_profile = load_profile(sub.profile, repo_root=root)
         sub_skills = [load_skill(rel, repo_root=root) for rel in sub_profile.skills]
         for skill in sub_skills:
@@ -423,6 +380,11 @@ def _install_subagents(
             encoding="utf-8",
         )
         installed_paths.append(agent_path)
+        if codex:
+            native = target / ".codex" / "agents" / f"{sub.name}.toml"
+            native.parent.mkdir(parents=True, exist_ok=True)
+            native.write_text(render_codex_agent(sub, sub_profile, sub_skills), encoding="utf-8")
+            installed_paths.append(native)
         skills_by_role[sub.name] = [skill.name for skill in sub_skills]
     return skills_by_role
 
@@ -499,6 +461,11 @@ def install_profile(
         skills = [load_skill(rel, repo_root=root) for rel in profile.skills]
 
     target_path = Path(target).expanduser().resolve()
+    for parent in (target_path, *target_path.parents):
+        if (parent / "moldarwin/src/md_harness/host/installer.py").is_file() and (
+            parent / "scripts/sync_pillar_contracts.py"
+        ).is_file():
+            raise ValueError("Choose a workspace outside the MolDarwin source checkout, e.g. ~/MolDarwin-projects/demo")
     review_snapshot = None
     if transfer_bank is not None:
         from md_harness.bridges.review import SNAPSHOT
@@ -532,29 +499,19 @@ def install_profile(
         profile, skills, host, pack=pack, executor_profile=executor_profile,
         review_enabled=review_snapshot is not None,
     )
-    target_path.mkdir(parents=True, exist_ok=True)
-    _cleanup_previous_install(target_path)
-
-    installed_paths: list[Path] = []
-    external_paths: list[Path] = []
-
+    hosts = ["codex", "claude"] if host == "both" else [host]
+    # Compile into a fresh tree so invalid settings or path conflicts leave the project untouched.
     entry_name = "AGENTS.md"
-    # Remove legacy CLAUDE.md if upgrading an older Claude Code workspace onto unified AGENTS.md
-    legacy_claude_md = target_path / "CLAUDE.md"
-    if legacy_claude_md.is_file():
-        legacy_claude_md.unlink()
-    entry_path = target_path / entry_name
-    entry_path.write_text(entry_text, encoding="utf-8")
-    installed_paths.append(entry_path)
-
-    md_dir = target_path / ".md_harness"
-    md_dir.mkdir(parents=True, exist_ok=True)
+    files = {entry_name: entry_text.encode()}
+    if "codex" in hosts and (target_path / "AGENTS.override.md").is_file():
+        files["AGENTS.override.md"] = files[entry_name]
+    if "claude" in hosts:
+        files[CLAUDE_IMPORT] = b"@../AGENTS.md\n"
     if review_snapshot is not None:
-        snapshot_path.write_text(json.dumps(review_snapshot, sort_keys=True) + "\n", encoding="utf-8")
-        installed_paths.append(snapshot_path)
-    profile_json_path = md_dir / "profile.json"
+        files[SNAPSHOT] = (json.dumps(review_snapshot, sort_keys=True) + "\n").encode()
     profile_payload = profile.to_dict()
     profile_payload["host"] = host
+    profile_payload["hosts"] = hosts
     profile_payload["resolved_skills"] = [s.to_dict() for s in skills]
     if pack is not None:
         profile_payload["active_pack"] = {
@@ -566,67 +523,37 @@ def install_profile(
             "pack_sha256": pack.pack_sha256,
             "skill_sha256": pack.skill.sha256,
         }
-        active_pack_path = md_dir / "active_pack.json"
-        active_pack_path.write_text(
-            json.dumps(pack.to_dict(), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        installed_paths.append(active_pack_path)
+        files[".md_harness/active_pack.json"] = json_bytes(pack.to_dict())
     if executor_profile is not None:
         profile_payload["executor_model"] = executor_profile["model"]
-        exec_profile_path = md_dir / "executor_profile.json"
-        exec_profile_path.write_text(
-            json.dumps(executor_profile, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        installed_paths.append(exec_profile_path)
-    profile_json_path.write_text(
-        json.dumps(profile_payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    installed_paths.append(profile_json_path)
+        files[".md_harness/executor_profile.json"] = json_bytes(executor_profile)
+    files[".md_harness/profile.json"] = json_bytes(profile_payload)
 
-    host_dir = target_path / (".claude" if host == "claude" else ".agents")
-    for skill in skills:
-        installed_paths.extend(_copy_skill_tree(skill, host_dir / "skills"))
-    subagent_skills = _install_subagents(profile, root, target_path, host_dir, installed_paths)
-
-    if host == "claude":
-        settings_path = target_path / ".claude" / "settings.json"
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        settings_path.write_text(
-            json.dumps(_build_claude_settings(profile), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        installed_paths.append(settings_path)
-    elif host == "antigravity":
-        agy_hooks_path = target_path / ".agents" / "hooks.json"
-        agy_hooks_path.parent.mkdir(parents=True, exist_ok=True)
-        agy_hooks_path.write_text(
-            json.dumps(_build_antigravity_hooks_manifest(profile), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        installed_paths.append(agy_hooks_path)
-    else:
-        if codex_home is not None:
-            codex_home_path = Path(codex_home).expanduser().resolve()
-            codex_skills_dest = codex_home_path / "skills"
+    with TemporaryDirectory(prefix="moldarwin-profile-") as temp:
+        stage = Path(temp)
+        paths: list[Path] = []
+        for selected in hosts:
+            folder = stage / (".claude" if selected == "claude" else ".agents")
             for skill in skills:
-                if skill.name == "review-memory" or skill.generated_text is not None:
-                    continue
-                external_paths.extend(_copy_skill_tree(skill, codex_skills_dest))
+                paths.extend(_copy_skill_tree(skill, folder / "skills"))
+            subagent_skills = _install_subagents(
+                profile, root, stage, folder, paths, codex=selected == "codex"
+            )
+            if selected in HOOK_FILES:
+                files[HOOK_FILES[selected]] = json_bytes(native_hooks(profile, selected))
+        files.update({path.relative_to(stage).as_posix(): path.read_bytes() for path in paths})
 
-        hooks_path = md_dir / "hooks.json"
-        hooks_path.write_text(
-            json.dumps(_build_codex_hooks_manifest(profile), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        installed_paths.append(hooks_path)
+    if host == "antigravity":
+        files[".agents/hooks.json"] = json_bytes(_build_antigravity_hooks_manifest(profile))
+    if "codex" in hosts:
+        # Keep the original manifest for md-harness clients using the wrapper protocol.
+        files[".md_harness/hooks.json"] = json_bytes(_build_codex_hooks_manifest(profile))
 
-    manifest_path = md_dir / "md-harness-install.json"
+    manifest_path = target_path / MANIFEST
     manifest: dict[str, Any] = {
         "schema": INSTALL_MANIFEST_SCHEMA,
         "host": host,
+        "hosts": hosts,
         "profile": profile.name,
         "role": profile.role,
         "pack_id": pack.pack_id if pack is not None else None,
@@ -640,13 +567,9 @@ def install_profile(
         "skills": [skill.name for skill in skills],
         "subagents": [sub.name for sub in profile.subagents],
         "subagent_skills": subagent_skills,
-        "files": [_record_file(p, base=target_path) for p in sorted(set(installed_paths))],
-        "external_files": [_record_file(p, base=None) for p in sorted(set(external_paths))],
+        "external_files": [],
     }
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    commit_workspace(target_path, files, manifest)
     manifest["manifest_path"] = str(manifest_path)
     return manifest
 
@@ -654,7 +577,7 @@ def install_profile(
 def verify_target_install(target: Path | str) -> dict[str, Any]:
     """Verify an installed target workspace against its md-harness-install.json SHA-256 digests."""
     target_path = Path(target).expanduser().resolve()
-    manifest_path = target_path / ".md_harness" / "md-harness-install.json"
+    manifest_path = project_file(target_path, MANIFEST)
     errors: list[str] = []
     if not manifest_path.is_file():
         return {
@@ -665,17 +588,40 @@ def verify_target_install(target: Path | str) -> dict[str, Any]:
         }
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
+        raise ValueError(f"Invalid install manifest: {manifest_path}")
     if manifest.get("schema") != INSTALL_MANIFEST_SCHEMA:
         errors.append(f"Unexpected manifest schema: {manifest.get('schema')!r}")
 
     checked = 0
-    for entry in manifest.get("files", []):
-        file_path = target_path / entry["path"]
+    hosts = manifest.get("hosts", [manifest.get("host")])
+    if not isinstance(hosts, list) or not hosts or not all(h in VALID_HOSTS for h in hosts):
+        raise ValueError("Invalid hosts in installation manifest")
+    registered = {e["path"] for e in manifest["files"]}
+    if "hosts" in manifest:
+        required = {"AGENTS.md", ".md_harness/profile.json"}
+        for selected in hosts:
+            if selected in HOOK_FILES:
+                required.add(HOOK_FILES[selected])
+        if "claude" in hosts:
+            required.add(CLAUDE_IMPORT)
+        if "codex" in hosts and (target_path / "AGENTS.override.md").exists():
+            required.add("AGENTS.override.md")
+        for missing in sorted(required - registered):
+            errors.append(f"Missing installed record for {missing}. Run moldarwin init to refresh.")
+    for entry in manifest["files"]:
+        file_path = project_file(target_path, entry["path"])
         if not file_path.is_file():
             errors.append(f"Missing installed file: {entry['path']}")
             continue
-        actual = sha256_file(file_path)
-        if actual != entry["sha256"]:
+        raw = file_path.read_bytes()
+        actual = sha256_bytes(raw)
+        try:
+            matches = verify_shared(entry, raw)
+        except ValueError as exc:
+            errors.append(f"Invalid installed file {file_path}: {exc}")
+            continue
+        if not matches:
             errors.append(
                 f"SHA-256 mismatch for {entry['path']}: expected {entry['sha256']}, got {actual}"
             )
@@ -694,7 +640,7 @@ def verify_target_install(target: Path | str) -> dict[str, Any]:
         checked += 1
 
     entry_doc = manifest.get("entry_doc")
-    if isinstance(entry_doc, str):
+    if isinstance(entry_doc, str) and "hosts" not in manifest:
         entry_file = target_path / entry_doc
         if entry_file.is_file():
             line_count = len(entry_file.read_text(encoding="utf-8").splitlines())
@@ -709,6 +655,7 @@ def verify_target_install(target: Path | str) -> dict[str, Any]:
         "manifest_path": str(manifest_path),
         "profile": manifest.get("profile"),
         "host": manifest.get("host"),
+        "hosts": hosts,
         "checked_files": checked,
         "errors": errors,
     }
@@ -717,6 +664,9 @@ def verify_target_install(target: Path | str) -> dict[str, Any]:
 def run_doctor(
     repo_root: Path | str | None = None,
     target: Path | str | None = None,
+    *,
+    live: bool = False,
+    requested_host: str | None = None,
 ) -> dict[str, Any]:
     """Validate all declarative profiles, skills, compiled line budgets, and optional target install."""
     root = find_repo_root(repo_root)
@@ -739,7 +689,7 @@ def run_doctor(
         entry_lines_by_executor: dict[str, dict[str, int]] = {}
         if not p_errors:
             skills = [load_skill(rel, repo_root=root) for rel in profile.skills]
-            for host in ("claude", "codex", "antigravity"):
+            for host in sorted(VALID_HOSTS):
                 try:
                     rendered = render_entry_doc(profile, skills, host)
                     entry_lines[host] = len(rendered.splitlines())
@@ -748,7 +698,7 @@ def run_doctor(
             for exec_prof in executor_profiles:
                 exec_name = str(exec_prof.get("model") or "unknown")
                 exec_host_lines: dict[str, int] = {}
-                for host in ("claude", "codex", "antigravity"):
+                for host in sorted(VALID_HOSTS):
                     try:
                         rendered = render_entry_doc(
                             profile, skills, host, executor_profile=exec_prof
@@ -784,7 +734,7 @@ def run_doctor(
                 for rel in lead_profile.skills
                 if not rel.startswith("methods/")
             ] + [pack.skill]
-            for host in ("claude", "codex", "antigravity"):
+            for host in sorted(VALID_HOSTS):
                 try:
                     rendered = render_entry_doc(lead_profile, pk_skills, host, pack=pack)
                     pk_entry_lines[host] = len(rendered.splitlines())
@@ -793,7 +743,7 @@ def run_doctor(
             for exec_prof in executor_profiles:
                 exec_name = str(exec_prof.get("model") or "unknown")
                 exec_host_lines = {}
-                for host in ("claude", "codex", "antigravity"):
+                for host in sorted(VALID_HOSTS):
                     try:
                         rendered = render_entry_doc(
                             lead_profile,
@@ -838,9 +788,30 @@ def run_doctor(
             + ", ".join(missing_clis)
         )
 
+    if (live or requested_host) and target is None:
+        target = Path.cwd()
+    probes: list[dict[str, Any]] = []
     target_verification = verify_target_install(target) if target is not None else None
     if target_verification is not None and not target_verification["ok"]:
         errors.extend(target_verification["errors"])
+    elif target_verification and (live or requested_host):
+        installed = target_verification["hosts"]
+        selected = list(HOOK_FILES) if requested_host == "both" else (
+            [requested_host] if requested_host else installed
+        )
+        for selected_host in selected:
+            if selected_host not in installed or selected_host not in HOOK_FILES:
+                errors.append(f"Host {selected_host} is not installed or does not support live checks")
+                continue
+            if live:
+                from md_harness.host.probe import probe_host
+
+                probe = probe_host(Path(target).expanduser().resolve(), selected_host)
+                probes.append(probe)
+                warnings.extend(probe.get("warnings", []))
+                if not probe["ok"]:
+                    failures = probe.get("errors") or ["Host probe failed"]
+                    errors.extend(f"{selected_host}: {err}" for err in failures)
 
     return {
         "ok": len(errors) == 0,
@@ -850,6 +821,7 @@ def run_doctor(
         "executors": executor_reports,
         "cli_availability": cli_availability,
         "target_verification": target_verification,
+        "host_probes": probes,
         "warnings": warnings,
         "errors": errors,
     }

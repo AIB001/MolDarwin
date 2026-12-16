@@ -448,7 +448,8 @@ def _stage_installed_role(task: SubagentTask, workspace: Path) -> bool:
     skills = manifest.get("subagent_skills", {}).get(task.role)
     if not skills:
         raise ValueError(f"Missing installed skills for {task.role}. Reinstall the lead profile.")
-    base = Path(".claude" if manifest["host"] == "claude" else ".agents")
+    host = task.host if manifest["host"] == "both" else manifest["host"]
+    base = Path(".claude" if host == "claude" else ".agents")
     agent = base / "agents" / f"{task.role}.md"
     skill_dirs = {base / "skills" / name for name in skills}
     required = {agent, *(folder / "SKILL.md" for folder in skill_dirs)}
@@ -471,6 +472,10 @@ def _stage_installed_role(task: SubagentTask, workspace: Path) -> bool:
         required.discard(rel)
     if required:
         raise ValueError(f"Incomplete {task.role} skill manifest")
+    if task.host == "claude":
+        entry = workspace / ".claude" / "CLAUDE.md"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text("@../AGENTS.md\n", encoding="utf-8")
     return True
 
 

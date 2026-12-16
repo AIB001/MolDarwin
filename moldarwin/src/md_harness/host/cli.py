@@ -22,9 +22,9 @@ def _emit(payload: dict[str, Any], as_json: bool, text_lines: list[str]) -> None
             print(line)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(prog: str = "md-harness") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="md-harness",
+        prog=prog,
         description="Compile and install MolDarwin declarative profiles for Codex CLI and Claude Code.",
     )
     parser.add_argument("--json", action="store_true", dest="json_global", help="Emit JSON output")
@@ -53,23 +53,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = subparsers.add_parser("doctor", help="Validate profiles, packs, skills, and optional target install")
     p_doc.add_argument("--repo-root", type=Path, default=None, help="Path to moldarwin root")
     p_doc.add_argument("--target", type=Path, default=None, help="Installed target workspace to verify")
+    p_doc.add_argument("--live", action="store_true", help="Probe installed hosts in isolated local sessions")
+    p_doc.add_argument("--host", choices=("codex", "claude", "both"), help="Select installed hosts to verify")
     p_doc.add_argument("--json", action="store_true", help="Emit JSON output")
 
+    unified = prog == "moldarwin"
     p_init = subparsers.add_parser("init", help="Install a profile (+ optional domain pack) into a target directory")
     p_init.add_argument(
         "--host",
-        choices=("codex", "claude", "antigravity"),
-        required=True,
+        choices=("codex", "claude", "both", "antigravity"),
+        required=not unified,
         help="Target agent host",
     )
-    p_init.add_argument("--profile", required=True, help="Profile name (e.g. lead-smdd, lead-e2e)")
+    p_init.add_argument("--profile", required=not unified, help="Profile name (e.g. lead-smdd, lead-e2e)")
     p_init.add_argument("--pack", default=None, help="Optional active scientific Domain Pack ID (e.g. pack-ligand-sar)")
     p_init.add_argument(
         "--executor-model",
         default=None,
         help="Optional EASE executor model profile name (e.g. deepseek-v4.1-flash-1017)",
     )
-    p_init.add_argument("--target", type=Path, required=True, help="Target workspace directory")
+    p_init.add_argument("--target", type=Path, required=not unified, help="Target workspace directory")
     p_init.add_argument("--transfer-bank", type=Path, help="Freeze admitted reviews and execution recipes from an offline bank")
     p_init.add_argument(
         "--codex-home",
@@ -79,6 +82,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init.add_argument("--repo-root", type=Path, default=None, help="Path to moldarwin root")
     p_init.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    if unified:
+        p_init.set_defaults(host="both", profile="lead-e2e")
+        p_init.description = "Install lead-e2e for Codex and Claude Code by default."
+        start = subparsers.add_parser(
+            "start",
+            help="Launch an installed interactive host",
+            epilog="Place host arguments after --, for example moldarwin start . --host codex -- --help",
+        )
+        start.add_argument("--host", choices=("codex", "claude"), help="Prefer Codex if both are available")
+        for command in (p_init, p_doc, start):
+            command.add_argument("directory", metavar="DIR", type=Path, nargs="?", help="Workspace directory")
 
     p_plugin = subparsers.add_parser(
         "export-plugin",
@@ -134,7 +149,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    return dispatch(parser.parse_args(argv))
+
+
+def dispatch(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False) or args.json_global)
 
     try:
@@ -190,7 +208,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if res.get("ok") else 1
 
         if args.command == "doctor":
-            report = run_doctor(repo_root=args.repo_root, target=args.target)
+            report = run_doctor(
+                repo_root=args.repo_root, target=args.target, live=args.live, requested_host=args.host
+            )
             lines = [f"doctor ok={report['ok']} repo_root={report['repo_root']}"]
             for p in report["profiles"]:
                 status = "OK" if p["ok"] else "ERR"
@@ -204,6 +224,12 @@ def main(argv: list[str] | None = None) -> int:
                     f"  [{status}] {pk['pack_id']} ({pk['generation']}) cli={','.join(pk['cli_tools'])} "
                     f"entry_lines={pk['entry_lines']}"
                 )
+            for probe in report["host_probes"]:
+                checks = ", ".join(
+                    f"{name}={value['status']}" for name, value in probe["checks"].items()
+                )
+                lines.append(f"  {probe['host']} (isolated) {checks}")
+                lines.extend(f"  WARNING: {warning}" for warning in probe.get("warnings", []))
             for err in report["errors"]:
                 lines.append(f"  ERROR: {err}")
             _emit(report, as_json, lines)
@@ -230,6 +256,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"  subagents: {', '.join(manifest['subagents']) or 'none'}",
                 f"  manifest: {manifest['manifest_path']}",
             ]
+            for backup in manifest["backups"]:
+                lines.append(f"  Saved locally modified file at {backup}")
+            if "codex" in manifest["hosts"]:
+                lines.append("  Review project trust and approve the two md-guard commands in Codex /hooks.")
             _emit(payload, as_json, lines)
             return 0
 
@@ -258,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
             ]
             _emit(payload, as_json, lines)
             return 0
-    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         err_payload = {"ok": False, "error": str(exc)}
         if as_json:
             print(json.dumps(err_payload, indent=2, sort_keys=True))

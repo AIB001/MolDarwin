@@ -1159,6 +1159,9 @@ def evaluate_stop(
     session_id: str | None = None,
 ) -> GuardDecision:
     """Evaluate Stop Gate for objective hard defects, bounded by max_blocks."""
+    if payload.get("stop_hook_active") is True:
+        # Claude Code and Codex already continued this turn after a Stop decision.
+        return GuardDecision(decision="allow", defects=[], reason="", extra={"counterexamples": []})
     cwd = Path(
         workspace
         or payload.get("cwd")

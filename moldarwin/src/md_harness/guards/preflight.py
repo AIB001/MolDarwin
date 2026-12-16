@@ -1379,6 +1379,18 @@ def evaluate_pre_tool(
         or payload.get("CommandLine")
         or ""
     )
+    if tool_name == "apply_patch":
+        # Codex puts the patch in tool_input.command. Its body is file content,
+        # so validate complete file paths (including spaces and move targets).
+        targets = re.findall(
+            r"^\*\*\* (?:Add File|Delete File|Update File|Move to): (.+)$",
+            command,
+            re.MULTILINE,
+        )
+        if targets:
+            tool_input = {**tool_input, "paths": targets}
+            tool_input.pop("command", None)
+            command = ""
 
     classification = classify_action_reversibility(
         payload, tool_name, tool_input, command, resolved_policy

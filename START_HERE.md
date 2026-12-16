@@ -4,6 +4,8 @@
 
 > **Standalone Guarantee**: Every runtime module in `moldarwin/`, `molorigin/`, `molcat/`, and `prism/` is completely self-contained and installable (`pip install -e ./moldarwin ./molorigin ./molcat ./prism`). Removing `etalon/` does not affect any CLI, engine, or test.
 
+For installation, host verification and launch, see the [Quick Start](README.md#quick-start). Use `moldarwin init ~/MolDarwin-projects/demo` to create an external dual-host workspace. Run `moldarwin start ~/MolDarwin-projects/demo` to open it.
+
 ---
 
 ## 1. Repository Map (30-Second Orientation)
@@ -23,7 +25,7 @@
 
 - **Dev Repo (`mol-lab/` locally, `/data3/zx/mol-lab-vnext/` remotely)**: Source packages, unit tests, and developer `AGENTS.md`. Never create live agent workspaces inside the Dev Repo.
 - **Evaluator Vault (`/data3/zx/mol-lab-vault/`)**: Frozen benchmark datasets (`datasets/`) and verified run receipts (`runs/LATEST_DASHBOARD.md`). Invisible to isolated discovery agents.
-- **Isolated Runtime Sandboxes (`../mol-lab-sandboxes/` locally, `/data3/zx/mol-lab-sandboxes/` remotely)**: Sibling root where `md-harness init --host <claude|codex|antigravity> --profile lead-e2e --target <sandbox>` compiles the unified 28-line runtime `AGENTS.md` + `.claude`/`.agents` skills + `md-guard` Workspace Jail (`WORKSPACE_JAIL_ESCAPE_BLOCKED`).
+- **Isolated Runtime Sandboxes (`../mol-lab-sandboxes/` locally, `/data3/zx/mol-lab-sandboxes/` remotely)**: Sibling root where `md-harness init --host <claude|codex|both|antigravity> --profile lead-e2e --target <sandbox>` compiles the unified runtime `AGENTS.md` + `.claude`/`.agents` skills + `md-guard` Workspace Jail (`WORKSPACE_JAIL_ESCAPE_BLOCKED`).
 
 ### 4-Zone Campaign Storage Contract (Inside Each Sandbox Campaign)
 

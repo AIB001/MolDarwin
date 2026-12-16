@@ -36,6 +36,14 @@ def _load_optional_json_file(path: str | None, flag_name: str) -> dict[str, Any]
     return obj
 
 
+def _wire_format(explicit: str | None, payload: dict[str, Any]) -> str:
+    """Use the shared native hook protocol and preserve the full CLI diagnostic format."""
+    requested = explicit or os.environ.get("MD_GUARD_WIRE_FORMAT")
+    if requested:
+        return "codex" if requested == "claude" else requested
+    return "codex" if payload.get("hook_event_name") in ("PreToolUse", "Stop") else "full"
+
+
 def build_hooks_manifest(
     guard_cmd: str = "md-guard",
     wire_format: str = "codex",
@@ -71,7 +79,7 @@ def build_hooks_manifest(
         "hooks": {
             "PreToolUse": [
                 {
-                    "matcher": "Bash",
+                    "matcher": ".*",
                     "hooks": [{"type": "command", "command": f"{guard_cmd} pre-tool{wf}"}],
                 }
             ],
@@ -115,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--input", default=None, help="Read JSON payload from file instead of stdin.")
     p_pre.add_argument(
         "--wire-format",
-        choices=("full", "codex", "antigravity"),
+        choices=("full", "codex", "claude", "antigravity"),
         default=None,
         help="Output JSON wire format ('codex' for Codex/Claude, 'antigravity' for Antigravity hooks).",
     )
@@ -165,7 +173,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--input", default=None, help="Read JSON payload from file instead of stdin.")
     p_stop.add_argument(
         "--wire-format",
-        choices=("full", "codex", "antigravity"),
+        choices=("full", "codex", "claude", "antigravity"),
         default=None,
         help="Output JSON wire format ('codex' for Codex/Claude, 'antigravity' for Antigravity hooks).",
     )
@@ -185,9 +193,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_hooks.add_argument("--guard-cmd", default="md-guard", help="Command prefix for md-guard.")
     p_hooks.add_argument(
         "--wire-format",
-        choices=("codex", "antigravity"),
+        choices=("codex", "claude", "antigravity"),
         default="codex",
-        help="Target host hook schema ('codex' or 'antigravity').",
+        help="Target host hook schema ('codex', 'claude' or 'antigravity').",
     )
     p_hooks.add_argument(
         "--no-evidence-first",
@@ -201,6 +209,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    payload: dict[str, Any] = {}
 
     try:
         if args.command == "print-hooks":
@@ -246,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
                 policy["block_copyleft"] = True
             if args.allow_harness_source_inspection:
                 policy["block_harness_source_inspection"] = False
-            wire_format = args.wire_format or os.environ.get("MD_GUARD_WIRE_FORMAT", "full")
+            wire_format = _wire_format(args.wire_format, payload)
             decision = evaluate_pre_tool(payload, workspace=args.workspace, policy=policy)
             print(
                 json.dumps(
@@ -273,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
                 spec["eval_graph_path"] = args.eval_graph
             if args.ledger_dir:
                 spec["ledger_dir"] = args.ledger_dir
-            wire_format = args.wire_format or os.environ.get("MD_GUARD_WIRE_FORMAT", "full")
+            wire_format = _wire_format(args.wire_format, payload)
             if args.deliverable:
                 existing = list(spec.get("deliverables") or [])
                 existing.extend(args.deliverable)
@@ -298,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
 
         parser.error(f"Unknown command: {args.command}")
     except (ValueError, OSError, json.JSONDecodeError) as exc:
-        wf = getattr(args, "wire_format", None) or os.environ.get("MD_GUARD_WIRE_FORMAT", "full")
+        wf = _wire_format(getattr(args, "wire_format", None), payload)
         if wf == "codex":
             print("{}", file=sys.stdout)
             return 0

@@ -61,3 +61,16 @@ def test_installed_wheel_initializes_lead_outside_checkout(tmp_path: Path) -> No
     assert report["ok"], report["errors"]
     assert Path(report["repo_root"]).is_relative_to(venv.resolve())
     assert report["packs"] and report["executors"]
+
+    unified = scripts / f"moldarwin{suffix}"
+    both = tmp_path / "shared workspace"
+    manifest = json.loads(run(unified, "init", both, "--json"))
+    assert set(manifest["hosts"]) == {"codex", "claude"}
+    assert (both / ".claude/CLAUDE.md").read_text().count("@../AGENTS.md") == 1
+    for role in manifest["subagents"]:
+        assert (both / f".codex/agents/{role}.toml").is_file()
+        assert (both / f".claude/agents/{role}.md").is_file()
+    for name in (".codex/hooks.json", ".claude/settings.json"):
+        assert set(json.loads((both / name).read_text())["hooks"]) == {"PreToolUse", "Stop"}
+    assert json.loads(run(unified, "doctor", both, "--host", "both", "--json"))["ok"]
+    assert "start" in run(unified, "--help")
