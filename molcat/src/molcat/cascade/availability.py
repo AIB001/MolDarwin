@@ -33,8 +33,9 @@ from __future__ import annotations
 import importlib.util
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 
-from molcat.assets import AssetState, asset_spec, asset_status
+from molcat.assets import AssetState, asset_spec, asset_status, default_asset_root
 from molcat.backends.catalog import distribution_for_module
 from molcat.cascade.catalog import BackendOption
 from molcat.plugins.registry import PluginRegistry
@@ -67,8 +68,8 @@ def missing_requirements(option: BackendOption) -> tuple[str, ...]:
 
 
 @lru_cache(maxsize=64)
-def _asset_state(asset_id: str) -> AssetState:
-    """The state of one declared asset, cached like the package probe.
+def _asset_state(asset_id: str, root: Path) -> AssetState:
+    """Cache each asset per directory so another workspace cannot inherit its state.
 
     Cached for the same reason: a builder page and the plan it exports have to
     describe one consistent machine.  ``asset_status`` stats each declared file
@@ -77,7 +78,7 @@ def _asset_state(asset_id: str) -> AssetState:
     """
 
     try:
-        return asset_status(asset_spec(asset_id)).state
+        return asset_status(asset_spec(asset_id), root=root).state
     except (KeyError, OSError):
         # An asset id no adapter declares any more, or a root that cannot be
         # read: both mean "you cannot rely on this file being there".
@@ -90,7 +91,7 @@ def missing_assets(option: BackendOption) -> tuple[str, ...]:
     return tuple(
         asset_id
         for asset_id in option.requires_assets
-        if _asset_state(asset_id) is not AssetState.READY
+        if _asset_state(asset_id, default_asset_root().absolute()) is not AssetState.READY
     )
 
 

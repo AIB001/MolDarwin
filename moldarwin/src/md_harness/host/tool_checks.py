@@ -63,8 +63,15 @@ async def _list_mcp(path: str, query: str) -> tuple[dict[str, list[str]], Any]:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
+    # The stdio client filters the environment. Pass only the resolved asset directory.
+    env = None
+    if query == "molcat_capabilities":
+        from molcat.assets import default_asset_root
+
+        env = {"MOLCAT_ASSET_ROOT": str(default_asset_root().absolute())}
+    server = StdioServerParameters(command=path, args=[], env=env)
     with TemporaryFile(mode="w+") as errors:
-        async with stdio_client(StdioServerParameters(command=path, args=[]), errlog=errors) as io:
+        async with stdio_client(server, errlog=errors) as io:
             async with ClientSession(*io) as session:
                 caps = (await session.initialize()).capabilities
                 names = {"tools": [], "resources": [], "prompts": []}
