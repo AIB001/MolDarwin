@@ -1,0 +1,39 @@
+{
+  "schema": "md-profile/1",
+  "name": "lead-smdd",
+  "role": "lead",
+  "summary": "Single-agent scientific lead profile for small-molecule design combining emergent task self-modeling, latency-adaptive counterfactual experiments, and on-demand atomic CLI tools.",
+  "skills": [
+    "meta/problem-framing",
+    "meta/budgeted-experiment-design",
+    "meta/falsification-and-delivery",
+    "methods/2d-sar-modeling",
+    "methods/3d-structure-and-lead-design"
+  ],
+  "cli_tools": [
+    "md-pocket",
+    "md-complex",
+    "md-sar",
+    "md-chem",
+    "md-fragment"
+  ],
+  "cli_cheatsheet": [
+    "md-pocket cavity --pdb P --center X,Y,Z --radius R | md-pocket vectors --pdb P --ligand L",
+    "md-complex interactions --complex C [--engine auto] | diff --reference R --candidate C_OR_DIR | pose-rmsd --pocket-pdb P --reference F1 [F2] --candidate C_OR_DIR",
+    "md-sar contrast --actives A --inactives I | benchmark --actives A --inactives I | validate --solution S.py --fn FN --actives A --inactives I",
+    "md-chem profile --smiles S [--reference R] | scorecard --rules R.json --candidates C.json | mmp --candidates C.json [--rules R.json --reference R] | analogs --smiles S",
+    "md-fragment geometry --fragments F1 [F2] [--pdb P] | check-incorporation --fragments F1 [F2] --smiles S"
+  ],
+  "subagents": [],
+  "hooks": {
+    "pre_tool": "md-guard pre-tool",
+    "stop": "md-guard stop"
+  },
+  "invariants": [
+    "Separate measured_here evidence from predicted_model, literature, and convention; never claim an unmeasured constraint as satisfied.",
+    "Check deterministic local chemistry, 3D geometry, and hard constraints before spending scarce evaluation budget.",
+    "Verify 3D poses across the full ensemble in the exact receptor pocket C-alpha frame and with the highest-fidelity interaction engine available.",
+    "Reserve enough evaluation budget and wall time to test a structurally distinct replacement or widen a borderline margin before finishing.",
+    "Keep the best verified, schema-valid deliverable on disk and update it only when new measurements strictly improve qualification."
+  ]
+}

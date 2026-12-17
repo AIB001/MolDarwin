@@ -1,0 +1,64 @@
+{
+  "schema": "md-profile/1",
+  "name": "lead-e2e",
+  "role": "lead",
+  "summary": "End-to-end discovery Lead orchestrating MolOrigin, MolCat, and PRISM specialist subagents with cross-pillar bridges and GPU/job governance.",
+  "skills": [
+    "meta/problem-framing",
+    "meta/budgeted-experiment-design",
+    "meta/falsification-and-delivery",
+    "orchestration/pillar-boundaries",
+    "orchestration/parallel-dispatch-and-arbitration"
+  ],
+  "cli_tools": [
+    "md-harness",
+    "md-subagent",
+    "md-evo",
+    "md-bridge",
+    "md-gpu",
+    "md-job",
+    "md-ledger",
+    "md-verifier"
+  ],
+  "cli_cheatsheet": [
+    "md-harness capabilities --json",
+    "md-harness capabilities --role prism --json",
+    "md-harness call molorigin capabilities",
+    "md-harness call molcat capabilities",
+    "md-harness call prism capabilities",
+    "md-bridge run-campaign --help",
+    "md-evo physics-rsi --campaign CAMPAIGN --output-dir physics --json"
+  ],
+  "subagents": [
+    {
+      "name": "molorigin",
+      "profile": "sub-molorigin",
+      "summary": "Evidence acquisition, target dossiers, experimental structure templates, compound sourcing and independent review of positive, negative and uncertain PRISM signals.",
+      "cli_tools": ["md-harness", "molorigin", "molorigin-runner", "md-bridge", "md-ledger", "md-verifier"]
+    },
+    {
+      "name": "molcat",
+      "profile": "sub-molcat",
+      "summary": "Auditable hierarchical library screening, structural alerts, optional isolated GPU docking, shortlist handoff and evidence-gated follow-up screens.",
+      "cli_tools": ["md-harness", "molcat", "molcat-runner", "md-bridge", "md-gpu", "md-ledger", "md-verifier"]
+    },
+    {
+      "name": "prism",
+      "profile": "sub-prism",
+      "summary": "PRISM system builds, MD, intermediate MM/PBSA ranking, FEP (standard or repex), conditional PMF alternatives, REST2, job monitoring, readout and hydrogenated 3D generation.",
+      "cli_tools": ["md-harness", "prism", "prism-runner", "prism-builder", "prism-generate", "md-bridge", "md-gpu", "md-job", "md-ledger", "md-verifier"]
+    }
+  ],
+  "hooks": {
+    "pre_tool": "md-guard pre-tool",
+    "stop": "md-guard stop"
+  },
+  "invariants": [
+    "Use md-harness call ROLE OPERATION for local requests and md_harness.dispatch.pillars.invoke for repeated calls in one Python process.",
+    "Preserve evidence-class provenance in md-ledger; literature hits and docking scores are not validated binding rulings.",
+    "Delegate heavy pillar work through md-subagent and consume bounded <=3 KB md-subagent-receipt/1 handoffs; inspect full traces selectively.",
+    "Enforce cross-pillar contracts via md-bridge before handing artifacts across MolOrigin, MolCat, and PRISM.",
+    "Manage GPU slots with md-gpu and long simulations with detached md-job lifecycles. Never block a single turn on multi-hour MD. Use specialist reports to check numerical settings. Scientific acceptance needs independent evidence.",
+    "Arbitrate conflicting evidence explicitly rather than averaging incompatible signals, and keep verified artifacts on disk."
+  ]
+}

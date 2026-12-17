@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+Main SystemBuilder class that orchestrates the system building workflow.
+"""
+
+from pathlib import Path
+
+from .base import SystemBuilderBase
+from .protein import ProteinProcessorMixin
+from .topology import TopologyProcessorMixin
+from .coordinates import CoordinateProcessorMixin
+from .solvation import SolvationProcessorMixin
+from .metals import MetalProcessorMixin
+
+try:
+    from ..colors import print_success, print_info
+except ImportError:
+    from prism.utils.colors import print_success, print_info
+
+
+class SystemBuilder(
+    SystemBuilderBase,
+    ProteinProcessorMixin,
+    TopologyProcessorMixin,
+    CoordinateProcessorMixin,
+    SolvationProcessorMixin,
+    MetalProcessorMixin,
+):
+    """
+    Builds a complete protein-ligand system for GROMACS simulations.
+
+    This class encapsulates the GROMACS commands needed to process a protein,
+    combine it with a ligand, create a simulation box, solvate it, and add ions.
+    It is designed to be robust, especially in handling the output of GROMACS
+    tools to ensure consistency between coordinate and topology files.
+    """
+
+    def build(
+        self,
+        cleaned_protein_path: str,
+        lig_ff_dirs,
+        ff_idx: int,
+        water_idx: int,
+        ff_info: dict = None,
+        water_info: dict = None,
+        nter: str = None,
+        cter: str = None,
+        source_receptor: str = None,
+    ) -> str:
+        """
+        Runs the full system building workflow with support for multiple ligands.
+
+        Args:
+            cleaned_protein_path: Path to the cleaned protein PDB file.
+            source_receptor: Original PDB with LINK and source chain identities.
+            lig_ff_dirs: Path to directory containing ligand force field files (str),
+                        or list of paths for multiple ligands, or None for protein-only.
+            ff_idx: The index of the protein force field to use.
+            water_idx: The index of the water model to use.
+            ff_info: Dictionary containing force field info (name, dir, path)
+            nter: N-terminal type for pdb2gmx (e.g., 'NH3+', 'NH2'). Default: auto-select
+            cter: C-terminal type for pdb2gmx (e.g., 'COO-', 'COOH'). Default: auto-select
+            water_info: Dictionary containing water model info (name, label, description)
+
+        Returns:
+            The path to the directory containing the final model files.
+        """
+        try:
+            print_info("Building GROMACS Model")
+
+            from prism.terminal_caps import attached_caps, for_template, restore_caps, validate_caps, without_caps
+            from prism.zinc import RECEIPT, find_zinc_site, validate_zinc_model
+            from . import zaff
+
+            receptor = Path(source_receptor or cleaned_protein_path).read_text()
+            site = find_zinc_site(receptor)
+            caps = attached_caps(receptor)
+            if (self.model_dir / "solv_ions.gro").exists() and not self.overwrite:
+                validate_zinc_model(receptor, self.model_dir)
+                validate_caps(caps, self.model_dir)
+                print(f"Final model file solv_ions.gro already exists in {self.model_dir}, skipping model building.")
+                return str(self.model_dir)
+
+            # Store water model name for use in solvation
+            self.water_model_name = water_info.get("name", "tip3p") if water_info else "tip3p"
+            # Store force field info for terminal atom fixing
+            self.ff_info = ff_info
+
+            # Normalize lig_ff_dirs to always be a list (or None for protein-only)
+            if lig_ff_dirs is None:
+                lig_ff_list = None
+            elif isinstance(lig_ff_dirs, str):
+                # Legacy single ligand support
+                lig_ff_list = [lig_ff_dirs]
+            elif isinstance(lig_ff_dirs, list):
+                lig_ff_list = lig_ff_dirs
+            else:
+                raise TypeError(f"lig_ff_dirs must be None, str, or list, got {type(lig_ff_dirs)}")
+
+            if (self.model_dir / RECEIPT).exists() or (site and (self.model_dir / "pro.gro").exists()):
+                raise ValueError("Use a fresh directory to build a structural zinc site")
+            zinc_parameters = zaff.load_parameters() if site else None
+            if caps:
+                if nter is not None or cter is not None:
+                    raise ValueError("Cannot combine explicit terminal patches with supplied peptide caps")
+                if not ff_info or not ff_info.get("dir"):
+                    raise ValueError("A named force field is required for supplied peptide caps")
+                uncapped = self.model_dir / "protein_before_caps.pdb"
+                uncapped.write_text(without_caps(Path(cleaned_protein_path).read_text(), caps))
+                cleaned_protein_path = str(uncapped)
+            fixed_pdb = self._fix_protein(cleaned_protein_path)
+
+            # Apply PROPKA renaming AFTER pdbfixer (pdbfixer may revert HIS names)
+            protonation_method = self.config.get("protonation", {}).get("method", "gromacs")
+            if protonation_method == "propka":
+                self._apply_propka_renaming(fixed_pdb)
+
+            if site:
+                fixed_pdb = str(zaff.stage_protein(site, Path(fixed_pdb), self.model_dir))
+
+            if caps:
+                from .topology import _find_installed_forcefield_dir
+
+                selected = Path(ff_info["path"]) if ff_info.get("path") else None
+                if not selected or not selected.is_dir():
+                    selected = _find_installed_forcefield_dir(ff_info["dir"])
+                if not selected:
+                    raise ValueError(f"Missing force field for supplied peptide caps: {ff_info['dir']}")
+                restored = restore_caps(Path(fixed_pdb).read_text(), caps)
+                capped = self.model_dir / "protein_with_caps.pdb"
+                capped.write_text(for_template(restored, selected))
+                fixed_pdb = str(capped)
+
+            protein_gro, topol_top = self._generate_topology(
+                fixed_pdb, ff_idx, water_idx, ff_info, water_info, nter, cter
+            )
+
+            # Process ligands if provided
+            if lig_ff_list is not None and len(lig_ff_list) > 0:
+                self._fix_topology_multi_ligands(topol_top, lig_ff_list)
+                complex_gro = self._combine_protein_multi_ligands(protein_gro, lig_ff_list)
+            else:
+                # Protein-only system
+                print("\nSkipping ligand processing (protein-only system)")
+                complex_gro = protein_gro
+
+            if site:
+                zaff.install(site, self.model_dir, zinc_parameters)
+                validate_zinc_model(receptor, self.model_dir)
+
+            validate_caps(caps, self.model_dir)
+            boxed_gro = self._create_box(complex_gro)
+            solvated_gro = self._solvate(boxed_gro, topol_top)
+            self._add_ions(solvated_gro, topol_top)
+
+            print_success("System building completed")
+            print(f"System files are in {self.model_dir}")
+            return str(self.model_dir)
+
+        except (RuntimeError, FileNotFoundError) as e:
+            print(f"\nError during system build: {e}")
+            import traceback
+
+            traceback.print_exc()
+            return ""

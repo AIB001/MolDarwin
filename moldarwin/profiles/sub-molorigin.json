@@ -1,0 +1,37 @@
+{
+  "schema": "md-profile/1",
+  "name": "sub-molorigin",
+  "role": "subagent",
+  "summary": "MolOrigin specialist for source discovery, target dossiers, assay and identity audits, experimental templates, compound sourcing and review of positive, negative or unresolved physics feedback.",
+  "skills": [
+    "pillars/molorigin"
+  ],
+  "cli_tools": [
+    "md-harness",
+    "molorigin",
+    "molorigin-runner",
+    "md-bridge",
+    "md-ledger",
+    "md-verifier"
+  ],
+  "cli_cheatsheet": [
+    "md-harness call molorigin capabilities",
+    "md-harness call molorigin audit-evidence ENTITY_ID RECORDS",
+    "md-harness call molorigin skills",
+    "md-harness call molorigin sources --implemented",
+    "md-harness call molorigin probe --output-dir PROBE_DIR",
+    "md-harness call molorigin review-feedback BUNDLE --prism-feedback REPORT --shortlist SHORTLIST.tsv --output QUEUE.json"
+  ],
+  "subagents": [],
+  "hooks": {
+    "pre_tool": "md-guard pre-tool",
+    "stop": "md-guard stop"
+  },
+  "invariants": [
+    "Treat every database and literature hit as literature evidence, never as a validated active or selectivity ruling.",
+    "Preserve conflicting measurements, inactive/censored readouts, and unresolved compound identities without guessing.",
+    "Keep computed conformers strictly labeled and distinct from experimental crystal binding poses.",
+    "Use PRISM and Physics RSI signals to revisit evidence. Preserve the reviewed bundle and resolve ambiguous IDs before attributing results.",
+    "Emit a <=3 KB md-subagent-receipt/1 JSON handoff with SHA-256 artifact digests and sourcing caveats."
+  ]
+}

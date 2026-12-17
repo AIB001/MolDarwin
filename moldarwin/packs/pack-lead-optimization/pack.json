@@ -1,0 +1,49 @@
+{
+  "schema": "md-domain-pack/1",
+  "pack_id": "pack-lead-optimization",
+  "domain": "Multi-Objective Lead Optimization",
+  "generation": "gen0",
+  "parent_generation": null,
+  "summary": "Optimize coupled ADMET and potency objectives under strict hold-constant and hard chemistry gates via orthogonal MMP Pareto combination.",
+  "cli_tools": [
+    "md-chem",
+    "md-complex"
+  ],
+  "primary_workflow": [
+    "md-chem profile --smiles '<CAND>' --reference reference.sdf",
+    "md-chem scorecard --rules .md_harness/scorecard_rules.json --candidates measured.json",
+    "md-chem mmp --rules .md_harness/scorecard_rules.json --candidates measured.json --reference reference.sdf --max-combo-size 3"
+  ],
+  "verifier_cli": "md-chem scorecard --rules .md_harness/scorecard_rules.json --candidates measured.json",
+  "invariants": [
+    "Verify every hard chemistry/similarity gate locally via md-chem profile (--reference reference.sdf) before spending any assay call.",
+    "Track all measured candidates in a JSON ledger and run md-chem scorecard + md-chem mmp (--max-combo-size 3) after round-1 orthogonal probes.",
+    "Verify 3D binding affinity/probability early once a candidate clears or nearly clears ADMET gates; never overlap blocking 3D folding with ADMET calls."
+  ],
+  "pruned_antipatterns": [],
+  "routing": {
+    "inputs": [
+      "complex.pdb",
+      "reference.sdf"
+    ],
+    "deliverable_exts": [
+      ".smi"
+    ],
+    "keywords": [
+      "optimize the following properties",
+      "holding these properties approximately constant",
+      "decrease by at least",
+      "increase by at least",
+      "tanimoto similarity to reference: >="
+    ],
+    "required_basis": [],
+    "exclusion_predicates": [
+      "covalent warhead",
+      "protac",
+      "molecular glue",
+      "macrocycle"
+    ],
+    "min_score": 4.0,
+    "min_margin": 2.0
+  }
+}

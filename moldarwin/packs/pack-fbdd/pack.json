@@ -1,0 +1,51 @@
+{
+  "schema": "md-domain-pack/1",
+  "pack_id": "pack-fbdd",
+  "domain": "Fragment-Based Drug Design (Linking & Growing)",
+  "generation": "gen0",
+  "parent_generation": null,
+  "summary": "Link or grow crystal-positioned fragments into strain-free, clash-free drug-like leads that preserve crystal fragment poses (<2.0 A pocket-aligned RMSD).",
+  "cli_tools": [
+    "md-fragment",
+    "md-complex",
+    "md-chem"
+  ],
+  "primary_workflow": [
+    "md-fragment geometry --fragments fragment_0.sdf [fragment_1.sdf] --pdb pocket.pdb",
+    "md-fragment screen --fragments fragment_0.sdf [fragment_1.sdf] --pdb pocket.pdb --smiles-file cands.smi --max-seconds 25",
+    "md-complex pose-rmsd --pocket-pdb pocket.pdb --reference fragment_0.sdf [fragment_1.sdf] --candidate <pose_dir>"
+  ],
+  "verifier_cli": "md-complex pose-rmsd --pocket-pdb pocket.pdb --reference fragment_0.sdf --candidate <pose_dir>",
+  "invariants": [
+    "Maintain exact fragment incorporation with distinct_substructure_matches == 1 (never duplicate a fragment ring inside the linker).",
+    "Measure 3D pose retention strictly in the receptor pocket C-alpha alignment frame via md-complex pose-rmsd --pocket-pdb."
+  ],
+  "pruned_antipatterns": [],
+  "routing": {
+    "inputs": [
+      "fragment_0.sdf",
+      "fragment_1.sdf",
+      "pocket.pdb"
+    ],
+    "deliverable_exts": [
+      ".smi"
+    ],
+    "keywords": [
+      "molecular fragments",
+      "covalently links all fragments",
+      "fragment incorporation",
+      "fragment linking",
+      "fragment 3d pose rmsd",
+      "fragment_0.sdf"
+    ],
+    "required_basis": [],
+    "exclusion_predicates": [
+      "covalent warhead",
+      "protac",
+      "molecular glue",
+      "macrocycle"
+    ],
+    "min_score": 4.0,
+    "min_margin": 2.0
+  }
+}

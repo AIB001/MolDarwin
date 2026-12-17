@@ -1,0 +1,47 @@
+{
+  "schema": "md-domain-pack/1",
+  "pack_id": "pack-pocket-mapping",
+  "domain": "3D Binding Pocket & Pharmacophore Mapping",
+  "generation": "gen0",
+  "parent_generation": null,
+  "summary": "Identify conserved, biochemically complementary 3D pharmacophore anchor points inside receptor binding pockets.",
+  "cli_tools": [
+    "md-pocket"
+  ],
+  "primary_workflow": [
+    "md-pocket cavity --pdb receptor.pdb --center X,Y,Z --radius R",
+    "Verify pairwise separations >= 3.5 A and steric clearance >= 2.2 A across chains by Python",
+    "Check salt_bridge_gate_summary before assigning any formal Cation or Anion feature"
+  ],
+  "verifier_cli": "md-pocket cavity --pdb receptor.pdb --center X,Y,Z --radius R",
+  "invariants": [
+    "Combine target family catalytic/hinge/cofactor biochemistry with md-pocket cavity steric clearance and multi-chain conservation.",
+    "Assign formal Cation/Anion only when salt_bridge_gate_summary confirms an uncompensated, cavity-facing Asp/Glu or Arg/Lys sidechain."
+  ],
+  "pruned_antipatterns": [],
+  "routing": {
+    "inputs": [
+      "receptor.pdb"
+    ],
+    "deliverable_exts": [
+      ".csv"
+    ],
+    "keywords": [
+      "binding pocket center",
+      "conserved pharmacophoric",
+      "3d pharmacophore",
+      "solution.csv",
+      "pocket radius",
+      "donor, acceptor, aromatic, hydrophobic, cation, anion"
+    ],
+    "required_basis": [],
+    "exclusion_predicates": [
+      "covalent warhead",
+      "protac",
+      "molecular glue",
+      "macrocycle"
+    ],
+    "min_score": 4.0,
+    "min_margin": 2.0
+  }
+}

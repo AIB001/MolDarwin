@@ -1,0 +1,37 @@
+{
+  "schema": "md-pack-playbook/1",
+  "pack_id": "pack-scaffold-hopping",
+  "domain": "3D Interaction-Preserving Scaffold Hopping",
+  "variant_id": "gen0",
+  "description": "Design structurally novel, compact scaffolds that clear Tanimoto/MCS novelty caps while maximizing full-ensemble 3D protein-ligand interaction Jaccard.",
+  "parent_ids": [],
+  "bullets": [
+    {
+      "id": "workflow_1",
+      "section": "workflow",
+      "text": "`md-complex interactions --complex complex.pdb --engine auto`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "workflow_2",
+      "section": "workflow",
+      "text": "`md-complex screen-hops --complex complex.pdb --ref-ligand reference.sdf --smiles-file cands.smi --max-seconds 25`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "workflow_3",
+      "section": "workflow",
+      "text": "`md-complex diff --reference complex.pdb --candidate <pose_dir> --engine auto`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    }
+  ]
+}

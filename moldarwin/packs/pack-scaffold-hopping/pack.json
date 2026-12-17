@@ -1,0 +1,46 @@
+{
+  "schema": "md-domain-pack/1",
+  "pack_id": "pack-scaffold-hopping",
+  "domain": "3D Interaction-Preserving Scaffold Hopping",
+  "generation": "gen0",
+  "parent_generation": null,
+  "summary": "Design structurally novel, compact scaffolds that clear Tanimoto/MCS novelty caps while maximizing full-ensemble 3D protein-ligand interaction Jaccard.",
+  "cli_tools": [
+    "md-complex",
+    "md-chem"
+  ],
+  "primary_workflow": [
+    "md-complex interactions --complex complex.pdb --engine auto",
+    "md-complex screen-hops --complex complex.pdb --ref-ligand reference.sdf --smiles-file cands.smi --max-seconds 25",
+    "md-complex diff --reference complex.pdb --candidate <pose_dir> --engine auto"
+  ],
+  "verifier_cli": "md-complex diff --reference complex.pdb --candidate <pose_dir> --engine auto",
+  "invariants": [],
+  "pruned_antipatterns": [],
+  "routing": {
+    "inputs": [
+      "complex.pdb",
+      "reference.sdf"
+    ],
+    "deliverable_exts": [
+      ".smi"
+    ],
+    "keywords": [
+      "different scaffold",
+      "scaffold hop",
+      "bemis-murcko",
+      "maintains the same binding interactions",
+      "tanimoto similarity must be <",
+      "mcs atom count"
+    ],
+    "required_basis": [],
+    "exclusion_predicates": [
+      "covalent warhead",
+      "protac",
+      "molecular glue",
+      "macrocycle"
+    ],
+    "min_score": 4.0,
+    "min_margin": 2.0
+  }
+}

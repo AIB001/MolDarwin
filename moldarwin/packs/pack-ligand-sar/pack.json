@@ -1,0 +1,48 @@
+{
+  "schema": "md-domain-pack/1",
+  "pack_id": "pack-ligand-sar",
+  "domain": "2D Ligand SAR & Pharmacophore Modeling",
+  "generation": "gen0",
+  "parent_generation": null,
+  "summary": "Synthesize generalizable, recall-and-specificity-balanced 2D chemotype pharmacophore classifiers from small multi-scaffold active/inactive panels.",
+  "cli_tools": [
+    "md-sar"
+  ],
+  "primary_workflow": [
+    "md-sar contrast --actives actives.smi --inactives inactives.smi",
+    "md-sar benchmark --actives actives.smi --inactives inactives.smi",
+    "md-sar validate --solution solution.py --fn check_pharmacophore --actives actives.smi --inactives inactives.smi"
+  ],
+  "verifier_cli": "md-sar validate --solution solution.py --actives actives.smi --inactives inactives.smi",
+  "invariants": [
+    "Normalize inputs defensively inside standalone solution.py (strip salts, largest fragment, invalid SMILES -> False)."
+  ],
+  "pruned_antipatterns": [],
+  "routing": {
+    "inputs": [
+      "actives.smi",
+      "inactives.smi"
+    ],
+    "deliverable_exts": [
+      ".py"
+    ],
+    "keywords": [
+      "2d pharmacophore",
+      "active molecules",
+      "inactive molecules",
+      "check_pharmacophore",
+      "classifier",
+      "actives.smi",
+      "inactives.smi"
+    ],
+    "required_basis": [],
+    "exclusion_predicates": [
+      "covalent warhead",
+      "protac",
+      "molecular glue",
+      "macrocycle"
+    ],
+    "min_score": 4.0,
+    "min_margin": 2.0
+  }
+}

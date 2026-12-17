@@ -1,0 +1,40 @@
+{
+  "schema": "md-executor-profile/1",
+  "model": "gpt-6.2-sol",
+  "family": "gpt-6.2",
+  "provider": "openai",
+  "summary": "High-reliability reasoning executor for complex multi-step scientific analysis and adversarial verification.",
+  "context_window": 400000,
+  "max_output_tokens": 128000,
+  "default_reasoning_effort": "high",
+  "reasoning_efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh"
+  ],
+  "supports_tools": true,
+  "supports_parallel_tool_calls": true,
+  "supports_streaming": true,
+  "endpoint": {
+    "base_url": "https://api.openai.com/v1",
+    "wire_api": "responses"
+  },
+  "ease": {
+    "temperature": 0.1,
+    "top_p": 0.95,
+    "max_turns": 120,
+    "tool_choice": "auto",
+    "cost_tier": "high",
+    "prompt_cache": true
+  },
+  "steering": {
+    "prefer_help_before_retry": true,
+    "max_identical_retries": 0,
+    "require_verifier_before_delivery": true
+  },
+  "directives": [
+    "Treat mounted CLI tools as black-box contracts (<tool> --help); never inspect framework source files.",
+    "Never repeat an identical failing CLI call; check --help or pivot hypothesis immediately."
+  ]
+}

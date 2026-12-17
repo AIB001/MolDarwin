@@ -1,0 +1,55 @@
+{
+  "schema": "md-pack-playbook/1",
+  "pack_id": "pack-fbdd",
+  "domain": "Fragment-Based Drug Design (Linking & Growing)",
+  "variant_id": "gen0",
+  "description": "Link or grow crystal-positioned fragments into strain-free, clash-free drug-like leads that preserve crystal fragment poses (<2.0 A pocket-aligned RMSD).",
+  "parent_ids": [],
+  "bullets": [
+    {
+      "id": "workflow_1",
+      "section": "workflow",
+      "text": "`md-fragment geometry --fragments fragment_0.sdf [fragment_1.sdf] --pdb pocket.pdb`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "workflow_2",
+      "section": "workflow",
+      "text": "`md-fragment screen --fragments fragment_0.sdf [fragment_1.sdf] --pdb pocket.pdb --smiles-file cands.smi --max-seconds 25`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "workflow_3",
+      "section": "workflow",
+      "text": "`md-complex pose-rmsd --pocket-pdb pocket.pdb --reference fragment_0.sdf [fragment_1.sdf] --candidate <pose_dir>`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "principle_1",
+      "section": "principle",
+      "text": "Maintain exact fragment incorporation with distinct_substructure_matches == 1 (never duplicate a fragment ring inside the linker).",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "principle_2",
+      "section": "principle",
+      "text": "Measure 3D pose retention strictly in the receptor pocket C-alpha alignment frame via md-complex pose-rmsd --pocket-pdb.",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    }
+  ]
+}

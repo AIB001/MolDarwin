@@ -1,0 +1,46 @@
+{
+  "schema": "md-pack-playbook/1",
+  "pack_id": "pack-ligand-sar",
+  "domain": "2D Ligand SAR & Pharmacophore Modeling",
+  "variant_id": "gen0",
+  "description": "Synthesize generalizable, recall-and-specificity-balanced 2D chemotype pharmacophore classifiers from small multi-scaffold active/inactive panels.",
+  "parent_ids": [],
+  "bullets": [
+    {
+      "id": "workflow_1",
+      "section": "workflow",
+      "text": "`md-sar contrast --actives actives.smi --inactives inactives.smi`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "workflow_2",
+      "section": "workflow",
+      "text": "`md-sar benchmark --actives actives.smi --inactives inactives.smi`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "workflow_3",
+      "section": "workflow",
+      "text": "`md-sar validate --solution solution.py --fn check_pharmacophore --actives actives.smi --inactives inactives.smi`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "principle_1",
+      "section": "principle",
+      "text": "Normalize inputs defensively inside standalone solution.py (strip salts, largest fragment, invalid SMILES -> False).",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "schema": "md-pack-playbook/1",
+  "pack_id": "pack-pocket-mapping",
+  "domain": "3D Binding Pocket & Pharmacophore Mapping",
+  "variant_id": "gen0",
+  "description": "Identify conserved, biochemically complementary 3D pharmacophore anchor points inside receptor binding pockets.",
+  "parent_ids": [],
+  "bullets": [
+    {
+      "id": "workflow_1",
+      "section": "workflow",
+      "text": "`md-pocket cavity --pdb receptor.pdb --center X,Y,Z --radius R`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "workflow_2",
+      "section": "workflow",
+      "text": "`Verify pairwise separations >= 3.5 A and steric clearance >= 2.2 A across chains by Python`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "workflow_3",
+      "section": "workflow",
+      "text": "`Check salt_bridge_gate_summary before assigning any formal Cation or Anion feature`",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "principle_1",
+      "section": "principle",
+      "text": "Combine target family catalytic/hinge/cofactor biochemistry with md-pocket cavity steric clearance and multi-chain conservation.",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    },
+    {
+      "id": "principle_2",
+      "section": "principle",
+      "text": "Assign formal Cation/Anion only when salt_bridge_gate_summary confirms an uncompensated, cavity-facing Asp/Glu or Arg/Lys sidechain.",
+      "helpful": 0,
+      "harmful": 0,
+      "evidence": [],
+      "pool": "exploitation"
+    }
+  ]
+}
