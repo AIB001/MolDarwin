@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import shutil
+from contextlib import nullcontext
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -98,6 +100,64 @@ def test_load_and_summarize_episodes(tmp_path: Path) -> None:
     assert summary["pass_rate"] == 0.5
     assert summary["cost"]["wall_seconds"]["mean"] == 16.0
     assert summary["top_failures"] == [{"failure": "HARD_CONSTRAINT", "count": 1}]
+
+
+def test_summarize_review_skips_screen_trace_only_in_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    review = tmp_path / "REVIEW"
+    _write_episode_json(review / "episode.json", _ep("screen", True))
+    (review / "grade_receipt.json").write_text('{"schema":"md-screen-grade/1"}', encoding="utf-8")
+    trace = review / "graded_trace.jsonl"
+    trace.write_text(
+        '\n{"schema":"md-screen-trace/1","entity_id":"p1"}\n'
+        '{"schema":"md-screen-trace/1","entity_id":"p2"}\n',
+        encoding="utf-8",
+    )
+
+    assert rsi_cli_main(["summarize-episodes", str(review), "--json"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["total_episodes"] == summary["passed"] == 1
+    with pytest.raises(ValueError, match="Unsupported episode schema 'md-screen-trace/1'"):
+        load_episodes([trace])
+
+
+def test_directory_stops_reading_after_first_screen_trace_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "renamed.jsonl").touch()
+    row = '{"schema":"md-screen-trace/1"}\n'
+    with StringIO(row * 2) as stream:
+        monkeypatch.setattr(Path, "open", lambda *args, **kwargs: nullcontext(stream))
+        assert load_episodes([tmp_path]) == []
+        assert stream.tell() == len(row)
+
+
+@pytest.mark.parametrize(
+    ("record", "error"),
+    [
+        ('{"schema":"md-screen-trace/2"}', "Unsupported episode schema"),
+        ('{"schema":"md-episode/1"}', "episode_id"),
+        ('{"schema":"md-episode/1"', "Expecting"),
+    ],
+)
+def test_directory_does_not_skip_invalid_jsonl_by_name(
+    tmp_path: Path, record: str, error: str
+) -> None:
+    (tmp_path / "graded_trace.jsonl").write_text(record, encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        load_episodes([tmp_path])
+
+
+def test_directory_validates_every_row_of_episode_jsonl(tmp_path: Path) -> None:
+    episodes = tmp_path / "episodes.jsonl"
+    first = json.dumps(_ep("first", True).to_dict()) + "\n"
+    episodes.write_text(first, encoding="utf-8")
+    assert [ep.task_id for ep in load_episodes([tmp_path])] == ["first"]
+
+    episodes.write_text(first + '{"schema":"md-screen-trace/1"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"episodes\.jsonl:2"):
+        load_episodes([tmp_path])
 
 
 def test_paired_comparison_and_cost_deltas() -> None:

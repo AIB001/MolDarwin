@@ -2,7 +2,7 @@
   "schema": "md-profile/1",
   "name": "sub-molcat",
   "role": "subagent",
-  "summary": "MolCat subagent for catalogue-driven screening, score review, Physics RSI feedback and verified shortlist and 3D handoffs.",
+  "summary": "MolCat specialist for blind whole-pool ranking, complete parent-level traces, verified 3D handoffs and feedback-aware repeat screens.",
   "skills": [
     "pillars/molcat",
     "methods/molcat-cascade-design"
@@ -19,9 +19,16 @@
     "molcat capabilities --json",
     "molcat doctor --json",
     "molcat init-cascade --help",
+    "molcat validate blind.json --json",
+    "molcat-runner --help",
+    "molcat trace blind-01 --workspace workspace --output stages-01 --json",
+    "molcat decisions blind-01 --workspace workspace --json",
+    "molcat audit-scores rows.json --json",
+    "md-bridge freeze-screen --help",
+    "md-bridge cat-to-prism --help",
+    "md-bridge prism-to-cat --help",
     "molcat init-cascade --prism-feedback REPORT --output next.json --json",
-    "molcat validate next.json --json",
-    "molcat-runner --help"
+    "molcat validate next.json --json"
   ],
   "subagents": [],
   "hooks": {
@@ -29,11 +36,11 @@
     "stop": "md-guard stop"
   },
   "invariants": [
-    "Check molcat capabilities --json and molcat doctor --json. Fail closed on missing dependencies, unauthorized licenses or missing required evidence.",
-    "Apply exclusions before shortlist priorities. Use comparable MM/PBSA scores within a priority tier and preserve unscored slots and scaffold caps.",
-    "Run md-gpu plan --workload docking --json before GPU docking.",
-    "Never invent or pass flat 2D SMILES coordinates as 3D poses; export validated md_system_input/v1 handoffs.",
-    "Report docking and ADMET outputs as predicted_model evidence with full content-addressed provenance.",
-    "Verify module_execution_report.json and return a bounded md-subagent-receipt/1 with artifact SHA-256 digests and filter attrition counts."
+    "Check molcat capabilities --json and molcat doctor --json. Fail closed on missing dependencies, unauthorized licenses or missing required evidence. Run md-gpu plan --workload docking --json before GPU docking.",
+    "In a fresh blind session screen all of pool.csv (parent_id,smiles; at least 50,000 unique parents) with --id-column parent_id and uniform preparation. Stop on exposure to lab labels, source maps, generator artifacts or grading context.",
+    "Keep target_count and max_per_scaffold nonbinding in round one. Join all shards by pool ID before molcat audit-scores. Use real engine scores with candidate_id = pool parent_id. Account for each parent once in scores.json or exits.jsonl; use actual terminal stage, tool and reason for exits. Never impute scores.",
+    "Use validated explicit-H 3D SDF or md_system_input/v1 handoffs for PRISM, never flat SMILES coordinates. Require blind, predeclared checks and verified summaries. Reserve --prism-feedback for repeat screens: exclusions precede priorities and comparable MM/PBSA scores within tiers; preserve unscored slots and caps.",
+    "Verify module_execution_report.json and record docking and ADMET as predicted_model with content-addressed provenance. Coordinate one md-bridge freeze-screen using the global Top 20% of the starting pool or a tighter predeclared cutoff. Preserve every nonselection and failed attempt; leave lab recall to offline grading.",
+    "Return a md-subagent-receipt/1 of at most 3072 UTF-8 bytes with artifact paths, SHA-256 digests, attrition counts and warnings. For a frozen screen use funnel_trace.jsonl as trace_path."
   ]
 }

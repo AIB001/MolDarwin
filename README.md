@@ -21,6 +21,38 @@ For a 30-second collaborator orientation and verification commands, see [`START_
 
 ---
 
+## Blinded first screen
+
+The default `lead-e2e` [screening protocol](moldarwin/skills/orchestration/pillar-boundaries/SKILL.md) requires **Recall@20% >= 50%**. With 50,000 distinct registered parents and 100 real lab parents, at least 50 of those 100 must rank in the first 10,000. Rejected and failed lab parents count as misses. A generated semi-decoy is an unlabeled competitor, not an experimentally confirmed negative. This is a retrieval test, not evidence of binding.
+
+Lock both percentages before screening. `--top-percent` (integer 1-20) defines `K = floor(original_pool_size * top_percent / 100)` before any gates. Set it to 10 or 5 on both preparation and freeze for a tighter cutoff. `--min-lab-recall-percent` (integer 1-100) sets the minimum fraction of **all distinct registered lab parents** that must rank within K. The required hit count rounds up. Grading cannot override either threshold.
+
+1. **Independent curator, outside the screening workspace.** Reserve the lab panel before generation. Use independent pocket inputs and verified PRISM checkpoints. Keep the generation manifests, hydrogenated files and QC records. Both CSVs need a `smiles` column. `--library` is optional; repeat `--generation-manifest` for additional batches. The curator rechecks `molecules_h/` and `PASS` status, applies MolCat parent registration across sources and requires contributions from at least two PRISM models after excluding lab overlaps.
+
+```bash
+md-rsi prepare-screen --lab lab.csv --library library.csv \
+    --top-percent 20 --min-lab-recall-percent 50 \
+    --generation-manifest generation/manifest.json --seed 42 --output-dir private --json
+```
+
+2. **Blind ranker.** Pin `panel_sha256` offline. Release only `pool.csv` and approved target inputs to a fresh external screening workspace. Run the [MolCat cascade](moldarwin/skills/pillars/molcat/SKILL.md) with `--id-column parent_id`. Combine shards into a JSON array of actual score rows (`candidate_id` = pool `parent_id`). Each parent without a score needs one early-exit JSONL row with `entity_id`, `stage`, `tool_used`, `decision` (`rejected` or `failed`) and `reason`. Omit `--exits` if all parents were scored.
+
+```bash
+molcat audit-scores rows.json --json > scores.json
+md-bridge freeze-screen --pool pool.csv --scores scores.json --exits exits.jsonl \
+    --top-percent 20 --output-dir round1 --ledger-dir .md_harness/ledger --json
+```
+
+3. **Independent evaluator.** Pin `sha256.trace` from the freeze receipt before grading. Preserve `shortlist.csv`, `funnel_trace.jsonl` and `receipt.json` together. A successful grading command means evaluation completed; `passed` reports whether `lab_recall` meets the locked threshold. `recall_by_top_percent` also reports recall at 20%, 10%, 5% and 1% for diagnosis. Keep `grade_receipt.json`, `graded_trace.jsonl` and `episode.json` offline for both passes and failures. Use a new directory per attempt.
+
+```bash
+md-rsi grade-screen --panel private/panel.json --panel-sha256 "$PANEL_SHA256" \
+    --screen-dir round1 --trace-sha256 "$TRACE_SHA256" --task-id "$TASK_ID" --output-dir review --json
+md-rsi summarize-episodes review/ --json
+```
+
+An incomplete freeze records `screen_freeze_failed` in the specified ledger, not a graded miss. Compare methods on the same development panel with identical thresholds using `md-verifier path-diff --baseline-trace baseline/graded_trace.jsonl --evolved-trace candidate/graded_trace.jsonl --json`. Only lab retrieval changes count as help or harm. Keep held-out reviews unavailable during RSI development.
+
 ## Intermediate ranking and method choice
 
 For a medium-cost comparison after docking, request matched PRISM MM/PBSA estimates. Use a single equilibrated frame or a short trajectory. The following commands replay existing comparable calculations in one workspace.

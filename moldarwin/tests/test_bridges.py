@@ -312,6 +312,107 @@ def test_origin_to_cat_validates_bundle_and_flags_unresolved_without_guessing(tm
     assert any(e["code"] == "MANIFEST_CHECKSUM_MISMATCH" for e in tampered["errors"])
 
 
+@pytest.fixture
+def prism_pass_candidate(tmp_path: Path) -> dict:
+    sdf = tmp_path / "models" / "targetdiff" / "molecules_h" / "candidate_000001_h.sdf"
+    sdf.parent.mkdir(parents=True)
+    sdf.write_text(VALID_3D_H_V2000, encoding="utf-8")
+    return {
+        "candidate_id": "targetdiff_000001",
+        "model": "targetdiff",
+        "audit_status": "PASS",
+        "hydrogenated_path": str(sdf.relative_to(tmp_path)),
+    }
+
+
+@pytest.mark.parametrize("payload", [None, b"\xff", b"{", b"[]", b"{}", b'{"models": {}}'])
+def test_prism_generation_manifest_errors_have_counts_and_digest(tmp_path: Path, payload) -> None:
+    path = tmp_path / "manifest.json"
+    if payload is not None:
+        path.write_bytes(payload)
+    result = validate_prism_generation(tmp_path, only_pass=True)
+    assert not result["ok"]
+    assert result["errors"][0]["code"] == (
+        "NO_GENERATION_MANIFEST" if payload is None else "INVALID_GENERATION_MANIFEST"
+    )
+    assert result["manifest_sha256"] == (None if payload is None else _sha256_file(path))
+    assert result["accepted_count"] == result["rejected_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "bad_model",
+    [None, [], {}, {"candidates": 1}, {"candidates": {}}, {"candidates": []}, {"candidates": [None]}],
+)
+def test_prism_generation_cannot_silently_skip_bad_models_or_rows(
+    tmp_path: Path, prism_pass_candidate: dict, bad_model
+) -> None:
+    models = {"targetdiff": {"candidates": [prism_pass_candidate]}, "z_other": bad_model}
+    (tmp_path / "manifest.json").write_text(json.dumps({"models": models}), encoding="utf-8")
+    result = validate_prism_generation(tmp_path, only_pass=True)
+    assert not result["ok"]
+    assert result["errors"][0]["code"] == "INVALID_GENERATION_MANIFEST"
+    assert "z_other" in result["errors"][0]["message"]
+    assert result["accepted"] == []
+
+
+@pytest.mark.parametrize(
+    ("level", "fields"),
+    [
+        ("run", {"status": "FAILED"}),
+        ("run", {"status": "PLANNED"}),
+        ("run", {"status": None}),
+        ("run", {"request": {"dry_run": True}}),
+        ("run", {"request": []}),
+        ("run", {"candidate_count": 2}),
+        ("model", {"status": "FAILED"}),
+        ("model", {"status": "RUNNING"}),
+        ("model", {"status": []}),
+        ("model", {"generated": 0}),
+        ("candidate", {"candidate_id": " "}),
+        ("candidate", {"model": "pocket2mol"}),
+        ("candidate", {"audit_status": ["PASS"]}),
+        ("candidate", {"quality_flags": 1}),
+        ("candidate", {"quality_flags": "invalid"}),
+        ("candidate", {"hydrogenated_path": {}}),
+        ("candidate", {"hydrogenated_path": "molecules_h/\x00.sdf"}),
+    ],
+)
+def test_prism_generation_only_pass_rejects_stale_or_malformed_results(
+    tmp_path: Path, prism_pass_candidate: dict, level: str, fields: dict
+) -> None:
+    model = {"status": "SUCCEEDED", "candidates": [prism_pass_candidate]}
+    manifest = {"status": "PARTIAL", "models": {"targetdiff": model}}
+    {"run": manifest, "model": model, "candidate": prism_pass_candidate}[level].update(fields)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    result = build_prism_to_cat_handoff(generation_manifest=tmp_path, only_pass=True)
+    assert not result["ok"] and result["errors"]
+    assert result["generation"]["accepted"] == []
+    assert result["dmta_feedback"] is None
+
+
+@pytest.mark.parametrize("status", ["SUCCEEDED", "PARTIAL", "COMPLETED", None])
+def test_prism_generation_only_pass_finished_and_legacy_runs(
+    tmp_path: Path, prism_pass_candidate: dict, status, capsys: pytest.CaptureFixture[str]
+) -> None:
+    warning = dict(prism_pass_candidate, candidate_id="warning", audit_status="WARN_POSE")
+    unchecked = {"candidate_id": "unchecked"}
+    model = {"candidates": [prism_pass_candidate, warning, unchecked]}
+    manifest = {"models": {"targetdiff": model}}
+    if status is not None:
+        manifest["status"] = status
+    if status in ("SUCCEEDED", "PARTIAL"):
+        manifest.update(schema_version=2, candidate_count=3)
+        model.update(model="targetdiff", status=status, generated=3)
+    if status == "PARTIAL":
+        manifest["models"]["pocket2mol"] = {"status": "FAILED", "generated": 0, "candidates": []}
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert bridge_main(["prism-to-cat", "--generation-manifest", str(path), "--only-pass", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)["generation"]
+    assert [row["candidate_id"] for row in result["accepted"]] == ["targetdiff_000001"]
+    assert [row["code"] for row in result["rejected"]] == ["NOT_PASS", "NOT_PASS"]
+
+
 def test_prism_to_cat_generation_enforces_molecules_h_and_measurements(tmp_path: Path) -> None:
     run_dir = tmp_path / "prism_gen_run"
     raw_dir = run_dir / "models" / "targetdiff" / "molecules"

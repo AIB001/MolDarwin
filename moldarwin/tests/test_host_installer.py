@@ -173,6 +173,27 @@ def test_lead_e2e_mounts_orchestration_and_agents_without_rsi(tmp_path: Path) ->
     assert "parallel-dispatch-and-arbitration" not in remaining_skills
 
 
+@pytest.mark.parametrize("host", ["codex", "claude", "both", "antigravity"])
+@pytest.mark.parametrize("pack_name", [None, "pack-fbdd"])
+def test_lead_e2e_blind_first_screen_entry(
+    host: str, pack_name: str | None, tmp_path: Path
+) -> None:
+    install_profile(host, "lead-e2e", tmp_path, pack_name=pack_name)
+    entry = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    if pack_name:
+        assert f"Active Pack: `{pack_name}`" in entry
+
+    # An active pack replaces the Lead summary, invariants and CLI cheatsheet.
+    for phrase in (
+        "independent curator", "fresh ranker session", "pool.csv", "semi-decoys",
+        "at least two PRISM models", "50,000", "md-bridge freeze-screen",
+        "global Top 20%", "Recall@20% >= 50%", "all registered lab parents", "failed attempts",
+    ):
+        assert phrase in entry
+    assert "Hit@20" not in entry and "at least one predeclared lab parent" not in entry
+    assert "prepare-screen" not in entry and "grade-screen" not in entry
+
+
 @pytest.mark.parametrize("host", ["claude", "antigravity", "codex"])
 def test_lead_installs_and_dispatches_specialist_skills(
     host: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

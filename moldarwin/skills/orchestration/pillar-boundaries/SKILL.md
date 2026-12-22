@@ -1,11 +1,35 @@
 ---
 name: pillar-boundaries
-description: Capability map, epistemic boundaries, and bridge contracts across the MolOrigin, MolCat, and PRISM specialist pillars without prescribing a fixed workflow order.
+description: Start the first small-molecule screen here. An independent curator mixes lab parents, semi-decoys from at least two PRISM models and optional library compounds (>=50,000 unique parents after QC and deduplication). In a fresh ranker session, run MolCat blind on all of pool.csv. Use md-bridge freeze-screen for the global Top 20% or a tighter predeclared cutoff. Default offline gate is Recall@20% >= 50% of all registered lab parents, counting rejections and failures as misses. Preserve failed attempts.
 ---
 
 # Pillar Boundaries
 
 The Lead chooses specialists based on the scientific question and available evidence. Run `md-harness capabilities --json` to see the registered roles, mounted skills, commands and live inventories. Use `--role molorigin`, `--role molcat` or `--role prism` to query one. An unavailable command requires an environment check. A successful inventory still requires method-specific checks for local executables, assets, licenses and hardware.
+
+## Round 1: blinded semi-decoy screen
+
+Use this protocol for the first small-molecule library screen even with an active domain pack, not for a standalone simulation, dossier or review. If the pack lacks required tools, report the blocker; a pack-local shortlist cannot substitute for the screen. A retrieval hit is not a binding claim.
+
+### Independent curator session (private)
+
+1. Reserve the real lab panel before generation. Lock the target, permitted reference structures, parent identity policy, budget, generator mix, cascade and ranking rule. Predeclare the global top percentage (1-20, default 20) and minimum lab recall (1-100%, default 50%). Never use panel identities, labels or bound poses for generation, training, tuning, docking references or tie breaks.
+2. Use MolOrigin for permitted target evidence and optional library inputs. Accept only QC-passed, pocket-conditioned PRISM contributions via `prism-to-cat --only-pass`. Keep models, seeds, QC failures, generation outputs and manifest hashes private. Semi-decoys are unlabeled competitors, not confirmed inactives.
+3. Apply the same MolCat parent policy across sources. Merge duplicates, retain lab membership on collisions and stop if any lab parent cannot be registered. The mixed pool must include the full nonempty lab panel and at least two distinct non-lab semi-decoys from at least two PRISM models after excluding lab overlaps.
+4. Require at least 50,000 unique parents **in total** after QC and cross-source deduplication, before any screening gate. Never count poses, salts, retries or requested samples. Replenish in bounded batches or record the shortfall and stop. Shuffle and freeze the pool, pin the panel and pool hashes offline and release only `pool.csv` (`parent_id,smiles`, canonical parents). End the curator session here.
+
+### Fresh ranker session (blind)
+
+Start a new Lead session in a separate, isolated workspace with only `pool.csv`, approved target inputs and the locked protocol. Changing directories or delegating from a session that saw the panel or sources is not sufficient. Do not inherit transcripts, memory, ledgers, source maps, generator outputs, lab annotations or vault access. If exposed, stop and record the failed attempt.
+
+1. Run MolCat on the entire pool. Rebuild features and poses uniformly and retain per-stage evidence. Use complementary scores and budgeted PRISM checks on ambiguous survivors where justified; never require all-parent MD/FEP.
+2. Combine all shards before ranking eligible parents. Set `K = floor(N * top_percent / 100)` using the entire registered pool before any gates, never survivors or individual shards. At 50,000 parents the default includes ranks 1 through 10,000. Require one outcome per parent: `selected`, `outside_top_k`, `rejected` or `failed`. Record the stage, tool and reason for every unscored exit.
+3. Run `md-bridge freeze-screen --pool pool.csv --scores scores.json --exits exits.jsonl --top-percent 20 --output-dir artifacts/molcat/round1 --ledger-dir .md_harness/ledger --json` with the locked percentage. Omit `--exits` only for complete score coverage. Keep `shortlist.csv`, `funnel_trace.jsonl` and `receipt.json` together. Return their paths, coverage counts and trace digest in a bounded receipt. Leave recall pending.
+
+### Independent offline grading and failed attempts
+
+- Verify the pinned hashes and cutoff. Divide **lab parents ranked 1 through K** by **all distinct predeclared lab parents**. Rank K+1 and below, rejections and failures are misses. Pass only when this recall meets the locked minimum. With 100 lab parents the default requires at least 50 in the global Top 20%. Report every lab rank or exit, plus recall at the locked cutoff and at 20%, 10%, 5% and 1%. Never choose a threshold after grading. Keep labels, grades and RSI updates offline.
+- Preserve every attempt in a separate directory, including misses, interruptions and failures before freeze. Keep the run ID, raw stage traces, artifact hashes and failure reasons for offline review. An incomplete run is not a graded screen. Never overwrite a failed attempt or credit a later rerun to round one.
 
 ## Specialist Capability Map
 

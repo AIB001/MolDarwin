@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 from md_harness.bridges.review import OWNERS
+from md_harness.bridges.screen import DEFAULT_TOP_PERCENT
 from md_harness.rsi.casebook import (
     CASEBOOK_SCHEMA,
     query_casebook,
@@ -30,6 +32,7 @@ from md_harness.rsi.ratchet import (
     comparison_to_observed_delta,
     evaluate_ratchet,
 )
+from md_harness.rsi.screen import DEFAULT_MIN_LAB_RECALL_PERCENT
 
 
 def _emit(payload: dict[str, Any], as_json: bool, lines: list[str]) -> None:
@@ -47,6 +50,18 @@ def _json_arg(raw: str | None, default: Any) -> Any:
         return json.loads(raw)
     except json.JSONDecodeError:
         return raw
+
+
+def _manifest_identity(manifest: Path) -> tuple[int, int] | Path:
+    path = manifest.expanduser()
+    if path.is_dir():
+        path = path / "manifest.json"
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        # Check repeated arguments even when the input itself is missing.
+        return path.resolve()
+    return info.st_dev, info.st_ino
 
 
 def _add_ratchet_args(subparser: argparse.ArgumentParser) -> None:
@@ -177,6 +192,32 @@ def build_parser() -> argparse.ArgumentParser:
             if stream == "tool" and action == "feedback":
                 cmd.add_argument("--id", required=True, help="Installed tool name")
             cmd.add_argument("--json", action="store_true")
+
+    prepare = subparsers.add_parser("prepare-screen", help="Curate a blinded pool offline")
+    prepare.add_argument("--lab", type=Path, required=True, help="Private lab CSV with smiles column")
+    prepare.add_argument("--library", type=Path, help="Background CSV with smiles column")
+    prepare.add_argument("--generation-manifest", type=Path, action="append", required=True,
+                         help="PRISM generation run or manifest.json (repeat for distinct runs)")
+    prepare.add_argument("--seed", type=int, default=0)
+    prepare.add_argument("--top-percent", type=int, default=DEFAULT_TOP_PERCENT,
+                         help="Predeclare the global pool percentage (1-20, default: %(default)s)")
+    prepare.add_argument("--min-lab-recall-percent", type=int, default=DEFAULT_MIN_LAB_RECALL_PERCENT,
+                         help="Required percentage of all registered lab parents (1-100, default: %(default)s)")
+    prepare.add_argument("--output-dir", type=Path, required=True, help="New private curator directory")
+    prepare.add_argument("--json", action="store_true")
+
+    grade = subparsers.add_parser("grade-screen", help="Grade a frozen blind screen offline")
+    grade.add_argument("--panel", type=Path, required=True, help="Private panel.json")
+    grade.add_argument(
+        "--panel-sha256", required=True, help="Digest pinned before screening (64 lowercase hex digits)"
+    )
+    grade.add_argument("--screen-dir", type=Path, required=True, help="Frozen screen directory")
+    grade.add_argument(
+        "--trace-sha256", required=True, help="Trace digest pinned before grading (64 lowercase hex digits)"
+    )
+    grade.add_argument("--task-id", required=True, help="Nonblank task identifier")
+    grade.add_argument("--output-dir", type=Path, required=True, help="New private grading directory")
+    grade.add_argument("--json", action="store_true")
 
     p_sum = subparsers.add_parser("summarize-episodes", help="Summarize frozen md-episode/1 bundles")
     p_sum.add_argument("paths", nargs="+", type=Path, help="Episode JSON/JSONL files or directories")
@@ -354,6 +395,52 @@ def main(argv: list[str] | None = None) -> int:
             accepted = result.get("action") not in ("reject", "defer")
             print(json.dumps({"ok": accepted, **result}, indent=2 if as_json else None, sort_keys=True))
             return 0 if accepted else 1
+
+        if args.command == "prepare-screen":
+            seen = set()
+            for manifest in args.generation_manifest:
+                try:
+                    identity = _manifest_identity(manifest)
+                except (OSError, RuntimeError) as exc:
+                    raise ValueError(f"Cannot resolve --generation-manifest {manifest}: {exc}") from exc
+                if identity in seen:
+                    raise ValueError(
+                        f"Duplicate --generation-manifest {manifest}; supply each run only once"
+                    )
+                seen.add(identity)
+
+            from md_harness.rsi.screen import prepare_screen
+
+            result = prepare_screen(
+                lab=args.lab, library=args.library, manifests=args.generation_manifest,
+                seed=args.seed, output_dir=args.output_dir,
+                top_percent=args.top_percent, min_lab_recall_percent=args.min_lab_recall_percent,
+            )
+            _emit(result, as_json, [f"parents={result['parent_count']} panel_sha256={result['panel_sha256']}"])
+            return 0
+
+        if args.command == "grade-screen":
+            for flag, digest in (
+                ("--panel-sha256", args.panel_sha256),
+                ("--trace-sha256", args.trace_sha256),
+            ):
+                if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    raise ValueError(f"{flag} must contain exactly 64 lowercase hexadecimal digits")
+            if not args.task_id.strip():
+                raise ValueError("--task-id must not be blank")
+
+            from md_harness.rsi.screen import grade_screen
+
+            result = grade_screen(
+                panel=args.panel, panel_sha256=args.panel_sha256, screen_dir=args.screen_dir,
+                trace_sha256=args.trace_sha256, task_id=args.task_id, output_dir=args.output_dir,
+            )
+            _emit(result, as_json, [
+                f"Recall@{result['top_percent']}%={result['lab_recall']:.2%} "
+                f"lab_hits={result['lab_hits']}/{result['lab_count']} "
+                f"required={result['min_lab_recall_percent']}% passed={result['passed']}"
+            ])
+            return 0
 
         if args.command == "summarize-episodes":
             episodes = load_episodes(args.paths)

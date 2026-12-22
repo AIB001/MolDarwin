@@ -18,6 +18,8 @@ import csv
 import json
 from pathlib import Path
 
+import pytest
+
 from md_harness.dispatch.gpu_lease import compute_execution_plan, detect_physical_cpu_cores
 from md_harness.evo.physics_rsi import collect_physics_feedback_bundle
 from md_harness.guards.delivery_audit import evaluate_stop
@@ -33,13 +35,15 @@ from md_harness.rsi import (
 )
 from md_harness.verifier.unified_engine import EvidenceAtom, verify_entity_unified
 
-
 # ---------------------------------------------------------------------------
 # Layer 1 (Bottom): Hardware Autonomy, MolOrigin Site/Water & PRISM Refinement
 # ---------------------------------------------------------------------------
 
 
-def test_layer1_gpu_plan_physical_core_oversubscription_guard() -> None:
+def test_layer1_gpu_plan_physical_core_oversubscription_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep live GPU utilization from filtering slots out of the synthetic pools.
+    monkeypatch.setattr("md_harness.dispatch.gpu_lease._probe_nvidia_smi", lambda: [])
+
     phys, logical, src = detect_physical_cpu_cores(96)
     assert phys == 48
     assert logical == 96

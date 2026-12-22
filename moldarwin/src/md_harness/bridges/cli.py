@@ -17,6 +17,7 @@ from .cat_to_prism import DEFAULT_MIN_Z_SPREAD, validate_cat_to_prism
 from .origin_to_cat import build_origin_to_cat_manifest
 from .prism_to_cat import build_prism_to_cat_handoff
 from .review import OWNERS, installed_review
+from .screen import DEFAULT_TOP_PERCENT
 
 
 def _routing_options(parser: argparse.ArgumentParser) -> None:
@@ -88,6 +89,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--ledger-dir", type=Path, help="Record the receipt as a pillar_review event"
     )
     review.add_argument("--json", action="store_true", dest="json_output")
+
+    screen = sub.add_parser("freeze-screen", help="Freeze a blinded global percentile and full trace")
+    screen.add_argument("--top-percent", type=int, default=DEFAULT_TOP_PERCENT,
+                        help="Predeclared percentage of the full pool (1-20, default: %(default)s)")
+    screen.add_argument("--pool", type=Path, required=True, help="Registered parent_id,smiles CSV")
+    screen.add_argument("--scores", type=Path, required=True, help="Native MolCat audit-scores JSON")
+    screen.add_argument("--exits", type=Path, help="JSONL of pre-scoring rejections and failures")
+    screen.add_argument("--output-dir", type=Path, required=True, help="New directory for this attempt")
+    screen.add_argument("--ledger-dir", type=Path)
+    screen.add_argument("--json", action="store_true", dest="json_output")
 
     o2c = sub.add_parser(
         "origin-to-cat",
@@ -311,6 +322,27 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "review":
         result = receipt
+    elif args.command == "freeze-screen":
+        from .screen import freeze_screen
+
+        try:
+            result = freeze_screen(
+                pool=args.pool,
+                top_percent=args.top_percent,
+                scores=args.scores,
+                exits=args.exits,
+                output_dir=args.output_dir,
+                ledger_dir=args.ledger_dir,
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            result = {"ok": False, "grading": "incomplete", "error": str(exc)}
+            if args.ledger_dir:
+                try:
+                    WorkspaceLedger(args.ledger_dir).append_event(
+                        "screen_freeze_failed", {**result, "output_dir": str(args.output_dir)}
+                    )
+                except (OSError, ValueError) as ledger_error:
+                    result["ledger_error"] = str(ledger_error)
     elif receipt and receipt["required"]:
         result = {"ok": False, "error": "Resolve required native findings before handoff"}
     elif args.command == "origin-to-cat":

@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from md_harness.ledger.models import SCREEN_TRACE_SCHEMA, valid_screen_sources
 from md_harness.verifier.gandalf import DEFAULT_GANDALF_ANCHORS, evaluate_gandalf_anchors
 from md_harness.verifier.gsr import compile_gsr_graph
 
@@ -66,10 +67,68 @@ def compute_path_diff(
     Each trace record carries:
       `entity_id`, `zone` (or `decision`), `tool_used`, `probes_fired` (list[str]),
       `correct` (bool vs ground truth), `gpu_hours` (float), `catastrophic_escape` (bool).
+
+    Frozen screens must use the same parents, sources and retrieval policy. Only graded lab parents
+    have a retrieval outcome; blind and untested paths contribute descriptive metrics only.
     """
-    base_map = {str(r["entity_id"]): r for r in baseline_trace if "entity_id" in r}
-    evo_map = {str(r["entity_id"]): r for r in evolved_trace if "entity_id" in r}
-    common_ids = sorted(set(base_map) & set(evo_map))
+    traces = (baseline_trace, evolved_trace)
+    is_screen = any(r.get("schema") == SCREEN_TRACE_SCHEMA for trace in traces for r in trace)
+    if is_screen:
+        def reject(reason: str) -> dict[str, Any]:
+            return {
+                "schema": PATH_DIFF_SCHEMA, "ok": False, "reason": reason,
+                "n_paired": 0, "path_divergence_rate": 0.0, "is_placebo": True,
+                "discordant_help": 0, "discordant_harm": 0, "causal_verified": False,
+            }
+
+        base_map = {}
+        evo_map = {}
+        first = (baseline_trace or evolved_trace)[0]
+        graded = "sources" in first
+        top_percent = first.get("top_percent")
+        min_recall = first.get("min_lab_recall_percent")
+        if type(top_percent) is not int or not 1 <= top_percent <= 20:
+            return reject("INVALID_SCREEN_CUTOFF")
+        if graded and (type(min_recall) is not int or not 1 <= min_recall <= 100):
+            return reject("INVALID_SCREEN_RECALL_THRESHOLD")
+        for trace, by_id in ((baseline_trace, base_map), (evolved_trace, evo_map)):
+            for row in trace:
+                if row.get("schema") != SCREEN_TRACE_SCHEMA:
+                    return reject("MIXED_SCREEN_SCHEMAS")
+                pid = row.get("entity_id")
+                if not isinstance(pid, str) or not pid.strip():
+                    return reject("INVALID_SCREEN_PARENT")
+                if pid in by_id:
+                    return reject("DUPLICATE_SCREEN_PARENT")
+                by_id[pid] = row
+                if ("sources" in row) != graded:
+                    return reject("SCREEN_GRADING_MISMATCH")
+                if (
+                    row.get("top_percent") != top_percent
+                    or ("min_lab_recall_percent" in row) != graded
+                    or row.get("min_lab_recall_percent") != min_recall
+                ):
+                    return reject("SCREEN_POLICY_MISMATCH")
+                tags = row.get("sources", ())
+                if graded and not valid_screen_sources(tags):
+                    return reject("INVALID_SCREEN_SOURCES")
+                decision = row.get("decision")
+                if decision not in ("selected", "outside_top_k", "rejected", "failed"):
+                    return reject("INVALID_SCREEN_DECISION")
+                if "lab" in tags:
+                    if row.get("correct") is not (decision == "selected"):
+                        return reject("INVALID_SCREEN_LABEL")
+                elif "correct" in row:
+                    return reject("UNEXPECTED_SCREEN_LABEL")
+        if base_map.keys() != evo_map.keys():
+            return reject("SCREEN_PARENT_MISMATCH")
+        if graded and any(set(b["sources"]) != set(evo_map[pid]["sources"]) for pid, b in base_map.items()):
+            return reject("SCREEN_SOURCE_MISMATCH")
+        common_ids = sorted(base_map)
+    else:
+        base_map = {str(r["entity_id"]): r for r in baseline_trace if "entity_id" in r}
+        evo_map = {str(r["entity_id"]): r for r in evolved_trace if "entity_id" in r}
+        common_ids = sorted(set(base_map) & set(evo_map))
 
     if not common_ids:
         return {
@@ -101,12 +160,13 @@ def compute_path_diff(
         if (wanted_probes and (fired & wanted_probes)) or (not wanted_probes and fired):
             probe_hits += 1
 
-        b_ok = bool(b.get("correct", False))
-        e_ok = bool(e.get("correct", False))
         if path_changed:
-            if e_ok and not b_ok:
+            b_ok, e_ok = b.get("correct"), e.get("correct")
+            if not is_screen:
+                b_ok, e_ok = bool(b_ok), bool(e_ok)
+            if e_ok is True and b_ok is False:
                 help_pairs += 1
-            elif b_ok and not e_ok:
+            elif b_ok is True and e_ok is False:
                 harm_pairs += 1
         if bool(e.get("catastrophic_escape", False)) and not bool(b.get("catastrophic_escape", False)):
             catastrophic_regressions += 1
@@ -122,7 +182,7 @@ def compute_path_diff(
     causal_verified = bool(
         not is_placebo
         and help_pairs >= harm_pairs
-        and (help_pairs > harm_pairs or gpu_saved_h > 0.0)
+        and (help_pairs > harm_pairs or (not is_screen and gpu_saved_h > 0.0))
         and catastrophic_regressions == 0
     )
 
@@ -162,7 +222,7 @@ def run_shuffled_label_placebo_check(
         perm = [dict(r) for r in base]
         labels = [r.get("physically_viable", r.get("ground_truth_pass", False)) for r in perm]
         rng.shuffle(labels)
-        for rec, lbl in zip(perm, labels):
+        for rec, lbl in zip(perm, labels, strict=True):
             if "physically_viable" in rec:
                 rec["physically_viable"] = lbl
             else:

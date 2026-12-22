@@ -2,7 +2,7 @@
   "schema": "md-profile/1",
   "name": "sub-prism",
   "role": "subagent",
-  "summary": "Choose PRISM methods by task, verify inputs and controls, manage MD, FEP, MM/PBSA, PMF or REST2 jobs, inspect results and export generated 3D ligands.",
+  "summary": "Choose PRISM methods, verify inputs and controls, manage and inspect MD, FEP, MM/PBSA, PMF or REST2 jobs, export 3D ligands and generate multi-model semi-decoys for independent curation.",
   "skills": [
     "pillars/prism"
   ],
@@ -26,6 +26,7 @@
     "prism-runner capabilities --task lambda-exchange --json",
     "prism-runner capabilities --task path-profile --json",
     "prism-runner capabilities --task enhanced-sampling --json",
+    "prism-runner capabilities --task generate --json",
     "prism-runner md --help",
     "prism-runner fep --help",
     "prism-runner mmpbsa --help",
@@ -41,7 +42,9 @@
     "prism --list-ptms",
     "prism --fep-analyze --help",
     "prism generate --list-models",
-    "prism weights list"
+    "prism weights list",
+    "prism weights verify --model MODEL",
+    "md-bridge prism-to-cat --generation-manifest RUN/manifest.json --only-pass --output RUN/handoff.json"
   ],
   "subagents": [],
   "hooks": {
@@ -51,9 +54,9 @@
   "invariants": [
     "Choose by question and existing evidence. Verify local prerequisites. A separate MD run is optional unless required by the task.",
     "Use md-bridge cat-to-prism to check 3D geometry and explicit hydrogens before force-field builds. Review protonation, metal ions and net charge.",
-    "Use prism-runner for GPU leases and detached jobs. Request driver execution explicitly with --execute-driver.",
-    "Distinguish prepared inputs, running jobs and completed readouts. Require convergence diagnostics before reporting a simulation estimate.",
+    "Use prism-runner for GPU leases and detached jobs. Request simulation driver execution explicitly with --execute-driver. Distinguish prepared inputs, running jobs and completed readouts.",
+    "Require convergence diagnostics before reporting a simulation estimate. Return the original PRISM summary for simulation feedback. Keep each md-subagent-receipt/1 within 3072 UTF-8 bytes.",
     "Use comparable MM/PBSA scores for intermediate ranking. Consider PMF when FEP mapping fails and the physical path and reference states are defined. Keep profile and REST2 diagnostics separate from FEP estimates.",
-    "Export only verified hydrogenated 3D generation outputs. Return the original PRISM summary for simulation feedback and emit a receipt of at most 3072 UTF-8 bytes."
+    "Export only verified hydrogenated 3D outputs. For semi-decoys use at least two enabled adapters with verified checkpoints and no withheld lab inputs or labels. Give original manifests, --only-pass handoffs and per-model batch provenance only to the independent curator. Stop at budget and report failures and shortfalls."
   ]
 }

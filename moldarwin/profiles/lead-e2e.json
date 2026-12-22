@@ -2,7 +2,7 @@
   "schema": "md-profile/1",
   "name": "lead-e2e",
   "role": "lead",
-  "summary": "End-to-end discovery Lead orchestrating MolOrigin, MolCat, and PRISM specialist subagents with cross-pillar bridges and GPU/job governance.",
+  "summary": "Lead end-to-end discovery across MolOrigin, MolCat and PRISM. For initial small-molecule screening, start with the blinded semi-decoy protocol in pillar-boundaries.",
   "skills": [
     "meta/problem-framing",
     "meta/budgeted-experiment-design",
@@ -23,6 +23,7 @@
   "cli_cheatsheet": [
     "md-harness capabilities --json",
     "md-harness capabilities --role prism --json",
+    "md-bridge freeze-screen --help",
     "md-bridge run-campaign --help",
     "md-evo physics-rsi --campaign CAMPAIGN --output-dir physics --json"
   ],
@@ -36,13 +37,13 @@
     {
       "name": "molcat",
       "profile": "sub-molcat",
-      "summary": "Auditable hierarchical library screening, structural alerts, optional isolated GPU docking, shortlist handoff and evidence-gated follow-up screens.",
+      "summary": "Blind whole-pool screening, structural alerts, optional GPU docking, ranked shortlists and full traces including rejected and failed parents.",
       "cli_tools": ["molcat", "molcat-runner", "md-bridge", "md-gpu", "md-ledger", "md-verifier"]
     },
     {
       "name": "prism",
       "profile": "sub-prism",
-      "summary": "PRISM system builds, MD, intermediate MM/PBSA ranking, FEP (standard or repex), conditional PMF alternatives, REST2, job monitoring, readout and hydrogenated 3D generation.",
+      "summary": "Multi-model semi-decoy generation and QC, system builds, MD, intermediate MM/PBSA ranking, FEP (standard or repex), conditional PMF alternatives, REST2, job monitoring and readout.",
       "cli_tools": ["prism", "prism-runner", "md-bridge", "md-gpu", "md-job", "md-ledger", "md-verifier"]
     }
   ],
@@ -51,6 +52,7 @@
     "stop": "md-guard stop"
   },
   "invariants": [
+    "Round 1 of small-molecule screening: the independent curator locks the retrieval thresholds and hands off a blind mixed pool (>=50,000 unique QC-passed parents including the lab panel and non-lab semi-decoys from at least two PRISM models). Run MolCat in a fresh ranker session without labels or source context. Freeze the global Top 20% of the starting pool or a tighter predeclared cutoff. Default offline gate: Recall@20% >= 50% of all registered lab parents. Count rejections and failures as misses. Trace every outcome and preserve failed attempts; retries never replace round one.",
     "Preserve evidence-class provenance in md-ledger; literature hits and docking scores are not validated binding rulings.",
     "Delegate heavy pillar work through md-subagent and consume bounded <=3 KB md-subagent-receipt/1 handoffs; inspect full traces selectively.",
     "Enforce cross-pillar contracts via md-bridge before handing artifacts across MolOrigin, MolCat, and PRISM.",

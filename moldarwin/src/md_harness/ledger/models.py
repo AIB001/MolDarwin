@@ -12,6 +12,7 @@ from typing import Any
 
 RECEIPT_SCHEMA = "md-subagent-receipt/1"
 EPISODE_SCHEMA = "md-episode/1"
+SCREEN_TRACE_SCHEMA = "md-screen-trace/1"
 LEDGER_MANIFEST_SCHEMA = "md-ledger-manifest/1"
 EVALUATION_CONTRACT_SCHEMA = "md-evaluation-contract/1"
 MAX_RECEIPT_BYTES = 3072
@@ -30,6 +31,18 @@ HYPOTHESIS_STATUSES: frozenset[str] = frozenset(
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 Z format (Python 3.10+ compatible)."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def valid_screen_sources(tags: object) -> bool:
+    """Check the private source tags used in panel joins and paired screen comparisons."""
+    if not isinstance(tags, list) or not tags:
+        return False
+    for tag in tags:
+        if not isinstance(tag, str):
+            return False
+        if tag not in ("lab", "library") and not (tag.startswith("prism:") and tag[6:].strip()):
+            return False
+    return len(tags) == len(set(tags))
 
 
 def canonical_json_bytes(obj: Any) -> bytes:

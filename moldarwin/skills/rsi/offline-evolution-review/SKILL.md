@@ -12,6 +12,12 @@ This skill is mounted **strictly offline and asynchronously** in `rsi-reviewer`.
 - Diagnose exclusively on `dev` episode bundles (`md-episode/1` + compressed trace summaries + `grade_receipt`); keep the blind held-out set physically unseen during diagnosis.
 - Start every review with a **Claim-vs-Grader Differential Audit** (comparing what the agent claimed passed against what the grader measured) and cross-task failure clustering (`md-rsi summarize-episodes`).
 
+### Blind retrieval episodes
+
+- An independent curator runs `md-rsi prepare-screen --lab lab.csv --library library.csv --generation-manifest RUN/manifest.json --seed SEED --output-dir PRIVATE --json` outside the screening workspace. Both CSV inputs use `smiles`. Repeat `--generation-manifest` for additional batches. Require at least two PRISM models with non-lab contributions and 50,000 distinct registered parents after deduplication. Pin `panel_sha256` before scoring. Release only `pool.csv` and permitted target inputs to the ranker.
+- After `md-bridge freeze-screen`, the independent evaluator checks the ledger and runs `md-rsi grade-screen --panel PRIVATE/panel.json --panel-sha256 PANEL_DIGEST --screen-dir ROUND1 --trace-sha256 TRACE_DIGEST --task-id TASK --output-dir REVIEW --json`. Never send the panel, grades or source mapping back to the live ranker.
+- Use `md-rsi summarize-episodes REVIEW/episode.json` for both passed and failed attempts. Default gate: Recall@20% >= 50% of all registered lab parents, including vetoes and failures in the denominator. Only the predeclared cutoff and recall threshold determine `passed`. Inspect `grade_receipt.json` and `graded_trace.jsonl` on dev only: compare `recall_by_top_percent`, outside-cutoff ranks, vetoes and failures even within successful episodes. Use the same frozen panel and policy for `md-verifier path-diff`; `correct` denotes lab retrieval only. Never infer activity, inactivity or physics rewards from selection or source. Keep failed attempts separate from reruns.
+
 ### Physics evidence in frozen episodes
 
 When a development episode includes PRISM outputs, inspect the stored L0 bundle and campaign-specific `dmta_feedback.json`. Check the identity mapping, per-repeat convergence and final vetoes against the original observations. Check that failed controls, diagnostic methods and inconsistent repeats stayed out of tool rewards. Verify both positive and negative outcomes against MolCat decisions and MolOrigin review tasks. Keep later manual interventions separate from measured results.

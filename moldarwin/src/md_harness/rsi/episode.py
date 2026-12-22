@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
-EPISODE_SCHEMA = "md-episode/1"
+from md_harness.ledger.models import EPISODE_SCHEMA, SCREEN_TRACE_SCHEMA
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -136,20 +136,29 @@ def load_episode(path: Path | str) -> EpisodeBundle:
     return parse_episode_dict(data, source_path=str(file_path))
 
 
-def _load_file_records(file_path: Path) -> list[EpisodeBundle]:
+def _load_file_records(file_path: Path, *, from_directory: bool = False) -> list[EpisodeBundle]:
+    if file_path.suffix.lower() == ".jsonl":
+        episodes: list[EpisodeBundle] = []
+        with file_path.open(encoding="utf-8") as stream:
+            for idx, line in enumerate(stream, start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                obj = json.loads(stripped)
+                # Only the first nonblank record can identify a discovered file as a trace.
+                if (
+                    from_directory
+                    and not episodes
+                    and isinstance(obj, dict)
+                    and obj.get("schema") == SCREEN_TRACE_SCHEMA
+                ):
+                    return []
+                episodes.append(parse_episode_dict(obj, source_path=f"{file_path}:{idx}"))
+        return episodes
+
     text = file_path.read_text(encoding="utf-8").strip()
     if not text:
         return []
-    if file_path.suffix.lower() == ".jsonl":
-        episodes: list[EpisodeBundle] = []
-        for idx, line in enumerate(text.splitlines(), start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            obj = json.loads(stripped)
-            episodes.append(parse_episode_dict(obj, source_path=f"{file_path}:{idx}"))
-        return episodes
-
     payload = json.loads(text)
     if isinstance(payload, list):
         return [
@@ -181,7 +190,7 @@ def load_episodes(paths: Sequence[Path | str]) -> list[EpisodeBundle]:
                 continue
             suffix = child.suffix.lower()
             if suffix == ".jsonl":
-                episodes.extend(_load_file_records(child))
+                episodes.extend(_load_file_records(child, from_directory=True))
             elif suffix == ".json":
                 try:
                     raw = json.loads(child.read_text(encoding="utf-8"))

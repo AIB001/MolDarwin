@@ -126,70 +126,82 @@ def validate_prism_generation(
     """Validate PRISM generation manifest.json, accepting ONLY hydrogenated ``molecules_h/`` SDFs."""
     target = Path(manifest_or_dir).expanduser().resolve()
     manifest_path = (target / "manifest.json") if target.is_dir() else target
-    errors: list[dict[str, Any]] = []
-    accepted: list[dict[str, Any]] = []
-    rejected: list[dict[str, Any]] = []
+    manifest_hash: str | None = None
+
+    def invalid(message: str, code: str = "INVALID_GENERATION_MANIFEST") -> dict[str, Any]:
+        return {
+            "ok": False,
+            "manifest_path": str(manifest_path),
+            "manifest_sha256": manifest_hash,
+            "protein": None,
+            "accepted_count": 0,
+            "rejected_count": 0,
+            "accepted": [],
+            "rejected": [],
+            "errors": [{"code": code, "message": message}],
+        }
 
     if not manifest_path.is_file():
-        return {
-            "ok": False,
-            "manifest_path": str(manifest_path),
-            "manifest_sha256": None,
-            "accepted": [],
-            "rejected": [],
-            "errors": [
-                {
-                    "code": "NO_GENERATION_MANIFEST",
-                    "message": f"PRISM generation manifest not found: {manifest_path}",
-                }
-            ],
-        }
-
-    manifest_hash, _ = sha256_file(manifest_path)
+        return invalid(f"PRISM generation manifest not found: {manifest_path}", "NO_GENERATION_MANIFEST")
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return {
-            "ok": False,
-            "manifest_path": str(manifest_path),
-            "manifest_sha256": manifest_hash,
-            "accepted": [],
-            "rejected": [],
-            "errors": [
-                {
-                    "code": "INVALID_GENERATION_MANIFEST",
-                    "message": f"Invalid JSON in {manifest_path}: {exc}",
-                }
-            ],
-        }
+        raw = manifest_path.read_bytes()
+        manifest_hash = sha256_bytes(raw)
+        manifest = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        return invalid(f"Cannot read PRISM generation manifest {manifest_path}: {exc}")
 
-    if not isinstance(manifest, Mapping) or not isinstance(manifest.get("models"), Mapping):
-        return {
-            "ok": False,
-            "manifest_path": str(manifest_path),
-            "manifest_sha256": manifest_hash,
-            "accepted": [],
-            "rejected": [],
-            "errors": [
-                {
-                    "code": "INVALID_GENERATION_MANIFEST",
-                    "message": f"{manifest_path} missing 'models' mapping.",
-                }
-            ],
-        }
+    model_results = manifest.get("models") if isinstance(manifest, Mapping) else None
+    if not isinstance(model_results, Mapping) or not model_results:
+        return invalid(f"{manifest_path} requires a nonempty 'models' mapping.")
+    request = manifest.get("request", {})
+    if not isinstance(request, Mapping) or request.get("dry_run", False) is not False:
+        return invalid(f"Invalid or dry-run generation request in {manifest_path}")
+
+    # PRISM v2 can finish below the requested sample count. Legacy manifests
+    # used COMPLETED or omitted run and model statuses entirely.
+    finished = ("SUCCEEDED", "PARTIAL", "COMPLETED")
+    default_status = None if manifest.get("schema_version") == 2 else "COMPLETED"
+    run_status = manifest.get("status", default_status)
+    if run_status not in finished:
+        return invalid(f"PRISM generation not completed: status={run_status!r}")
 
     wanted_models = {m.strip().lower() for m in models} if models else None
     run_root = manifest_path.parent
+    accepted: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
 
-    for model_name in sorted(manifest["models"]):
-        model_block = manifest["models"][model_name] or {}
-        if not isinstance(model_block, Mapping):
+    for model_name, model_block in sorted(model_results.items()):
+        if not model_name.strip() or not isinstance(model_block, Mapping):
+            return invalid(f"Invalid PRISM model entry: {model_name!r}")
+        if model_block.get("model", model_name) != model_name:
+            return invalid(f"Model name does not match models.{model_name}.")
+        candidates = model_block.get("candidates")
+        if not isinstance(candidates, list):
+            return invalid(f"Model {model_name!r} requires a 'candidates' list.")
+        generated = model_block.get("generated", len(candidates))
+        if type(generated) is not int or generated != len(candidates):
+            return invalid(f"models.{model_name}.generated does not match the candidate list.")
+        model_status = model_block.get("status", default_status)
+        # A mixed run retains failed models, but they cannot supply candidates.
+        if run_status == "PARTIAL" and model_status == "FAILED" and not candidates:
             continue
-        for rec in model_block.get("candidates") or []:
+        if model_status not in finished or not candidates:
+            return invalid(f"No completed results for model {model_name!r}: status={model_status!r}")
+        for index, rec in enumerate(candidates):
+            location = f"models.{model_name}.candidates[{index}]"
             if not isinstance(rec, Mapping):
-                continue
-            cand_id = str(rec.get("candidate_id") or "")
-            status = str(rec.get("audit_status") or "NOT_CHECKED")
+                return invalid(f"{location} must be an object.")
+            if rec.get("model", model_name) != model_name:
+                return invalid(f"{location}.model does not match {model_name!r}.")
+            cand_id = rec.get("candidate_id")
+            if not isinstance(cand_id, str) or not cand_id.strip():
+                return invalid(f"{location} requires a nonempty candidate_id.")
+            status = rec.get("audit_status", "NOT_CHECKED")
+            if not isinstance(status, str):
+                return invalid(f"{location}.audit_status must be a string.")
+            flags = rec.get("quality_flags", [])
+            if not isinstance(flags, list) or not all(isinstance(flag, str) for flag in flags):
+                return invalid(f"{location}.quality_flags must be a list of strings.")
 
             if wanted_models is not None and model_name.lower() not in wanted_models:
                 rejected.append(
@@ -228,6 +240,8 @@ def validate_prism_generation(
                 continue
 
             hydro_raw = rec.get("hydrogenated_path")
+            if hydro_raw is not None and not isinstance(hydro_raw, str):
+                return invalid(f"{location}.hydrogenated_path must be a string or null.")
             raw_fallback = rec.get("raw_path") or rec.get("ligand_path") or rec.get("path")
             if not hydro_raw:
                 code = (
@@ -250,11 +264,10 @@ def validate_prism_generation(
                 )
                 continue
 
-            source = Path(str(hydro_raw))
-            if not source.is_absolute():
-                source = (run_root / source).resolve()
-            else:
-                source = source.resolve()
+            try:
+                source = (run_root / hydro_raw).resolve()
+            except (OSError, RuntimeError, ValueError) as exc:
+                return invalid(f"Invalid {location}.hydrogenated_path: {exc}")
 
             if not _is_under_molecules_h(source):
                 rejected.append(
@@ -352,8 +365,8 @@ def validate_prism_generation(
 
             accepted.append(
                 {
-                    "parent_id": cand_id or f"{model_name}_{source.stem}",
-                    "candidate_id": cand_id or f"{model_name}_{source.stem}",
+                    "parent_id": cand_id,
+                    "candidate_id": cand_id,
                     "model": model_name,
                     "path": str(source),
                     "sha256": sdf_hash,
@@ -363,23 +376,27 @@ def validate_prism_generation(
                     "hydrogen_count": parsed.hydrogen_count,
                     "z_spread": parsed.z_spread,
                     "canonical_smiles": str(rec.get("canonical_smiles") or ""),
-                    "quality_flags": list(rec.get("quality_flags") or []),
+                    "quality_flags": flags,
                 }
             )
 
+    total = len(accepted) + len(rejected)
+    declared = manifest.get("candidate_count", total)
+    if type(declared) is not int or declared != total:
+        return invalid(f"candidate_count does not match the {total} generation candidates.")
+    if not total:
+        return invalid(f"No generation candidates in {manifest_path}")
     accepted.sort(key=lambda c: (c["model"], c["candidate_id"]))
     return {
-        "ok": len(errors) == 0 and len(accepted) > 0,
+        "ok": bool(accepted),
         "manifest_path": str(manifest_path),
         "manifest_sha256": manifest_hash,
-        "protein": (manifest.get("request") or {}).get("protein")
-        if isinstance(manifest.get("request"), Mapping)
-        else None,
+        "protein": request.get("protein"),
         "accepted_count": len(accepted),
         "rejected_count": len(rejected),
         "accepted": accepted,
         "rejected": rejected,
-        "errors": errors,
+        "errors": [],
     }
 
 
