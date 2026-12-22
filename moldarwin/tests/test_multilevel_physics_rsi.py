@@ -648,6 +648,24 @@ def test_l0_quarantines_nonconverged_and_l1_enforces_cross_instance_support_and_
 # ---------------------------------------------------------------------------
 
 
+def _router_holdout() -> dict[str, Any]:
+    return {
+        "admitted_candidates": [
+            {
+                "candidate_id": f"held_out_{i}",
+                "campaign_id": "validation",
+                "protocol_converged": True,
+                "physically_viable": viable,
+                "upstream_predicted": {"score": score, "uncertainty": 0.2},
+                "prism_measured": {"fep_ddg_kcal_mol": ddg},
+            }
+            for i, (score, viable, ddg) in enumerate(
+                [(-10.1, True, -2.0), (-6.7, False, 2.1), (-6.2, False, 2.3)]
+            )
+        ]
+    }
+
+
 def test_l2_conformal_router_calibration_reroutes_deceptive_docking_and_updates_ucb(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -774,6 +792,7 @@ def test_l2_conformal_router_calibration_reroutes_deceptive_docking_and_updates_
         higher_is_better=False,
         target_false_accept_rate=0.10,
         min_pairs=3,
+        validation_bundle=_router_holdout(),
     )
     assert cal["schema"] == ROUTER_CALIBRATION_SCHEMA
     assert cal["calibrated"] is True
@@ -844,6 +863,7 @@ def test_l2_conformal_router_calibration_reroutes_deceptive_docking_and_updates_
                             "parent_id": "dock_fail_1",
                             "score": -9.1,
                             "ddg_kcal_mol": 2.4,
+                            "ddg_err_kcal_mol": 0.1,
                             "hysteresis_kcal_mol": 0.4,
                             "phase_space_overlap": 0.2,
                             "producer_tools": ["gpu-dock"],
@@ -852,6 +872,7 @@ def test_l2_conformal_router_calibration_reroutes_deceptive_docking_and_updates_
                             "parent_id": "dock_fail_2",
                             "score": -8.9,
                             "ddg_kcal_mol": 2.1,
+                            "ddg_err_kcal_mol": 0.1,
                             "hysteresis_kcal_mol": 0.4,
                             "phase_space_overlap": 0.2,
                             "producer_tools": ["gpu-dock"],
@@ -860,6 +881,7 @@ def test_l2_conformal_router_calibration_reroutes_deceptive_docking_and_updates_
                             "parent_id": "complex_win_1",
                             "contact_recall": 0.92,
                             "ddg_kcal_mol": -2.0,
+                            "ddg_err_kcal_mol": 0.1,
                             "ligand_rmsd_angstrom": 1.0,
                             "hysteresis_kcal_mol": 0.3,
                             "phase_space_overlap": 0.25,
@@ -869,6 +891,7 @@ def test_l2_conformal_router_calibration_reroutes_deceptive_docking_and_updates_
                             "parent_id": "complex_win_2",
                             "contact_recall": 0.90,
                             "ddg_kcal_mol": -1.6,
+                            "ddg_err_kcal_mol": 0.1,
                             "ligand_rmsd_angstrom": 1.1,
                             "hysteresis_kcal_mol": 0.35,
                             "phase_space_overlap": 0.24,
@@ -925,6 +948,7 @@ def test_l3_ruharness_coevolves_upstream_veto_gate_and_calibrates_dynamic_gandal
                     "mw": 410.0,
                     "clogp": 3.1,
                     "ddg_kcal_mol": 2.5,
+                    "ddg_err_kcal_mol": 0.1,
                     "ligand_rmsd_angstrom": 4.7,
                     "hysteresis_kcal_mol": 0.45,
                     "phase_space_overlap": 0.20,
@@ -939,6 +963,7 @@ def test_l3_ruharness_coevolves_upstream_veto_gate_and_calibrates_dynamic_gandal
                     "mw": 425.0,
                     "clogp": 3.3,
                     "ddg_kcal_mol": 2.1,
+                    "ddg_err_kcal_mol": 0.1,
                     "ligand_rmsd_angstrom": 4.1,
                     "hysteresis_kcal_mol": 0.50,
                     "phase_space_overlap": 0.19,
@@ -953,6 +978,7 @@ def test_l3_ruharness_coevolves_upstream_veto_gate_and_calibrates_dynamic_gandal
                     "mw": 388.0,
                     "clogp": 2.5,
                     "ddg_kcal_mol": -1.9,
+                    "ddg_err_kcal_mol": 0.1,
                     "ligand_rmsd_angstrom": 0.95,
                     "hysteresis_kcal_mol": 0.35,
                     "phase_space_overlap": 0.25,
@@ -967,6 +993,7 @@ def test_l3_ruharness_coevolves_upstream_veto_gate_and_calibrates_dynamic_gandal
                     "mw": 402.0,
                     "clogp": 2.7,
                     "ddg_kcal_mol": -1.5,
+                    "ddg_err_kcal_mol": 0.1,
                     "ligand_rmsd_angstrom": 1.15,
                     "hysteresis_kcal_mol": 0.40,
                     "phase_space_overlap": 0.23,
@@ -1039,7 +1066,9 @@ def test_l3_ruharness_coevolves_upstream_veto_gate_and_calibrates_dynamic_gandal
     assert cli_out["ok"] is True
     assert cli_out["l1"]["playbook_applied"]["applied"] is True
     assert cli_out["l1"]["playbook_applied"]["compiled"]["skill_lines"] <= 60
-    assert cli_out["l2"]["router_calibration"]["calibrated"] is True
+    proposal = cli_out["l2"]["router_calibration"]
+    assert proposal["ok"] and not proposal["calibrated"]
+    assert proposal["validation"]["reason"] == "INDEPENDENT_VALIDATION_REQUIRED"
     assert cli_out["l3"]["admitted"] is True
     assert (out_dir / "router_calibration.json").is_file()
     assert (out_dir / "evolved_gsr_graph.json").is_file()
@@ -1138,7 +1167,7 @@ def test_sleep_gc_true_counterfactual_ablation_and_online_ease_calibrator(
         == "true_counterfactual_ablation"
     )
 
-    # CLI sleep-gc --ablation-log -> evolve --delta-file ready-to-apply round-trip
+    # CLI sleep-gc -> evolve produces a removal proposal, not production authorization.
     abl_file = _write_json(tmp_path / "ablation_log.json", ablation_pairs)
     assert (
         evo_cli_main(
@@ -1159,26 +1188,17 @@ def test_sleep_gc_true_counterfactual_ablation_and_online_ease_calibrator(
     assert sgc_cli["recommended_delta_ops"] == [{"op": "REMOVE", "id": "pr_early_seq_3d"}]
 
     delta_file = _write_json(tmp_path / "remove_delta.json", sgc_cli["recommended_delta_ops"])
-    assert (
-        evo_cli_main(
-            [
-                "evolve",
-                "--pack",
-                "pack-lead-optimization",
-                "--new-variant",
-                "gen2_ablated",
-                "--delta-file",
-                str(delta_file),
-                "--repo-root",
-                str(fake_root),
-                "--json",
-            ]
-        )
-        == 0
-    )
-    ev_out = json.loads(capsys.readouterr().out)
-    assert ev_out["ok"] is True
-    assert "pr_early_seq_3d" not in load_playbook(pdir).by_id()
+    evolve = [
+        "evolve", "--pack", "pack-lead-optimization", "--new-variant", "gen2_ablated",
+        "--delta-file", str(delta_file), "--repo-root", str(fake_root), "--json",
+    ]
+    assert evo_cli_main([*evolve, "--proposal-only"]) == 0
+    proposal = json.loads(capsys.readouterr().out)
+    assert "pr_early_seq_3d" not in {b["id"] for b in proposal["candidate"]["bullets"]}
+    assert evo_cli_main(evolve) == 1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert "--admission-receipt" in error and proposal["proposal_id"] in error
+    assert "pr_early_seq_3d" in load_playbook(pdir).by_id()
 
     # 5b. Online EASE executor behavioral profiler & < 50 line AGENTS.md budget
     exec_prof = load_executor_profile("deepseek-v4.1-flash-1017", repo_root=fake_root)
@@ -1343,6 +1363,9 @@ def _write_multi_frame_gro(
 
 def _write_fep_edge_dhdl(fep_dir: Path, *, ddg_kcal: float) -> None:
     """Write ``bound`` and ``unbound`` ``window_00..03/dhdl.xvg`` files with exact TI/BAR profile."""
+    hybrid = fep_dir / "common" / "hybrid" / "hybrid.itp"
+    hybrid.parent.mkdir(parents=True)
+    hybrid.write_text("[ atoms ]\n1 C 1 HYB C1 1 0 12 C 0 12\n", encoding="ascii")
     for leg_name, leg_dg in (("bound", ddg_kcal - 4.0), ("unbound", -4.0)):
         leg_dir = fep_dir / leg_name
         n_win = 4
@@ -1362,7 +1385,9 @@ def _write_fep_edge_dhdl(fep_dir: Path, *, ddg_kcal: float) -> None:
             for step in range(30):
                 t_ps = step * 2.0
                 dhdl_kj = leg_dg * 4.184
-                dhs = [(g_at[j_idx] - g_at[w_idx]) * 4.184 for j_idx in range(n_win)]
+                # Include finite sampling variance instead of a zero-error trajectory.
+                noise = (step % 5 - 2) * 0.04
+                dhs = [(g_at[j] - g_at[w_idx]) * 4.184 + noise * (j - w_idx) for j in range(n_win)]
                 cols = " ".join(f"{v:11.4f}" for v in [dhdl_kj, *dhs])
                 rows.append(f"{t_ps:9.2f} {cols}")
             (win_dir / "dhdl.xvg").write_text("\n".join(rows) + "\n", encoding="utf-8")
@@ -1546,6 +1571,12 @@ def test_grand_e2e_raw_gromacs_readout_to_dmta_campaign_to_multilevel_rsi_and_ne
     cal_file = rsi_out_dir / "router_calibration.json"
     assert cal_file.is_file()
     assert rsi_rep["l2"]["router_calibration"]["low_correlation_widening_applied"] is True
+    assert not json.loads(cal_file.read_text())["calibrated"]
+    validated = calibrate_uncertainty_router_from_physics(
+        rsi_rep["l0_bundle"], validation_bundle=_router_holdout()
+    )
+    assert validated["calibrated"] is True
+    cal_file = _write_json(tmp_path / "validated_router.json", validated)
     # L3 RuHarness co-evolved upstream VETO_GATE on strain_kcal_mol & calibrated on expanded Gandalf anchors
     assert rsi_rep["l3"]["admitted"] is True
     evolved_graph_file = rsi_out_dir / "evolved_gsr_graph.json"

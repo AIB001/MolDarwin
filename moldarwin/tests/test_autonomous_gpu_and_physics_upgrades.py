@@ -105,11 +105,22 @@ def test_l2_engine_weights_and_cat_to_prism_reweighting() -> None:
                 },
             }
         )
+    held_out = [
+        {
+            "candidate_id": f"validation_{i}",
+            "protocol_converged": True,
+            "physically_viable": i == 0,
+            "upstream_predicted": {"gnina_cnn_affinity": affinity, "uncertainty": 0.3},
+            "prism_measured": {"md_ligand_rmsd_angstrom": rmsd},
+        }
+        for i, (affinity, rmsd) in enumerate([(8.1, 1.1), (4.5, 4.5), (4.0, 5.0)])
+    ]
     cal = calibrate_uncertainty_router_from_physics(
         {"admitted_candidates": admitted},
         score_key="score",
         higher_is_better=False,
         min_pairs=3,
+        validation_bundle={"admitted_candidates": held_out},
     )
     assert cal["calibrated"] is True
     assert cal["engine_spearman_rho"]["gnina_cnn_affinity"] > 0.9

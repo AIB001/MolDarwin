@@ -57,7 +57,7 @@ import os
 import stat
 from dataclasses import dataclass
 from enum import StrEnum
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -364,7 +364,7 @@ def _parse_rules(payload: bytes) -> tuple[dict[str, _Rule], dict[str, int]]:
 
 
 def _compile_catalog(rules: dict[str, _Rule], enabled: frozenset[str]) -> Any:
-    """Compile the enabled rules into one RDKit ``FilterCatalog`` without redundant SMARTS parses."""
+    """Compile enabled rules into one RDKit catalog without redundant SMARTS parses."""
 
     from rdkit import Chem
     from rdkit.Chem import FilterCatalog
@@ -380,7 +380,7 @@ def _compile_catalog(rules: dict[str, _Rule], enabled: frozenset[str]) -> Any:
                 f"rd_filters rule {rule_id} has a SMARTS this RDKit cannot compile",
                 code="RD_FILTERS_ALERTS_SMARTS_INVALID",
                 hint="The vendored table compiles cleanly; check for local edits.",
-                context={"rule_id": rule_id, "rule_set": rule_set},
+                context={"rule_id": rule_id, "rule_set": rule.rule_set},
             )
         matcher = FilterCatalog.SmartsMatcher(rule_id, pattern, rule.maximum + 1)
         catalog.AddEntry(FilterCatalog.FilterCatalogEntry(rule_id, matcher))
@@ -410,20 +410,21 @@ def _alert_detail_json(rule_set: str, description: str, action_value: str) -> st
     )
 
 
-@cache
 def _prepared(
     alerts_path: str, expected_sha256: str | None, enabled: tuple[str, ...]
 ) -> tuple[Path, str, dict[str, _Rule], dict[str, int], Any]:
-    """Read, hash, parse and compile the alert table once per worker process.
-
-    1,251 SMARTS compiled per shard would cost more than matching them.  The key
-    is the pinned digest as well as the path, so a re-pinned table can never be
-    served from a memo built on the previous bytes.
-    """
+    """Verify even a warm cache hit, and compile exactly the bytes we hashed."""
 
     path, payload, digest = _read_alert_bytes(alerts_path, expected_sha256)
+    return path, *_compiled_alerts(digest, enabled, payload)
+
+
+@lru_cache(maxsize=4)
+def _compiled_alerts(
+    digest: str, enabled: tuple[str, ...], payload: bytes,
+) -> tuple[str, dict[str, _Rule], dict[str, int], Any]:
     rules, sizes = _parse_rules(payload)
-    return path, digest, rules, sizes, _compile_catalog(rules, frozenset(enabled))
+    return digest, rules, sizes, _compile_catalog(rules, frozenset(enabled))
 
 
 def _enabled_sets(config: RdFiltersAlertConfig) -> tuple[str, ...]:
@@ -660,7 +661,8 @@ class RdFiltersAlertsPlugin:
             context=context,
             device="cpu",
             stage_id=request.stage_id,
-            config=config.model_dump(mode="json"),
+            # Pin the worker reads and partial checkpoints to the parent's bytes.
+            config={**config.model_dump(mode="json"), "expected_alerts_sha256": alerts_digest},
         )
         input_count = result.rows_in
         if input_count == 0:

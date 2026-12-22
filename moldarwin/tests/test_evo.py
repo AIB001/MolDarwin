@@ -42,8 +42,12 @@ from md_harness.evo.sesa import (
 )
 from md_harness.evo.sleep_gc import run_sleep_gc
 from md_harness.host import find_repo_root, list_packs
+from md_harness.host.installer import install_profile
 from md_harness.instruments.complex import diff_complex_ifps
+from md_harness.ledger.models import canonical_json_bytes, sha256_bytes, sha256_file
 from md_harness.rsi.casebook import record_case
+from md_harness.rsi.ratchet import append_decision_record, evaluate_ratchet
+from md_harness.rsi.screen import PANEL_SCHEMA, grade_screen
 
 
 def test_ace_atomic_delta_enforces_skilladam_edit_budget_and_gepa_crossover(tmp_path: Path) -> None:
@@ -95,13 +99,14 @@ def test_ace_atomic_delta_enforces_skilladam_edit_budget_and_gepa_crossover(tmp_
     assert len(rep["conflicts_resolved"]) == 1
     assert child.by_id()["pr_thr"].text == "Decoy 0.89-0.93 (damped midpoint)"
 
-    # Compile to pack dir
+    # A new rule cannot inherit observations for different text.
+    assert child.by_id()["pr_thr"].pool == "exploration"
+    assert not child.by_id()["pr_thr"].evidence
     pdir = tmp_path / "pack-ligand-sar"
     pdir.mkdir()
-    comp = compile_playbook_to_pack(child, pdir)
-    assert comp["skill_lines"] < 30
-    assert (pdir / "SKILL.md").is_file()
-    assert load_playbook(pdir).variant_id == "v3_xover"
+    with pytest.raises(ValueError, match="positive net credit and evidence"):
+        compile_playbook_to_pack(child, pdir)
+    assert not (pdir / "SKILL.md").exists()
 
 
 def test_gepa_pareto_frontier_skilladam_oscillation_and_micro_batch_selection(tmp_path: Path) -> None:
@@ -653,6 +658,128 @@ def _make_isolated_repo(tmp_path: Path) -> Path:
     return fake_root
 
 
+def _blind_review(root: Path, task: str, passed: bool, split: str = "dev") -> Path:
+    root.mkdir(parents=True)
+    ids = [f"opaque-{task}-{i}" for i in range(10)]
+    sources = {pid: ["lab" if i in (0, 2, 8, 9) else "library"] for i, pid in enumerate(ids)}
+    sources[ids[6]], sources[ids[7]] = ["prism:one"], ["prism:two"]
+    pool = sha256_bytes(canonical_json_bytes(ids))
+    panel = root / "panel.json"
+    panel.write_bytes(canonical_json_bytes({
+        "schema": PANEL_SCHEMA, "sources": sources, "parent_count": 10, "pool_sha256": pool,
+        "top_percent": 20, "top_k": 2, "min_lab_recall_percent": 50, "split": split,
+        "split_sha256": sha256_bytes(split.encode()), "budget_sha256": "b" * 64,
+    }))
+    if passed:
+        ids[1], ids[2] = ids[2], ids[1]
+    trace, shortlist = root / "funnel_trace.jsonl", root / "shortlist.csv"
+    decisions = ["selected"] * 2 + ["outside_top_k"] * 6 + ["failed", "rejected"]
+    with trace.open("wb") as stream, shortlist.open("w") as table:
+        table.write("rank,parent_id,smiles\n")
+        for rank, (pid, decision) in enumerate(zip(ids, decisions, strict=True), 1):
+            row = {
+                "schema": "md-screen-trace/1", "entity_id": pid, "stage": "final",
+                "tool_used": "fixture", "decision": decision, "reason": decision,
+                "rank": rank if rank <= 8 else None, "top_percent": 20,
+                "routing_zone": "accept_high_conf", "score_kcal": rank,
+                "scores": {"engine": rank} if rank <= 8 else {},
+            }
+            if rank <= 2:
+                row["smiles"] = "S"
+                table.write(f"{rank},{pid},S\n")
+            stream.write(canonical_json_bytes(row) + b"\n")
+    (root / "receipt.json").write_bytes(canonical_json_bytes({
+        "ok": True, "schema": "md-frozen-screen/1", "grading": "pending",
+        "parent_count": 10, "top_percent": 20, "top_k": 2,
+        "counts": {key: decisions.count(key) for key in set(decisions)},
+        "sha256": {"pool": pool, "trace": sha256_file(trace), "shortlist": sha256_file(shortlist)},
+    }))
+    review = root / "review"
+    grade_screen(panel=panel, panel_sha256=sha256_file(panel), screen_dir=root,
+                 trace_sha256=sha256_file(trace), task_id=task, output_dir=review)
+    return review
+
+
+def test_development_reviews_and_empty_or_private_ingest(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("md_harness.bridges.screen.MIN_PARENTS", 10)
+    repo = _make_isolated_repo(tmp_path)
+    pack = "pack-ligand-sar"
+    pdir = repo / "packs" / pack
+    dev = tmp_path / "dev"
+    _blind_review(dev / "a", "win", True)
+    loss = _blind_review(dev / "b", "loss", False)
+    cmd = ["ingest", "--pack", pack, "--variant", "trial", "--repo-root", str(repo), "--json", "--run-dir"]
+    assert evo_cli_main([*cmd, str(dev)]) == 0
+    output = capsys.readouterr().out
+    assert "opaque-" not in output
+    result = json.loads(output)
+    variant = result["variant"]
+    assert (variant["passed_count"], variant["evaluated_tasks"]) == (1, 2)
+    assert variant["task_fitness"]["win"]["primary"] == 0.5
+    assert variant["task_fitness"]["loss"]["primary"] == 0.25
+    review = variant["screen_reviews"]["loss"]
+    assert review["lab_ranks"] == [1, 3] and review["engine_coverage"] == {"engine": 0.8}
+    assert review["exit_reasons"] == {"failed": 1, "rejected": 1}
+    assert set(review["failures"]) == {"LAB_RECALL_BELOW_THRESHOLD", "LAB_FAILED", "LAB_REJECTED", "LAB_OUTSIDE_TOP_K"}
+    assert set(review["failures"]) <= set(result["reflection"]["finding_summary"])
+
+    archive = load_archive(pdir, pack)
+    before = json.dumps(archive)
+    with pytest.raises(ValueError, match="without evaluated tasks"):
+        upsert_archive_variant(archive, variant_id="trial", parent_ids=[], task_fitness={})
+    assert json.dumps(archive) == before
+    snapshot = {p: p.read_bytes() for p in pdir.iterdir() if p.is_file()}
+    private = _blind_review(tmp_path / "private", "secret_task", True, "held_out")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (loss / "graded_trace.jsonl").write_text("")
+    for directory in (empty, private, loss):
+        assert evo_cli_main([*cmd, str(directory)]) == 1
+        assert "secret_task" not in capsys.readouterr().out
+        assert snapshot == {p: p.read_bytes() for p in pdir.iterdir() if p.is_file()}
+
+
+def test_promotion_requires_exact_signed_admission_and_development_evidence(tmp_path, monkeypatch, capsys):
+    from test_rsi_screen_protocol import _grade
+
+    monkeypatch.setattr("md_harness.bridges.screen.MIN_PARENTS", 10)
+    monkeypatch.setenv("MD_RSI_SIGNING_KEY", "synthetic")
+    repo = _make_isolated_repo(tmp_path)
+    pack = "pack-ligand-sar"
+    pdir = repo / "packs" / pack
+    common = ["--pack", pack, "--repo-root", str(repo), "--json"]
+    draft, _ = apply_delta_ops(load_playbook(pdir), [
+        {"op": "ADD", "id": "pr_check", "text": "Check ranking consistency.", "pool": "exploration", "section": "principle"},
+        {"op": "CREDIT", "id": "pr_check", "helpful_delta": 1, "evidence": ["devpass"]},
+    ], new_variant_id="draft")
+    assert not compile_playbook_to_pack(draft, pdir)["production_changed"]
+    promote = ["promote-pool", *common, "--bullet-id", "pr_check", "--new-variant", "promoted"]
+    assert evo_cli_main([*promote, "--proposal-only"]) == 0
+    proposal = json.loads(capsys.readouterr().out)["proposal_id"]
+    base, cand = [_grade(tmp_path / name, hits, "secret_task")
+                  for name, hits in (("base", 5), ("cand", 10))]
+    decision = evaluate_ratchet([base], [cand], proposal_id=proposal, track="conditional_skill",
+                                claims_verified=True, verification_evidence=[
+                                    f"baseline:{base.grade_receipt_sha256}", f"candidate:{cand.grade_receipt_sha256}"])
+    log = tmp_path / "admission.jsonl"
+    append_decision_record(log, decision, reviewer="test", signing_key="synthetic")
+    receipt = ["--admission-receipt", str(log)]
+    assert evo_cli_main([*promote, *receipt]) == 1
+    assert "passing development evidence" in capsys.readouterr().out
+    dev = _blind_review(tmp_path / "dev", "devpass", True)
+    assert evo_cli_main(["ingest", *common, "--variant", "draft", "--run-dir", str(dev)]) == 0
+    capsys.readouterr()
+    assert evo_cli_main([*promote[:-1], "different", *receipt]) == 1
+    assert "exact mutation" in capsys.readouterr().out
+    assert evo_cli_main([*promote, *receipt]) == 0
+    assert "secret_task" not in capsys.readouterr().out + (pdir / "pack.json").read_text()
+    runtime = tmp_path / "runtime"
+    install_profile("codex", "lead-smdd", runtime, pack_name=pack, repo_root=repo)
+    installed = runtime / ".agents/skills" / pack
+    assert {p.name for p in installed.iterdir()} == {"SKILL.md"}
+    assert "[id:pr_check]" in (installed / "SKILL.md").read_text()
+
+
 def test_evolve_mandatory_vermem_gate_blocks_ace_delta_and_gepa_crossover(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -855,7 +982,7 @@ def test_evolve_sim_casebook_precheck_and_strict_casebook_gate(
     assert any(c["case_id"] == rej["case_id"] for c in out_ok["prior_rejected_cases"])
 
 
-def test_promote_pool_promotes_exploration_stepping_stone_to_exploitation(
+def test_promote_pool_blocks_unsupported_exploration_stepping_stone(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake_root = _make_isolated_repo(tmp_path)
@@ -917,7 +1044,7 @@ def test_promote_pool_promotes_exploration_stepping_stone_to_exploitation(
     bad_prom = json.loads(capsys.readouterr().out)
     assert bad_prom["vermem_blocked"] is True
 
-    # Promote validated stepping-stone bullet to exploitation and recompile SKILL.md
+    # A structurally valid stepping stone has no supporting observations yet.
     assert (
         evo_cli_main(
             [
@@ -933,15 +1060,12 @@ def test_promote_pool_promotes_exploration_stepping_stone_to_exploitation(
                 "--json",
             ]
         )
-        == 0
+        == 1
     )
     prom_out = json.loads(capsys.readouterr().out)
-    assert prom_out["ok"] is True
-    assert prom_out["previous_pool"] == "exploration"
-    assert prom_out["new_pool"] == "exploitation"
-    assert prom_out["variant_id"] == "v_promoted"
-    assert load_playbook(pdir).by_id()["pr_stepping_stone"].pool == "exploitation"
-    assert "[id:pr_stepping_stone]" in (pdir / "SKILL.md").read_text(encoding="utf-8")
+    assert "positive net credit and evidence" in prom_out["error"]
+    assert load_playbook(pdir).by_id()["pr_stepping_stone"].pool == "exploration"
+    assert "[id:pr_stepping_stone]" not in (pdir / "SKILL.md").read_text(encoding="utf-8")
 
 
 def test_sesa_weak_boundary_challenger_and_evolink_stream_audit_and_cli(

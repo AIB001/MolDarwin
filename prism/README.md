@@ -114,6 +114,10 @@ Review the two-replica crystal control and distinguish backbone drift, pose unbi
 
 For network readout, repeat `--fep-dir A:B=DIR` for each edge and choose `--anchor-ligand ID`. Keep the original direction and units. For a separate HTML report use `prism --fep-analyze --bound-dir BOUND --unbound-dir UNBOUND`. The alchemlyb backend offers MBAR, BAR and TI. The GROMACS backend supports BAR. With `prism-runner fep --fep-analyze`, forward each native directory via `--extra-arg=--bound-dir=BOUND` and `--extra-arg=--unbound-dir=UNBOUND`. Analysis uses completed leg data.
 
+An undeclared reference, missing uncertainty or missing topology prevents an actionable FEP contrast. Refit when any edge, repeat or quality flag changes. Read `replicate_consistency`, `forward_reverse_consistency` and `cycle_closure_tested` separately. The legacy `hysteresis_kcal_mol` field measures half-trajectory drift, not an independent reverse simulation. A missing check is not a pass.
+
+Charge-changing transformations and old co-ion artifacts are unsupported. They require an independently validated compensation protocol for both legs. Do not remove metadata or bypass the charge guard to resume a run. Use fresh directories for revised inputs or protocols and preserve failed attempts for review.
+
 ## Additional native and Python capabilities
 
 - **Membranes and post-translational modifications.** The native builder accepts `--membrane` and repeatable `--ptm CHAIN:RESID:CODE[:CHARGE]`. Use `prism --list-ptms` to inspect supported codes. Input structures must already contain the modified atoms. The builder rejects combinations of membrane mode with FEP, MM/PBSA, PMF or REST2.

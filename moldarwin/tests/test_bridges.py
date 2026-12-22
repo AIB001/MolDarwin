@@ -709,8 +709,8 @@ def test_prism_failed_control_cannot_retire_a_pose_or_taint_a_repeat(tmp_path: P
     }))
     repeat = tmp_path / "repeat.json"
     repeat.write_text(json.dumps({"records": [
-        {"parent_id": "P", "ddg": -2.0, "converged": True},
-        {"parent_id": "Q", "ddg": 5.0, "converged": True, "pose_cluster": "confirmed_pose"},
+        {"parent_id": "P", "ddg": -2.0, "ddg_err": 0.1, "converged": True},
+        {"parent_id": "Q", "ddg": 5.0, "ddg_err": 0.1, "converged": True, "pose_cluster": "confirmed_pose"},
     ]}))
     report = build_prism_to_cat_handoff(summary_paths=[failed, repeat], ledger_dir=ledger.root)
     assert report["ok"]

@@ -32,7 +32,6 @@ from molcat.errors import (
 )
 from molcat.io.atomic import DestinationExistsError, atomic_write_bytes
 from molcat.parallel.models import StageResources
-from molcat.parallel.shards import count_completed_shards
 from molcat.pipeline import CompiledPipeline, CompiledStage, PipelineCompiler
 from molcat.pipeline.models import PipelineRevision
 from molcat.plugins import (
@@ -48,8 +47,13 @@ from molcat.runtime.cache import (
     EXECUTION_SEMANTICS_VERSION,
     LocalStageCache,
     stage_cache_key,
+    stage_invocation,
 )
-from molcat.runtime.cache_inputs import configuration_identity, verify_cache_inputs
+from molcat.runtime.cache_inputs import (
+    configuration_identity,
+    external_input_digests,
+    verify_cache_inputs,
+)
 from molcat.runtime.locking import acquire_run_lock
 from molcat.runtime.models import (
     AuditEvent,
@@ -61,7 +65,7 @@ from molcat.runtime.models import (
     StageRunStatus,
     validate_run_id,
 )
-from molcat.runtime.validation import validate_stage_response
+from molcat.runtime.validation import validate_input_coverage, validate_stage_response
 
 _STATE_SIZE_LIMIT = 16 * 1024 * 1024
 _REVISION_SIZE_LIMIT = 16 * 1024 * 1024
@@ -217,7 +221,9 @@ class LocalRunner:
         # Keyed by invocation cache key, not by run id: an interrupted run and
         # the run that resumes it are two run ids computing the same stage, and
         # sharing shards between them is the entire point.
-        self.checkpoints_root = _ensure_workspace_child(self.workspace, "checkpoints", create=create)
+        self.checkpoints_root = _ensure_workspace_child(
+            self.workspace, "checkpoints", create=create,
+        )
         self.cache = LocalStageCache(self.cache_root, create=create)
         self.resources = resources or StageResources()
         # Which copyleft backends this run was deliberately allowed to link, by
@@ -271,6 +277,7 @@ class LocalRunner:
         return self.resources.replace(
             checkpoint_dir=self.checkpoints_root / checkpoint_directory_name(cache_key),
             reuse_checkpoints=not force,
+            invocation_key=cache_key,
         )
 
     @staticmethod
@@ -524,7 +531,10 @@ class LocalRunner:
         # bundle and selection are verified before lookup. Other sources'
         # immutable output artifact still keys every downstream
         # stage, and the same run may resume its verified source checkpoint.
-        if stage.descriptor.kind is PluginKind.SOURCE and stage.descriptor.id != 'source.registered_parents':
+        if (
+            stage.descriptor.kind is PluginKind.SOURCE
+            and stage.descriptor.id != "source.registered_parents"
+        ):
             return False
         determinism = stage.descriptor.determinism
         if determinism is Determinism.DETERMINISTIC:
@@ -543,6 +553,8 @@ class LocalRunner:
         cache_key: str,
         ref: ArtifactDatasetRef,
         inputs: Mapping[str, ArtifactDatasetRef],
+        *,
+        coverage_validated: bool = False,
     ) -> dict[tuple[str, str], ArtifactDatasetRef]:
         """Verify both bytes and the invocation lineage behind a checkpoint."""
 
@@ -619,11 +631,22 @@ class LocalRunner:
                     "mismatched_fields": identity_errors,
                 },
             )
+        root = self.store.resolve_dataset(ref, verify=False)
         retained: dict[tuple[str, str], ArtifactDatasetRef] = {}
         for output in manifest.outputs:
             output_ref = manifest.dataset_ref(output.port)
-            self.store.resolve_dataset(output_ref, verify=False)
+            if output.port != ref.port:
+                self.store.resolve_dataset(output_ref, verify=False)
             retained[(stage.stage_id, output.port)] = output_ref
+        if not coverage_validated and inputs:
+            validate_input_coverage(
+                stage,
+                {port: StageInput(dataset, self.store.resolve_dataset(dataset))
+                 for port, dataset in inputs.items()},
+                manifest.outputs,
+                root,
+                manifest.metadata.get("response_metadata", {}),
+            )
         return retained
 
     def _prepare_resume(
@@ -1114,7 +1137,7 @@ class LocalRunner:
                         )
 
                     verify_cache_inputs(stage)
-                    key = stage_cache_key(stage, bound_inputs)
+                    key, external = stage_invocation(stage, bound_inputs)
                     now = self._now()
                     pending = state.stages[current_index].model_copy(
                         update={
@@ -1238,18 +1261,6 @@ class LocalRunner:
                         # half a dataset behind under the same key would let a
                         # later, non-forced run pick pieces of it back up.
                         self._discard_checkpoints(checkpoint_dir)
-                    elif checkpoint_dir is not None:
-                        resumed, _ = count_completed_shards(checkpoint_dir)
-                        if resumed:
-                            # One event per stage, not per shard: AuditLog.append
-                            # rewrites the whole JSONL, so forty shards across
-                            # twenty tiers would be eight hundred full rewrites.
-                            audit.append(
-                                "STAGE_SHARDS_RESUMED",
-                                timestamp=self._now(),
-                                stage_id=stage.stage_id,
-                                details={"shards_reused": resumed, "cache_key": key},
-                            )
 
                     with self.store.staging_area() as staging:
                         request_inputs = {
@@ -1262,22 +1273,44 @@ class LocalRunner:
                             )
                             for request_port, input_dataset in sorted(bound_inputs.items())
                         }
+                        request_config = dict(stage.config)
+                        if stage.descriptor.id == "chemistry.rd_filters_alerts":
+                            request_config["expected_alerts_sha256"] = external["alerts_path"]
                         request = StageRequest(
                             stage_id=stage.stage_id,
                             inputs=request_inputs,
-                            config=stage.config,
+                            config=request_config,
                         )
                         response = plugin.execute(
                             request,
                             StageContext(staging, stage_resources),
                         )
                         self._audit_shard_plan(audit, stage.stage_id, response.metadata)
+                        resumed = response.metadata.get("shards_reused")
+                        if type(resumed) is int and resumed > 0:
+                            audit.append(
+                                "STAGE_SHARDS_RESUMED",
+                                timestamp=self._now(),
+                                stage_id=stage.stage_id,
+                                details={"shards_reused": resumed, "cache_key": key},
+                            )
                         validated = validate_stage_response(
                             stage,
                             response,
                             staging,
                             self.contracts,
                         )
+                        validate_input_coverage(
+                            stage, request_inputs, validated.outputs, staging, response.metadata,
+                        )
+                        if external and external != external_input_digests(
+                            stage.descriptor.id, stage.config
+                        ):
+                            raise PluginError(
+                                "external stage inputs changed during execution",
+                                code="RUNTIME_EXTERNAL_INPUT_CHANGED",
+                                context={"stage_id": stage.stage_id},
+                            )
                         manifest = self.store.commit(
                             staging,
                             kind=self._artifact_kind(stage),
@@ -1298,6 +1331,7 @@ class LocalRunner:
                                 "slot": stage.slot,
                                 "plugin_key": stage.plugin_key,
                                 "plugin_config": dict(stage.config),
+                                **({"external_inputs_sha256": external} if external else {}),
                                 "input_bindings": self._binding_metadata(stage),
                                 "response_metadata": dict(response.metadata),
                                 "row_counts": dict(validated.row_counts),
@@ -1315,6 +1349,7 @@ class LocalRunner:
                         key,
                         output_ref,
                         bound_inputs,
+                        coverage_validated=True,
                     )
                     if cacheable:
                         self.cache.put(CacheEntry(cache_key=key, output_ref=output_ref))

@@ -1,10 +1,8 @@
-#!/usr/bin/env python3
 """Tier-3 Closed-Cycle Alchemical RBFE FEP Runner (PRISM + GROMACS 2026.1 + MBAR_alchemlyb).
 
 For any OpenForceField PLBenchmarks target (Group A or Group B):
   1. Loads `03_edges/kartograf_mapper_lomap_network_no_element_changes.yml` and selects a
-     closed 3-edge thermodynamic cycle (triangle A -> B -> C -> A) with maximum experimental
-     affinity span (delta-delta-G dynamic range).
+     closed 3-edge thermodynamic cycle by maximum minimum similarity, then ligand IDs.
   2. Converts explicit-H 3D SDFs -> `.mol2` via `obabel`, runs `prism --fep` with GAFF2+AM1-BCC.
   3. Applies verified Blackwell sm_120 & MD stability patches:
        - `enforce_invariant_dummy_masses` (prevents 12.011 Da vs 1.008 Da dummy H mass drift)
@@ -13,10 +11,10 @@ For any OpenForceField PLBenchmarks target (Group A or Group B):
        - `-nb gpu -bonded cpu -update cpu -pme gpu -pin off` (zero CUDA #700/#717 on Blackwell)
   4. Runs 11-window unbound + bound alchemical trajectories on the assigned GPU.
   5. Evaluates each edge via `prism/runner.py readout` (`MBAR_alchemlyb`, phase-space overlap
-     matrix, forward/backward hysteresis) and computes:
+     matrix, half-trajectory time drift) and computes:
        - Per-edge `ddg_mbar` vs `ddg_exp`, unsigned error `|ddg_mbar - ddg_exp|`
        - Exact thermodynamic cycle-closure error: `|ddg(A->B) + ddg(B->C) + ddg(C->A)|`
-       - L0 quarantine gate (`hysteresis <= 1.5 kcal/mol`, `min_overlap >= 0.03`, `converged`)
+       - Per-leg drift and overlap gates, distinct from repeat, reverse and cycle tests.
   6. Commits results to `WorkspaceLedger` + `md-bridge prism-to-cat`.
 """
 
@@ -26,7 +24,6 @@ import argparse
 import json
 import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +34,9 @@ from typing import Any
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import rbfe_quality
+
 
 def _run(
     cmd: list[str],
@@ -46,7 +46,7 @@ def _run(
     check: bool = True,
     log_path: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(cmd, text=True, capture_output=True, env=env, cwd=str(cwd) if cwd else None)
+    proc = subprocess.run(cmd, text=True, capture_output=True, env=env, cwd=str(cwd) if cwd else None, check=False)
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text(f"$ {' '.join(cmd)}\n\n=== STDOUT ===\n{proc.stdout}\n\n=== STDERR ===\n{proc.stderr}\n", encoding="utf-8")
@@ -74,7 +74,12 @@ def _load_target_data(data_root: Path, target: str) -> tuple[Path, dict[str, flo
         unit = str(meas.get("unit", "uM")).strip().lower()
         if val is None:
             continue
-        val_f = float(val)
+        try:
+            val_f = float(val)
+        except (ValueError, TypeError):
+            continue
+        if not math.isfinite(val_f):
+            continue
         if unit in {"nm", "nanomolar"}:
             molar = val_f * 1e-9
         elif unit in {"um", "µm", "micromolar"}:
@@ -118,14 +123,12 @@ def _load_target_data(data_root: Path, target: str) -> tuple[Path, dict[str, flo
     return tdir, exp_dg, edges
 
 
-def _select_best_triangle(
-    exp_dg: dict[str, float],
-    edges: list[tuple[str, str, float]],
-) -> list[tuple[str, str]]:
+def _select_best_triangle(edges: list[tuple[str, str, float]]) -> list[tuple[str, str]]:
     adj: dict[str, dict[str, float]] = {}
     for a, b, sc in edges:
-        if a not in exp_dg or b not in exp_dg:
+        if a == b or not math.isfinite(sc):
             continue
+        sc = min(sc, adj.get(a, {}).get(b, sc))
         adj.setdefault(a, {})[b] = sc
         adj.setdefault(b, {})[a] = sc
 
@@ -138,14 +141,11 @@ def _select_best_triangle(
                 if c <= b:
                     continue
                 min_sc = min(adj[a][b], adj[b][c], adj[a][c])
-                span = max(exp_dg[a], exp_dg[b], exp_dg[c]) - min(exp_dg[a], exp_dg[b], exp_dg[c])
-                # Prefer high LOMAP similarity (>= 0.5) AND nontrivial experimental ΔΔG span
-                rank_score = min_sc * 2.0 + min(span, 3.0) * 0.5
-                if best_tri is None or rank_score > best_tri[0]:
-                    best_tri = (rank_score, (a, b, c))
+                if best_tri is None or min_sc > best_tri[0]:
+                    best_tri = (min_sc, (a, b, c))
 
     if best_tri is None:
-        raise RuntimeError("No closed triangle found in edge network with experimental dG values.")
+        raise RuntimeError("No closed triangle found in edge network.")
     a, b, c = best_tri[1]
     return [(a, b), (b, c), (c, a)]
 
@@ -260,7 +260,7 @@ def run_fep_edge(
     omp_threads: int,
     mol_lab: Path,
     ledger_dir: Path,
-    exp_ddg: float,
+    exp_ddg: float | None,
     parallel_legs: bool = False,
     hmr: bool = True,
     cutoff_nm: float = 1.0,
@@ -280,55 +280,13 @@ def run_fep_edge(
     fep_root = edge_dir / "GMX_PROLIG_FEP"
     t0 = time.monotonic()
 
-    # Fast-path resume: if this edge already completed with a converged summary,
-    # reuse it directly without touching its MDPs/ITPs or re-running GROMACS.
+    # A partial or rejected run is evidence, never permission to launch a job.
     summary_out = edge_dir / "prism_fep_summary.json"
-    if summary_out.is_file():
-        try:
-            existing_summary = json.loads(summary_out.read_text(encoding="utf-8"))
-            existing_entries = (
-                existing_summary.get("fep_results")
-                or existing_summary.get("fep")
-                or existing_summary.get("results")
-                or existing_summary.get("records")
-                or []
-            )
-            rec0 = existing_entries[0] if isinstance(existing_entries, list) and existing_entries else existing_summary
-            if bool(rec0.get("converged", False)) and (
-                rec0.get("ddg_kcal_mol", rec0.get("delta_delta_g_kcal_mol")) is not None
-            ):
-                ddg_pred = rec0.get("ddg_kcal_mol", rec0.get("delta_delta_g_kcal_mol"))
-                ddg_err = rec0.get("ddg_err_kcal_mol", rec0.get("ddg_std_kcal_mol"))
-                hyst = rec0.get("hysteresis_kcal_mol")
-                overlap = rec0.get("min_phase_space_overlap", rec0.get("phase_space_overlap"))
-                topo_audit = rec0.get("topology_l0_audit")
-                topo_ok = True if not isinstance(topo_audit, dict) else bool(topo_audit.get("passed", True))
-                abs_err = round(abs(float(ddg_pred) - exp_ddg), 4)
-                l0_pass = (
-                    topo_ok
-                    and (hyst is None or float(hyst) <= 1.5)
-                    and (overlap is None or float(overlap) >= 0.03)
-                )
-                return {
-                    "edge": f"{lig_a_id}->{lig_b_id}",
-                    "from_id": lig_a_id,
-                    "to_id": lig_b_id,
-                    "exp_ddg_kcal_mol": round(exp_ddg, 4),
-                    "pred_ddg_kcal_mol": round(float(ddg_pred), 4),
-                    "pred_ddg_err_kcal_mol": round(float(ddg_err), 4) if ddg_err is not None else None,
-                    "abs_error_kcal_mol": abs_err,
-                    "hysteresis_kcal_mol": hyst,
-                    "min_phase_space_overlap": overlap,
-                    "topology_l0_passed": topo_ok,
-                    "topology_l0_audit": topo_audit,
-                    "converged": True,
-                    "l0_passed": l0_pass,
-                    "wall_s": 0.0,
-                    "resumed_from_summary": True,
-                    "summary_path": str(summary_out),
-                }
-        except Exception:
-            pass
+    if summary_out.is_file() or any(edge_dir.iterdir()):
+        return rbfe_quality.read_edge(summary_out, lig_a_id, lig_b_id, exp_ddg, resumed=True,
+                                      expected_cofactor=cofactor_path is not None)
+    pending = edge_dir / rbfe_quality.PENDING
+    pending.touch(exist_ok=False)
 
     gpu_pool = [int(g) for g in gpu_ids] if gpu_ids else [int(gpu_id)]
     primary_gpu = gpu_pool[0]
@@ -360,7 +318,7 @@ def run_fep_edge(
             receptor_pdb=receptor_pdb,
             cofactor_path=cofactor_path,
         )
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         preflight_audit = None
     if verify_protonation_ph is not None:
         try:
@@ -372,10 +330,15 @@ def run_fep_edge(
             protonation_audit = audit_fep_pair_protonation(
                 lig_a_mol2, lig_b_mol2, ph=float(verify_protonation_ph)
             )
-        except Exception:
+        except (ImportError, OSError, RuntimeError, ValueError):
             protonation_audit = None
 
-    # Step 1: Build PRISM FEP scaffold (skip if already built; cap OpenMP during sqm/antechamber)
+    if (preflight_audit and preflight_audit.get("ok", True) is not True) or (
+        protonation_audit and (protonation_audit.get("ok", True) is not True or protonation_audit.get("any_charge_mismatch"))
+    ):
+        raise RuntimeError("FEP preflight or protonation audit failed")
+
+    # Step 1: Build PRISM FEP scaffold (cap OpenMP during sqm/antechamber)
     if not (fep_root / "bound" / "repeat1" / "run_prod_standard.sh").exists():
         build_env = dict(env)
         build_env["OMP_NUM_THREADS"] = "2"
@@ -413,6 +376,8 @@ def run_fep_edge(
         schedule_mode=schedule_mode,
     )
     eff_n_windows = int(patch_info.get("n_windows", n_windows))
+    if patch_info.get("topology_l0_passed", True) is not True:
+        raise RuntimeError("FEP topology audit failed")
 
     # Step 2: Run legs cleanly with automatic cutoff escalation (1.0 -> 1.2 -> 1.4 nm)
     # only if an extra-large ligand triggers a grompp excluded-atom > cutoff error.
@@ -446,6 +411,8 @@ def run_fep_edge(
                         adaptive_windows=False,
                         schedule_mode=schedule_mode,
                     )
+                    if patch_info.get("topology_l0_passed", True) is not True:
+                        raise RuntimeError("FEP topology audit failed after cutoff change")
                 try:
                     if not (leg_dir / "build" / "npt.gro").exists() and (leg_dir / "run_build_equil.sh").exists():
                         _run(
@@ -479,10 +446,9 @@ def run_fep_edge(
         for leg in ("unbound", "bound"):
             _run_leg(leg)
 
-    # Step 3: Official PRISM MBAR_alchemlyb readout + ledger commit
+    # Read out first. Defer ledger calibration until after network validation.
     ro_dir = edge_dir / "readout"
     ro_dir.mkdir(parents=True, exist_ok=True)
-    summary_out = edge_dir / "prism_fep_summary.json"
     prism_runner = str(mol_lab / "prism" / "runner.py")
     gmx_bin = env.get("GMX_BIN", shutil.which("gmx") or "gmx")
     _run(
@@ -493,7 +459,6 @@ def run_fep_edge(
             "--output-dir", str(ro_dir),
             "--summary-out", str(summary_out),
             "--gmx-bin", gmx_bin,
-            "--ledger-dir", str(ledger_dir),
             "--fep-dir", str(fep_root),
             "--from-id", lig_a_id,
             "--to-id", lig_b_id,
@@ -502,73 +467,19 @@ def run_fep_edge(
         env=env,
         log_path=edge_dir / "prism_fep_readout.log",
     )
+    pending.unlink()
 
-    summary = json.loads(summary_out.read_text(encoding="utf-8"))
-    fep_entries = (
-        summary.get("fep_results")
-        or summary.get("fep")
-        or summary.get("results")
-        or summary.get("records")
-        or []
-    )
-    rec = fep_entries[0] if isinstance(fep_entries, list) and fep_entries else summary
-    ddg_pred = rec.get("ddg_kcal_mol", rec.get("delta_delta_g_kcal_mol"))
-    ddg_err = rec.get("ddg_err_kcal_mol", rec.get("ddg_std_kcal_mol"))
-    hyst = rec.get("hysteresis_kcal_mol")
-    overlap = rec.get("min_phase_space_overlap", rec.get("phase_space_overlap"))
-    converged = bool(rec.get("converged", False))
-    topo_audit = rec.get("topology_l0_audit")
-    topo_ok = True if not isinstance(topo_audit, dict) else bool(topo_audit.get("passed", True))
-
-    abs_err = round(abs(float(ddg_pred) - exp_ddg), 4) if ddg_pred is not None else None
-    l0_pass = (
-        converged
-        and topo_ok
-        and (hyst is None or float(hyst) <= 1.5)
-        and (overlap is None or float(overlap) >= 0.03)
-    )
-
-    from prism.physics_readout import audit_fep_physics_l0_plus, record_fep_calibration_to_ledger
-
-    l0_plus_audit = audit_fep_physics_l0_plus(
-        edge_dir,
-        expected_cofactor=bool(cofactor_path is not None),
-    )
-
-    edge_payload = {
-        "edge": f"{lig_a_id}->{lig_b_id}",
-        "from_id": lig_a_id,
-        "to_id": lig_b_id,
-        "exp_ddg_kcal_mol": round(exp_ddg, 4),
-        "pred_ddg_kcal_mol": round(float(ddg_pred), 4) if ddg_pred is not None else None,
-        "pred_ddg_err_kcal_mol": round(float(ddg_err), 4) if ddg_err is not None else None,
-        "abs_error_kcal_mol": abs_err,
-        "hysteresis_kcal_mol": hyst,
-        "min_phase_space_overlap": overlap,
-        "topology_l0_passed": topo_ok,
-        "topology_l0_audit": topo_audit,
-        "physics_l0_plus_audit": l0_plus_audit,
+    return {
+        **rbfe_quality.read_edge(summary_out, lig_a_id, lig_b_id, exp_ddg, resumed=False,
+                                 expected_cofactor=cofactor_path is not None),
         "preflight_audit": preflight_audit,
         "protonation_audit": protonation_audit,
-        "converged": converged,
-        "l0_passed": l0_pass,
         "n_windows_used": eff_n_windows,
         "gpu_pool": gpu_pool,
         "schedule_mode": schedule_mode,
         "wall_s": round(time.monotonic() - t0, 2),
         "patch_info": patch_info,
-        "summary_path": str(summary_out),
     }
-    try:
-        edge_payload["ledger_calibration"] = record_fep_calibration_to_ledger(
-            ledger_dir,
-            edge_payload,
-            protonation_audit=protonation_audit,
-            preflight_audit=preflight_audit,
-        )
-    except Exception:
-        pass
-    return edge_payload
 
 
 def main() -> int:
@@ -612,28 +523,28 @@ def main() -> int:
     if args.edges:
         chosen = [tuple(e.split(":", 1)) for e in args.edges]
     else:
-        chosen = _select_best_triangle(exp_dg, all_edges)
+        chosen = _select_best_triangle(all_edges)
     if args.max_edges is not None:
+        if args.max_edges < 1:
+            parser.error("--max-edges must be positive")
         chosen = chosen[: args.max_edges]
+    if len(set(chosen)) != len(chosen) or any(
+        len(pair) != 2 or pair[0] == pair[1] or any(not name or Path(name).name != name for name in pair)
+        for pair in chosen
+    ):
+        parser.error("Expected unique directed edges between distinct ligand IDs")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     prep_dir = args.out_dir / "prep"
-    prep_dir.mkdir(parents=True, exist_ok=True)
     ledger_dir = args.out_dir / "ledger"
-    ledger_dir.mkdir(parents=True, exist_ok=True)
-
     receptor_pdb = prep_dir / "receptor_prism.pdb"
-    _strip_caps_pdb(tdir / "01_protein" / "crd" / "protein.pdb", receptor_pdb)
-
     ligands_sdf = tdir / "02_ligands" / "ligands.sdf"
-    needed_ligs = sorted({x for a, b in chosen for x in (a, b)})
     prefer_sdf = args.lff == "openff"
     lig_file_map: dict[str, Path] = {}
-    for lid in needed_ligs:
-        sdf_p, mol2_p = _extract_ligand_files(ligands_sdf, lid, prep_dir)
-        lig_file_map[lid] = sdf_p if prefer_sdf else mol2_p
-
-    cofactor_path = None if args.no_cofactor else _prepare_cofactor_file(tdir, prep_dir, prefer_sdf=prefer_sdf)
+    cofactor_path = None if args.no_cofactor else next((
+        p for p in (tdir / "01_protein" / "crd" / "cofactor.sdf", tdir / "01_protein" / "crd" / "cofactor.mol2")
+        if p.is_file()
+    ), None)
 
     gpu_pool = (
         [int(tok.strip()) for tok in args.gpus.split(",") if tok.strip()]
@@ -641,16 +552,35 @@ def main() -> int:
         else [int(args.gpu)]
     )
     ff_cache_dir = prep_dir / "_ligand_ff_cache"
-    results: list[dict[str, Any]] = []
-    for lig_a, lig_b in chosen:
-        exp_ddg = exp_dg[lig_b] - exp_dg[lig_a]
-        res = run_fep_edge(
+    edge_dirs = {(a, b): args.out_dir / f"edge_{a}_to_{b}" for a, b in chosen}
+    references = {(a, b): exp_dg[b] - exp_dg[a] if a in exp_dg and b in exp_dg else None for a, b in chosen}
+    cached = {
+        pair: rbfe_quality.read_edge(directory / "prism_fep_summary.json", *pair, references[pair],
+                                     resumed=True, expected_cofactor=cofactor_path is not None)
+        for pair, directory in edge_dirs.items() if directory.exists() and (
+            not directory.is_dir() or any(directory.iterdir())
+        )
+    }
+    blocked = any(not edge["l0_passed"] for edge in cached.values())
+
+    def fresh(lig_a: str, lig_b: str) -> dict[str, Any]:
+        nonlocal cofactor_path
+        if not lig_file_map:
+            prep_dir.mkdir(parents=True, exist_ok=True)
+            _strip_caps_pdb(tdir / "01_protein" / "crd" / "protein.pdb", receptor_pdb)
+            if not args.no_cofactor:
+                cofactor_path = _prepare_cofactor_file(tdir, prep_dir, prefer_sdf=prefer_sdf)
+        for lid in (lig_a, lig_b):
+            if lid not in lig_file_map:
+                sdf_p, mol2_p = _extract_ligand_files(ligands_sdf, lid, prep_dir)
+                lig_file_map[lid] = sdf_p if prefer_sdf else mol2_p
+        return run_fep_edge(
             receptor_pdb=receptor_pdb,
             lig_a_id=lig_a,
             lig_a_mol2=lig_file_map[lig_a],
             lig_b_id=lig_b,
             lig_b_mol2=lig_file_map[lig_b],
-            edge_dir=args.out_dir / f"edge_{lig_a}_to_{lig_b}",
+            edge_dir=edge_dirs[lig_a, lig_b],
             gpu_id=gpu_pool[0],
             gpu_ids=gpu_pool,
             window_ns=args.window_ns,
@@ -658,7 +588,7 @@ def main() -> int:
             omp_threads=args.omp_threads,
             mol_lab=mol_lab,
             ledger_dir=ledger_dir,
-            exp_ddg=exp_ddg,
+            exp_ddg=references[lig_a, lig_b],
             parallel_legs=bool(args.parallel_legs),
             hmr=not bool(args.no_hmr),
             cutoff_nm=float(args.cutoff_nm),
@@ -674,32 +604,41 @@ def main() -> int:
             schedule_mode=args.schedule_mode,
             verify_protonation_ph=args.verify_protonation_ph,
         )
-        results.append(res)
 
-    # Thermodynamic cycle closure check if 3-edge cycle A->B->C->A + weighted MLE reconciliation
-    cycle_closure = None
-    if len(results) == 3 and all(r["pred_ddg_kcal_mol"] is not None for r in results):
-        if results[0]["to_id"] == results[1]["from_id"] and results[1]["to_id"] == results[2]["from_id"] and results[2]["to_id"] == results[0]["from_id"]:
-            cycle_closure = round(abs(sum(float(r["pred_ddg_kcal_mol"]) for r in results)), 4)
+    results = []
+    skipped = []
+    for pair in chosen:
+        if pair in cached:
+            results.append(cached[pair])
+        elif blocked:
+            skipped.append("->".join(pair))
+        else:
+            started = time.monotonic()
+            try:
+                results.append(fresh(*pair))
+            except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                failure = rbfe_quality.validate_edge({}, start=pair[0], end=pair[1], experimental=references[pair])
+                failure["rejection_reasons"].append(f"execution_error: {exc}")
+                failure["wall_s"] = round(time.monotonic() - started, 2)
+                results.append(failure)
 
-    from prism.physics_readout import solve_cycle_closure_mle
+    assessment = rbfe_quality.evaluate_edges(results, expected_cofactor=cofactor_path is not None)
+    for edge in assessment["edges"]:
+        if edge["validated"] and not edge.get("resumed_from_summary"):
+            from prism.physics_readout import record_fep_calibration_to_ledger
 
-    mle_summary = solve_cycle_closure_mle(results)
-    mle_edge_map = {e["edge"]: e["mle_ddg_kcal_mol"] for e in mle_summary.get("edges", [])}
-    mle_abs_errs = [
-        abs(float(mle_edge_map[r["edge"]]) - float(r["exp_ddg_kcal_mol"]))
-        for r in results
-        if r["edge"] in mle_edge_map and r.get("exp_ddg_kcal_mol") is not None
-    ]
-    mle_mue = round(sum(mle_abs_errs) / len(mle_abs_errs), 4) if mle_abs_errs else None
-    mle_rmse = round(math.sqrt(sum(e * e for e in mle_abs_errs) / len(mle_abs_errs)), 4) if mle_abs_errs else None
-
-    abs_errs = [float(r["abs_error_kcal_mol"]) for r in results if r["abs_error_kcal_mol"] is not None]
-    mue = round(sum(abs_errs) / len(abs_errs), 4) if abs_errs else None
-    rmse = round(math.sqrt(sum(e * e for e in abs_errs) / len(abs_errs)), 4) if abs_errs else None
+            try:
+                edge["ledger_calibration"] = record_fep_calibration_to_ledger(
+                    ledger_dir, edge, protonation_audit=edge.get("protonation_audit"),
+                    preflight_audit=edge.get("preflight_audit"),
+                )
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                edge["ledger_error"] = str(exc)
 
     report = {
-        "schema": "md-tier3-rbfe-cycle-report/1",
+        "schema": "md-tier3-rbfe-cycle-report/2",
+        "selection_policy": "explicit" if args.edges else "max_min_similarity_then_ligand_ids",
+        "n_requested": len(chosen), "n_skipped": len(skipped), "skipped_due_to_invalid_cache": skipped,
         "generated_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "target": args.target,
         "lff": args.lff,
@@ -709,16 +648,8 @@ def main() -> int:
         "window_ns": args.window_ns,
         "n_windows": args.n_windows,
         "adaptive_windows": bool(args.adaptive_windows),
-        "n_edges": len(results),
-        "n_l0_passed": sum(1 for r in results if r["l0_passed"]),
-        "mue_kcal_mol": mue,
-        "rmse_kcal_mol": rmse,
-        "mle_mue_kcal_mol": mle_mue,
-        "mle_rmse_kcal_mol": mle_rmse,
-        "cycle_closure_error_kcal_mol": cycle_closure,
-        "cycle_closure_mle": mle_summary,
+        **assessment,
         "total_gpu_hours": round(sum(r["wall_s"] for r in results) / 3600.0, 4),
-        "edges": results,
     }
     out_path = args.out_dir / "tier3_rbfe_cycle_report.json"
     out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

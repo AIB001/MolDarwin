@@ -74,7 +74,7 @@ def test_sdf_identity_tags_are_metadata_not_measurements(tmp_path):
 
 
 def test_round2_priority_requires_matching_current_measurements():
-    metadata = {"converged": True}
+    metadata = {"converged": True, "uncertainty": 0.1}
     observation = evidence_item("fep_ddg_kcal_mol", -1.0, "prism:a", metadata, True)
     row = {
         "parent_id": "p",

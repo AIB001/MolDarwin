@@ -94,10 +94,15 @@ class HybridPackageBuilder:
         normalized_itp = self._normalize_hybrid_itp(hybrid_itp.read_text(), self.molecule_name)
         normalized_itp = self._dedupe_moleculetype_sections(normalized_itp)
         hybrid_itp_output = hybrid_dir / self.hybrid_itp_filename
-        hybrid_itp_output.write_text(normalized_itp)
+        needs_bonded_sections = self._itp_needs_bonded_sections(normalized_itp)
+        if not needs_bonded_sections:
+            ITPBuilder.validate_hybrid_itp(normalized_itp)
+        atomtypes = self._collect_atomtypes(reference_ligand_dir, mutant_ligand_dir)
+        ITPBuilder.merge_atomtypes(atomtypes, normalized_itp, hybrid_itp)
+        base_ff_atomtypes = self._collect_cgenff_base_atomtypes(reference_ligand_dir, mutant_ligand_dir, atomtypes)
 
         # Add bonded sections if needed
-        if self._itp_needs_bonded_sections(normalized_itp):
+        if needs_bonded_sections:
 
             def _resolve_ligand_itp(ligand_dir: Path) -> str:
                 """Resolve ligand ITP path, handling PRISM output subdirectories."""
@@ -109,27 +114,19 @@ class HybridPackageBuilder:
             ligand_a_itp = _resolve_ligand_itp(reference_ligand_dir)
             ligand_b_itp = _resolve_ligand_itp(mutant_ligand_dir) if mutant_ligand_dir else ligand_a_itp
 
-            # Extract atom types for CHARMM force field dihedral handling
-            atom_types_a = self._parse_atom_types_from_itp(ligand_a_itp)
-            atom_types_b = self._parse_atom_types_from_itp(ligand_b_itp)
-
             ITPBuilder.write_complete_hybrid_itp(
                 output_path=str(hybrid_itp_output),
-                hybrid_itp=str(hybrid_itp_output),
+                hybrid_itp=str(hybrid_itp),
                 ligand_a_itp=ligand_a_itp,
                 ligand_b_itp=ligand_b_itp,
                 molecule_name=self.molecule_name,
-                atom_types_a=atom_types_a,
-                atom_types_b=atom_types_b,
             )
-            # Read back the newly written complete ITP for subsequent atomtypes collection
-            normalized_itp = self._dedupe_moleculetype_sections(hybrid_itp_output.read_text())
-            hybrid_itp_output.write_text(normalized_itp)
+            normalized_itp = hybrid_itp_output.read_text()
 
         # Build atomtypes file
-        atomtypes = self._collect_atomtypes(reference_ligand_dir, mutant_ligand_dir)
-        base_ff_atomtypes = self._collect_cgenff_base_atomtypes(reference_ligand_dir, mutant_ligand_dir)
         atomtypes_content = self._build_hybrid_atomtypes_itp(normalized_itp, atomtypes, base_ff_atomtypes)
+        if not needs_bonded_sections:
+            hybrid_itp_output.write_text(normalized_itp)
         (hybrid_dir / self.hybrid_atomtypes_filename).write_text(atomtypes_content)
 
         defaults_block = self._extract_defaults_block(reference_ligand_dir, mutant_ligand_dir)
@@ -276,8 +273,11 @@ class HybridPackageBuilder:
 
     def _itp_needs_bonded_sections(self, content: str) -> bool:
         """Check if ITP file is missing bonded sections."""
-        lower = content.lower()
-        return "[ bonds ]" not in lower and "[ angles ]" not in lower and "[ dihedrals ]" not in lower
+        return not any(
+            line.partition(";")[0].strip("[] \t").lower() in {"bonds", "angles", "dihedrals", "impropers"}
+            for line in content.splitlines()
+            if line.lstrip().startswith("[")
+        )
 
     def _collect_atomtypes(self, reference_ligand_dir: Path, mutant_ligand_dir: Optional[Path]) -> Dict[str, str]:
         """
@@ -293,29 +293,16 @@ class HybridPackageBuilder:
             if ligand_dir is None:
                 continue
 
-            atomtypes_file = resolve_ligand_artifact(ligand_dir, "atomtypes_LIG.itp")
-            if atomtypes_file is None or not atomtypes_file.exists():
-                continue
-
-            for atomtype_name, line in self._parse_atomtypes_file(atomtypes_file).items():
-                atomtypes.setdefault(atomtype_name, line)
+            for filename in ("atomtypes_LIG.itp", "LIG.itp"):
+                path = resolve_ligand_artifact(ligand_dir, filename)
+                if path is not None:
+                    ITPBuilder.merge_atomtypes(atomtypes, path.read_text(), path)
         return atomtypes
 
     def _parse_atomtypes_file(self, atomtypes_file: Path) -> Dict[str, str]:
         """Parse atomtypes ITP file."""
         atomtypes = {}
-        in_section = False
-        for line in atomtypes_file.read_text().splitlines():
-            stripped = line.strip()
-            if stripped.lower() == "[ atomtypes ]":
-                in_section = True
-                continue
-            if stripped.startswith("[") and in_section:
-                break
-            if not in_section or not stripped or stripped.startswith(";"):
-                continue
-            parts = stripped.split()
-            atomtypes[parts[0]] = stripped
+        ITPBuilder.merge_atomtypes(atomtypes, atomtypes_file.read_text(), atomtypes_file)
         return atomtypes
 
     def _parse_atom_types_from_itp(self, itp_path: str) -> Dict[int, str]:
@@ -402,7 +389,9 @@ class HybridPackageBuilder:
         self,
         reference_ligand_dir: Path,
         mutant_ligand_dir: Optional[Path],
+        ligand_atomtypes: Optional[Dict[str, str]] = None,
     ) -> set[str]:
+        definitions = dict(ligand_atomtypes or {})
         atomtypes = set()
         for ligand_dir in filter(None, [reference_ligand_dir, mutant_ligand_dir]):
             charmm_ff_dir = self._find_nearby_charmm_ff_dir(ligand_dir)
@@ -416,17 +405,7 @@ class HybridPackageBuilder:
             ):
                 if not candidate.exists():
                     continue
-                in_section = False
-                for line in candidate.read_text().splitlines():
-                    stripped = line.strip()
-                    if stripped.lower() == "[ atomtypes ]":
-                        in_section = True
-                        continue
-                    if in_section and stripped.startswith("["):
-                        break
-                    if not in_section or not stripped or stripped.startswith(";"):
-                        continue
-                    atomtypes.add(stripped.split()[0])
+                atomtypes.update(ITPBuilder.merge_atomtypes(definitions, candidate.read_text(), candidate))
                 break
         return atomtypes
 
@@ -574,7 +553,9 @@ class HybridPackageBuilder:
             base_line = source_atomtypes.get(base_type)
             bond_type = base_type
             if base_line:
-                bond_type = base_line.split()[1]
+                fields = base_line.partition(";")[0].split()
+                if len(fields) == 8 or (len(fields) == 7 and not fields[1].lstrip("+-").isdigit()):
+                    bond_type = fields[1]
             lines.append(
                 f"{dummy_atomtype:<8s} {bond_type:<8s} 0.00000 0.00000 A 0.00000e+00 0.00000e+00 ; dummy from {base_type}"
             )
@@ -1286,26 +1267,8 @@ class HybridPackageBuilder:
         set[str]
             Set of atomtype names
         """
-        used_types = set()
-        in_atoms = False
-
-        for line in hybrid_itp_content.splitlines():
-            stripped = line.strip()
-            if stripped.lower() == "[ atoms ]":
-                in_atoms = True
-                continue
-            if in_atoms and stripped.startswith("["):
-                break
-            if not in_atoms or not stripped or stripped.startswith(";"):
-                continue
-
-            parts = stripped.split()
-            if len(parts) >= 2:
-                used_types.add(parts[1])  # typeA
-            if len(parts) >= 9:
-                used_types.add(parts[8])  # typeB (dual-topology)
-
-        return used_types
+        records = ITPBuilder._parse_hybrid_atom_records(hybrid_itp_content)
+        return {t for r in records for t in (r.state_a_type, r.state_b_type) if t is not None}
 
     def _looks_like_float(self, value: str) -> bool:
         """Check if string looks like a float."""

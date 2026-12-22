@@ -22,7 +22,7 @@ def _round(workspace: Path, cid: str, values: dict[str, float]) -> dict:
     summary = workspace / f"{cid}.json"
     if values:
         rows = [
-            {"parent_id": pid, "ddg_kcal_mol": value, "converged": True}
+            {"parent_id": pid, "ddg_kcal_mol": value, "ddg_err_kcal_mol": 0.1, "converged": True}
             for pid, value in values.items()
         ]
         summary.write_text(json.dumps({"method": "RBFE", "results": rows}))

@@ -6,7 +6,8 @@ import os
 import sqlite3
 import struct
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -18,10 +19,16 @@ import pyarrow.parquet as pq
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from molcat.artifacts import ArtifactOutput, canonical_json_bytes
-from molcat.contracts import ContractRegistry, DataContract
+from molcat.contracts import (
+    DECISION_V1,
+    PARENT_V1,
+    SELECTION_DECISION_V1,
+    ContractRegistry,
+    DataContract,
+)
 from molcat.errors import ContractError, PluginError
 from molcat.pipeline import CompiledStage
-from molcat.plugins import PendingOutput, StageResponse
+from molcat.plugins import PendingOutput, StageInput, StageResponse
 
 _PARQUET_BATCH_SIZE = 65_536
 _JSON_MAPPING = TypeAdapter(
@@ -298,7 +305,9 @@ _IN_MEMORY_PK_LIMIT = 500_000
 
 
 def _tuple_primary_keys(batch: pa.RecordBatch, contract: DataContract) -> list[tuple[Any, ...]]:
-    columns = [batch.column(batch.schema.get_field_index(col)).to_pylist() for col in contract.primary_key]
+    columns = [
+        batch.column(batch.schema.get_field_index(col)).to_pylist() for col in contract.primary_key
+    ]
     if len(columns) == 1:
         return [(tuple(_typed_scalar(v)),) for v in columns[0]]
     return [tuple(tuple(_typed_scalar(v)) for v in row) for row in zip(*columns, strict=True)]
@@ -336,7 +345,10 @@ def _validate_output_dataset(
         if seen_mem:
             connection.executemany(
                 "INSERT INTO seen(key) VALUES (?)",
-                ((sqlite3.Binary(canonical_json_bytes([list(item) for item in k])),) for k in seen_mem),
+                (
+                    (sqlite3.Binary(canonical_json_bytes([list(item) for item in k])),)
+                    for k in seen_mem
+                ),
             )
             seen_mem = None
 
@@ -436,6 +448,95 @@ def _validate_declared_row_count(
         )
 
 
+def _project(
+    root: Path, files: tuple[str, ...], *columns: str,
+) -> Iterator[pa.RecordBatch]:
+    for name in files:
+        yield from pq.ParquetFile(root / name).iter_batches(
+            columns=list(columns), batch_size=_PARQUET_BATCH_SIZE,
+        )
+
+
+def validate_input_coverage(
+    stage: CompiledStage,
+    inputs: Mapping[str, StageInput],
+    outputs: tuple[ArtifactOutput, ...],
+    output_root: Path,
+    metadata: Mapping[str, Any],
+) -> None:
+    """Reconcile each parent edge, including restored artifacts from older runners."""
+    parents = [item for item in inputs.values() if item.contract_id == PARENT_V1.id]
+    if "shard_count" in metadata and (len(parents) == 1 or len(inputs) == 1):
+        source = parents[0] if parents else next(iter(inputs.values()))
+        expected = sum(pq.ParquetFile(source.root / p).metadata.num_rows for p in source.file_paths)
+        for field in ("rows_in", "input_count"):
+            if field in metadata and (
+                type(metadata[field]) is not int or metadata[field] != expected
+            ):
+                raise _plugin_error(
+                    stage, "sharded stage input count differs from its bound dataset",
+                    code="SHARD_INPUT_COUNT_MISMATCH",
+                    context={"field": field, "expected": expected, "actual": metadata[field]},
+                )
+    if len(parents) != 1 or stage.output_contract != PARENT_V1.id:
+        return
+
+    by_contract = {out.contract_id: out.file_paths for out in outputs}
+    decisions = by_contract.get(DECISION_V1.id)
+    selection = by_contract.get(SELECTION_DECISION_V1.id)
+    source = parents[0]
+
+    def mismatch(reason: str) -> PluginError:
+        return _plugin_error(stage, reason, code="RUNTIME_PARENT_COVERAGE_MISMATCH")
+
+    # SQLite's temporary database bounds memory without writing into a committed
+    # artifact. A missing outcome is not a rejection. Multiple reasons are valid;
+    # a REJECT takes precedence over warnings for the same parent.
+    with closing(sqlite3.connect("")) as db:
+        db.execute("CREATE TABLE coverage (id TEXT PRIMARY KEY, retained INTEGER DEFAULT 0, "
+                   "excluded INTEGER) WITHOUT ROWID")
+        for batch in _project(source.root, source.file_paths, "parent_id"):
+            db.executemany("INSERT INTO coverage(id) VALUES (?)",
+                           ((key,) for key in batch.column(0).to_pylist()))
+        for batch in _project(output_root, by_contract[PARENT_V1.id], "parent_id"):
+            updated = db.executemany(
+                "UPDATE coverage SET retained=1 WHERE id=? AND retained=0",
+                ((key,) for key in batch.column(0).to_pylist()),
+            )
+            if updated.rowcount != batch.num_rows:
+                raise mismatch("retained parent is duplicated or absent from the input")
+        if decisions:
+            for batch in _project(
+                output_root, decisions, "entity_id", "entity_kind", "stage_id", "outcome",
+            ):
+                rows = batch.to_pylist()
+                if any(
+                    row["entity_kind"] != "PARENT" or row["stage_id"] != stage.stage_id
+                    for row in rows
+                ):
+                    raise mismatch("decision belongs to a different entity kind or stage")
+                updated = db.executemany(
+                    "UPDATE coverage SET excluded=MAX(COALESCE(excluded,0),?) WHERE id=?",
+                    ((row["outcome"] == "REJECT", row["entity_id"]) for row in rows),
+                )
+                if updated.rowcount != batch.num_rows:
+                    raise mismatch("decision names a parent absent from the input")
+        elif selection:
+            for batch in _project(output_root, selection, "parent_id", "selected"):
+                updated = db.executemany(
+                    "UPDATE coverage SET excluded=? WHERE id=? AND excluded IS NULL",
+                    ((not row["selected"], row["parent_id"]) for row in batch.to_pylist()),
+                )
+                if updated.rowcount != batch.num_rows:
+                    raise mismatch("selection names a duplicate or unknown parent")
+        else:
+            db.execute("UPDATE coverage SET excluded=0")
+        if db.execute(
+            "SELECT 1 FROM coverage WHERE excluded IS NULL OR excluded=retained LIMIT 1"
+        ).fetchone():
+            raise mismatch("parent outcomes are incomplete or disagree with the retained parents")
+
+
 def validate_stage_response(
     stage: CompiledStage,
     response: StageResponse,
@@ -497,4 +598,4 @@ def validate_stage_response(
     )
 
 
-__all__ = ["ValidatedStageResponse", "validate_stage_response"]
+__all__ = ["ValidatedStageResponse", "validate_input_coverage", "validate_stage_response"]

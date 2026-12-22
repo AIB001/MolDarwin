@@ -136,8 +136,8 @@ def test_campaign_reorders_scored_slots_without_overriding_fep_or_router(tmp_pat
         json.dumps(
             {
                 "records": [
-                    {"parent_id": "f", "converged": True, "ddg": -2},
-                    {"parent_id": "d", "converged": True, "ddg": 3},
+                    {"parent_id": "f", "converged": True, "ddg": -2, "ddg_err": 0.1},
+                    {"parent_id": "d", "converged": True, "ddg": 3, "ddg_err": 0.1},
                 ]
             }
         )

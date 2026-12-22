@@ -162,15 +162,60 @@ def bindingdb_evidence_id(record):
     return "row-sha256:" + hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
+def reference_target_index(dossier):
+    """Map target-bound records to their retrievals, not the whole search scope.
+
+    An empty set means the source target could not be resolved. Papers and
+    chemical identity records have no target constraint and are absent.
+    """
+    names = defaultdict(set)
+    for target in dossier["targets"]:
+        accession = target["accession"]
+        names[accession].add(accession)
+        if target.get("input"):
+            names[target["input"]].add(accession)
+
+    def resolve(name):
+        matches = names.get(name, set())
+        return matches if len(matches) == 1 else set()
+
+    chembl_targets = defaultdict(set)
+    for item in dossier.get("chembl_targets", []):
+        if item.get("accepted"):
+            target_id = item["record"]["target_chembl_id"]
+            chembl_targets[target_id].update(resolve(item["input_target"]))
+
+    scopes = defaultdict(set)
+    for section in ("activities", "assay_mention_activities"):
+        for item in dossier.get(section, []):
+            record = item["record"]
+            mapped = chembl_targets.get(record.get("target_chembl_id"))
+            accessions = resolve(item.get("input_target"))
+            if mapped is not None:
+                accessions = accessions & mapped if item.get("input_target") else mapped
+            scopes["chembl", str(record["activity_id"])].update(accessions)
+            if record.get("assay_chembl_id"):
+                scopes["chembl", record["assay_chembl_id"]].update(accessions)
+    for item in dossier.get("bindingdb", []):
+        key = ("bindingdb", bindingdb_evidence_id(item["record"]))
+        scopes[key].update(resolve(item.get("input_target")))
+    for pdb_id, inputs in dossier.get("structure_hits", {}).items():
+        for name in inputs:
+            scopes["rcsb", pdb_id].update(resolve(name))
+    return dict(scopes)
+
+
 def integrate_review(dossier, curation: Curation):
     """Link reviewed assertions to fetched records, without pretending to validate their science."""
     index = reference_index(dossier)
+    scopes = reference_target_index(dossier)
     for item in curation.knowledge:
         for ref in item.references:
             if (ref.source, ref.record_id) not in index:
                 raise ValueError(f"Unfetched knowledge basis: {ref.source}:{ref.record_id}")
             if ref.source == "europepmc" and ref.record_id.startswith("PMC"):
-                if not any(ref.locator in {p["block_id"], p["locator"]} for p in dossier["fulltexts"][ref.record_id]):
+                passages = dossier["fulltexts"][ref.record_id]
+                if not any(ref.locator in {p["block_id"], p["locator"]} for p in passages):
                     raise ValueError(f"Unknown full-text locator: {ref.record_id}:{ref.locator}")
     targets = {t["accession"] for t in dossier["targets"]}
     candidates, conflicts, identities, ids = [], [], defaultdict(list), set()
@@ -178,12 +223,19 @@ def integrate_review(dossier, curation: Curation):
         if candidate.candidate_id in ids:
             raise ValueError("Duplicate candidate_id; use DOI-scoped labels")
         ids.add(candidate.candidate_id)
-        if not set(candidate.target_accessions) <= targets:
+        declared = set(candidate.target_accessions)
+        if not declared <= targets:
             raise ValueError(f"{candidate.label}: target is outside the resolved search scope")
         refs = [*candidate.references, *(m.reference for m in candidate.measurements)]
         for ref in refs:
             if (ref.source, ref.record_id) not in index:
                 raise ValueError(f"Unfetched evidence: {ref.source}:{ref.record_id}")
+            scope = scopes.get((ref.source, ref.record_id))
+            if scope is not None and declared.isdisjoint(scope):
+                raise ValueError(
+                    f"{candidate.candidate_id}: target mismatch for {ref.source}:{ref.record_id}; "
+                    f"declared {sorted(declared)}, retrieved for {sorted(scope)}"
+                )
             if ref.source == "europepmc" and ref.record_id.startswith("PMC"):
                 passages = dossier["fulltexts"][ref.record_id]
                 if not any(ref.locator in {p["block_id"], p["locator"]} for p in passages):
@@ -192,14 +244,20 @@ def integrate_review(dossier, curation: Curation):
         row["measurements"] = [normalized_measurement(m) for m in candidate.measurements]
         groups = defaultdict(list)
         for m in row["measurements"]:
+            ref = m["reference"]
+            scope = scopes.get((ref["source"], ref["record_id"]))
+            if scope is not None:
+                m["target_accessions"] = sorted(declared & scope)
             if m["comparison_group"] and m["relation"] == "=" and m.get("value_molar", 0) > 0:
-                groups[(m["comparison_group"], m["endpoint"])].append(m)
-        for (group, endpoint), ms in groups.items():
+                scope_key = tuple(m.get("target_accessions", sorted(declared)))
+                groups[(m["comparison_group"], m["endpoint"], scope_key)].append(m)
+        for (group, endpoint, scope_key), ms in groups.items():
             values = [m["value_molar"] for m in ms]
             if len(values) > 1 and max(values) / min(values) >= 100:
                 conflicts.append(
                     {
                         "candidate_id": candidate.candidate_id,
+                        "target_accessions": list(scope_key),
                         "endpoint": endpoint,
                         "comparison_group": group,
                         "fold_difference": max(values) / min(values),
@@ -234,7 +292,11 @@ def integrate_review(dossier, curation: Curation):
         "limitations": curation.limitations,
         "coverage": dossier["coverage"],
         "claim": "Reviewed candidates within declared coverage; not all known inhibitors.",
-        **({"knowledge": [k.model_dump() for k in curation.knowledge]} if curation.knowledge else {}),
+        **(
+            {"knowledge": [k.model_dump() for k in curation.knowledge]}
+            if curation.knowledge
+            else {}
+        ),
     }
 
 

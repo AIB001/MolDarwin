@@ -10,49 +10,66 @@ BAR and MBAR estimators for calculating free energy differences from FEP data.
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional
 import logging
+import math
 import re
 import subprocess
 
 import pandas as pd
 
+from .units import (
+    AnalysisDataError,
+    EnergyMetadata,
+    energy_metadata,
+    fitted_frames,
+    format_error,
+    valid_error,
+    validate_temperature,
+)
+
+
+def fit_alchemlyb(
+    estimator_cls: Any, datasets: List[pd.DataFrame], *, sort_index: bool = False
+) -> tuple[float, float | None, Any]:
+    """Fit full or resampled windows without changing the fitted model's units."""
+    source = energy_metadata(datasets)
+    combined = pd.concat(datasets)
+    if sort_index:
+        combined = combined.sort_index()
+    # Unrelated attributes (e.g. window IDs) can cause pandas to drop all attrs.
+    combined.attrs.update(energy_unit=source.energy_unit, temperature=source.temperature)
+    fitted = estimator_cls().fit(combined)
+    units = energy_metadata(fitted_frames(fitted))
+    if units != source:
+        raise AnalysisDataError(f"Fitted energy_unit or temperature differs from input: {units} vs {source}")
+    dg = units.to_kcal(fitted.delta_f_.iloc[0, -1])
+    errors = getattr(fitted, "d_delta_f_", None)
+    error = None if errors is None else units.error_kcal(errors.iloc[0, -1])
+    return dg, error, fitted
+
 
 def compute_free_energy_alchemlyb(
     estimator_cls: Any, datasets: List[pd.DataFrame], logger: logging.Logger
-) -> Tuple[float, float, Any, Optional[Any]]:
+) -> Tuple[float, Optional[float], Any, Optional[Any]]:
     """Fit an alchemlyb estimator and return ΔG/error in kcal/mol.
 
     Returns
     -------
-    Tuple[float, float, Any, Optional[Any]]
+    Tuple[float, Optional[float], Any, Optional[Any]]
         (delta_g_kcal, error_kcal, fitted_estimator, overlap_matrix)
     """
-    combined = pd.concat(datasets)
-    fitted = estimator_cls().fit(combined)
-
-    delta_g_kj = float(fitted.delta_f_.iloc[0, -1])
-    delta_g_kcal = delta_g_kj / 4.184
-
-    if hasattr(fitted, "d_delta_f_"):
-        error_kj = float(fitted.d_delta_f_.iloc[0, -1])
-        error_kcal = error_kj / 4.184
-    else:
-        error_kcal = 0.0
+    delta_g_kcal, error_kcal, fitted = fit_alchemlyb(estimator_cls, datasets)
+    if error_kcal is None:
         logger.warning("Error estimate not available for this estimator")
-
-    # Extract overlap matrix for MBAR estimator
-    overlap_matrix = None
-    if hasattr(fitted, "overlap_matrix"):
-        overlap_matrix = fitted.overlap_matrix
-
-    return delta_g_kcal, error_kcal, fitted, overlap_matrix
+    return delta_g_kcal, error_kcal, fitted, getattr(fitted, "overlap_matrix", None)
 
 
 def compute_free_energy_gmx_bar(
     leg_dir: Path, leg_name: str, temperature: float, logger: logging.Logger
-) -> Tuple[float, float]:
+) -> Tuple[float, Optional[float]]:
     """Run gmx bar and parse the reported ΔG/error in kcal/mol."""
     from .xvg_parser import find_xvg_file
 
+    temperature = validate_temperature(temperature)
     xvg_files = []
     for window_dir in sorted(leg_dir.glob("window_*")):
         try:
@@ -83,49 +100,21 @@ def compute_free_energy_gmx_bar(
 
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        stdout = result.stdout
-
-        delta_g_kt = None
-        error_kt = None
-        for line in stdout.split("\n"):
-            if line.strip().startswith("total"):
-                match = re.search(r"DG\s+([+-]?\d+\.?\d*)\s*\+/-\s*([+-]?\d+\.?\d*)", line)
-                if match:
-                    delta_g_kt = float(match.group(1))
-                    error_kt = float(match.group(2))
-                    logger.info(f"Found total result: {delta_g_kt:.2f} ± {error_kt:.2f} kT")
-                    break
-
-        if delta_g_kt is None:
-            for line in stdout.split("\n"):
-                if "Delta G" in line or "estimate" in line:
-                    match = re.search(r"([+-]?\d+\.?\d*)\s*\+/-\s*([+-]?\d+\.?\d*)", line)
-                    if match:
-                        delta_g_kt = float(match.group(1))
-                        error_kt = float(match.group(2))
-                        break
-
-        if delta_g_kt is None and output_file.exists():
-            with open(output_file) as handle:
-                for line in handle:
-                    if not line.startswith("#") and not line.startswith("@"):
-                        parts = line.split()
-                        if len(parts) >= 2:
-                            try:
-                                delta_g_kt = float(parts[0])
-                                error_kt = float(parts[1])
-                                break
-                            except ValueError:
-                                continue
-
-        if delta_g_kt is None:
-            raise ValueError("Could not parse gmx bar output")
-
-        k_t_to_kj = (8.314 / 1000) * temperature
-        delta_g_kcal = (delta_g_kt * k_t_to_kj) / 4.184
-        error_kcal = ((error_kt or 0.0) * k_t_to_kj) / 4.184
-
-        logger.info(f"gmx bar result: {delta_g_kcal:.2f} ± {error_kcal:.2f} kcal/mol")
+        # Only the final table reports the total. The detailed table and -o
+        # file contain individual transitions and can use different units.
+        recorded = re.search(r"Temperature:\s+(\S+)\s+K\b", result.stdout)
+        if recorded and not math.isclose(float(recorded[1]), temperature, rel_tol=5e-6):
+            raise AnalysisDataError(f"gmx bar temperature {recorded[1]} K differs from {temperature} K")
+        header = re.search(r"Final results in ([^:\s]+):", result.stdout)
+        if not header:
+            raise AnalysisDataError("Missing final energy unit in gmx bar output")
+        units = EnergyMetadata(header[1], temperature)
+        total = re.search(r"(?m)^\s*total\b.*?\bDG\s+(\S+)(?:\s+\+/-\s+(\S+))?\s*$", result.stdout[header.end() :])
+        if not total:
+            raise AnalysisDataError("Missing final total in gmx bar output")
+        delta_g_kcal = units.to_kcal(float(total[1]))
+        error_kcal = units.error_kcal(float(total[2]) if total[2] is not None else None)
+        logger.info(f"gmx bar result: {delta_g_kcal:.2f} ± {format_error(error_kcal)} kcal/mol")
         return delta_g_kcal, error_kcal
     except subprocess.CalledProcessError as exc:
         logger.error(f"gmx bar failed: {exc}")
@@ -133,17 +122,24 @@ def compute_free_energy_gmx_bar(
         raise RuntimeError(f"gmx bar command failed: {exc}")
 
 
+def _mean_error(errors: list[float | None]) -> float | None:
+    known = [value for error in errors if (value := valid_error(error)) is not None]
+    return math.hypot(*known) / len(errors) if len(known) == len(errors) else None
+
+
 def summarize_repeat_results(
-    bound_results: List[Tuple[float, float]],
-    unbound_results: List[Tuple[float, float]],
+    bound_results: List[Tuple[float, Optional[float]]],
+    unbound_results: List[Tuple[float, Optional[float]]],
 ) -> Dict[str, Any]:
     """Summarize per-repeat ΔG values and aggregate statistics."""
     repeat_results: List[Dict[str, float]] = []
-    repeat_statistics: Dict[str, float] = {}
+    repeat_statistics: Dict[str, Optional[float]] = {}
     n_repeats = 1
 
     if len(bound_results) != len(unbound_results):
         raise ValueError("Bound/unbound repeat counts do not match")
+    if not bound_results:
+        raise ValueError("No repeat results supplied")
 
     delta_g_bound_values = [result[0] for result in bound_results]
     error_bound_values = [result[1] for result in bound_results]
@@ -151,9 +147,10 @@ def summarize_repeat_results(
     error_unbound_values = [result[1] for result in unbound_results]
 
     delta_g_bound = float(pd.Series(delta_g_bound_values).mean())
-    error_bound = float((pd.Series(error_bound_values).pow(2).sum() ** 0.5) / len(error_bound_values))
+    error_bound = _mean_error(error_bound_values)
     delta_g_unbound = float(pd.Series(delta_g_unbound_values).mean())
-    error_unbound = float((pd.Series(error_unbound_values).pow(2).sum() ** 0.5) / len(error_unbound_values))
+    error_unbound = _mean_error(error_unbound_values)
+    delta_g_error = None if error_bound is None or error_unbound is None else math.hypot(error_bound, error_unbound)
 
     if len(bound_results) > 1:
         n_repeats = len(bound_results)
@@ -181,6 +178,7 @@ def summarize_repeat_results(
         }
 
     return {
+        "delta_g_error": delta_g_error,
         "delta_g_bound": delta_g_bound,
         "error_bound": error_bound,
         "delta_g_unbound": delta_g_unbound,
@@ -193,11 +191,9 @@ def summarize_repeat_results(
     }
 
 
-def _compute_stderr(values: pd.Series) -> float:
-    """Compute standard error for a series, returning 0.0 for singleton input."""
-    if len(values) <= 1:
-        return 0.0
-    return float(values.std(ddof=1) / len(values) ** 0.5)
+def _compute_stderr(values: pd.Series) -> float | None:
+    """A single repeat cannot estimate between-repeat variation."""
+    return valid_error(values.sem(skipna=False)) if len(values) > 1 else None
 
 
 class FEstimator:

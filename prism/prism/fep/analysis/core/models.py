@@ -11,6 +11,9 @@ These models are shared across analyzers and reports.
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from .diagnostics import Bootstrap, TimeConvergence, build_convergence_summary
+from .units import valid_error
+
 
 @dataclass
 class FEResults:
@@ -21,8 +24,8 @@ class FEResults:
     ----------
     delta_g : float
         Free energy difference (kcal/mol)
-    delta_g_error : float
-        Standard error of delta_g (kcal/mol)
+    delta_g_error : float or None
+        Standard error of delta_g (kcal/mol), or None if unavailable
     delta_g_bound : float
         Free energy difference for bound leg (kcal/mol)
     delta_g_unbound : float
@@ -47,7 +50,7 @@ class FEResults:
     """
 
     delta_g: float = 0.0
-    delta_g_error: float = 0.0
+    delta_g_error: Optional[float] = None
     delta_g_bound: float = 0.0
     delta_g_unbound: float = 0.0
     delta_g_components: Dict[str, float] = field(default_factory=dict)
@@ -56,8 +59,11 @@ class FEResults:
     repeat_results: List[Dict[str, float]] = field(default_factory=list)
     n_repeats: int = 1
     lambda_profiles: Optional[Dict[str, Any]] = None
-    time_convergence: Optional[Dict[str, Any]] = None
-    bootstrap: Optional[Dict[str, Any]] = None
+    time_convergence: Optional[TimeConvergence] = None
+    bootstrap: Optional[Bootstrap] = None
+
+    def __post_init__(self) -> None:
+        self.delta_g_error = valid_error(self.delta_g_error)
 
     def to_dict(self) -> Dict:
         """Convert results to dictionary"""
@@ -136,9 +142,9 @@ class MultiEstimatorResults:
         MultiEstimatorResults
             Reconstructed results object
         """
-        from prism.fep.analysis.core.models import FEResults
-
         methods = {name: FEResults(**results_dict) for name, results_dict in data["methods"].items()}
+        for result in methods.values():
+            result.convergence = build_convergence_summary(result.time_convergence, result.bootstrap)
 
         return cls(
             methods=methods,

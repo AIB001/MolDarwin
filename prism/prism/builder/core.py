@@ -204,8 +204,8 @@ class PRISMBuilder(
         charge_reception="surround",
         charge_strategy="none",
         lambda_windows=11,
-        lambda_strategy="decoupled",
-        lambda_distribution="nonlinear",
+        lambda_strategy=None,
+        lambda_distribution=None,
         ptm_config=None,
         membrane_config=None,
     ):
@@ -393,8 +393,8 @@ class PRISMBuilder(
         self.charge_reception = charge_reception
         self.charge_strategy = charge_strategy
         self.lambda_windows = lambda_windows
-        self.lambda_strategy = lambda_strategy
-        self.lambda_distribution = lambda_distribution
+        self.lambda_strategy = "decoupled" if lambda_strategy is None else lambda_strategy
+        self.lambda_distribution = "nonlinear" if lambda_distribution is None else lambda_distribution
 
         yaml_membrane_forcefield = None
         yaml_membrane_water = None
@@ -484,31 +484,22 @@ class PRISMBuilder(
         # Extract configuration values
         self.overwrite = self.config["general"]["overwrite"]
 
-        # Load FEP-specific configuration file if provided
-        if self.fep_config and os.path.exists(self.fep_config):
-            import yaml
+        if self.fep_mode or self.fep_config or "fep" in self.config:
+            from ..fep.gromacs.mdp_templates import merge_fep_config
 
-            print(f"Loading FEP configuration from: {self.fep_config}")
-            with open(self.fep_config, "r") as f:
-                fep_config_data = yaml.safe_load(f)
+            fep_config_data = None
+            if self.fep_config:
+                import yaml
 
-            # Merge FEP config into main config (under 'fep' key)
-            if "fep" not in self.config:
-                self.config["fep"] = {}
-            self.config["fep"].update(fep_config_data)
+                print(f"Loading FEP configuration from: {self.fep_config}")
+                with open(self.fep_config, encoding="utf-8") as f:
+                    fep_config_data = yaml.safe_load(f)
+                if not isinstance(fep_config_data, dict):
+                    raise ValueError("The FEP configuration file must contain a YAML mapping.")
 
-            # Also merge selected FEP config sections to top level for script/MDP generation.
-            for section in ["simulation", "electrostatics", "vdw", "output", "execution"]:
-                if section in fep_config_data:
-                    if section not in self.config:
-                        self.config[section] = {}
-                    self.config[section].update(fep_config_data[section])
-                    if section == "simulation":
-                        prod_time = self.config["simulation"].get("production_time_ns", "NOT SET")
-                        print(f"  ✓ Loaded simulation config: production_time_ns={prod_time} ns")
-
-            mapping_cfg = fep_config_data.get("mapping", {})
-            lambda_cfg = fep_config_data.get("lambda", {})
+            self.config.update(merge_fep_config(self.config, fep_config_data))
+            mapping_cfg = self.config["mapping"]
+            lambda_cfg = self.config["lambda"]
             if "dist_cutoff" in mapping_cfg:
                 self.distance_cutoff = mapping_cfg["dist_cutoff"]
             if "charge_cutoff" in mapping_cfg:
@@ -517,32 +508,17 @@ class PRISMBuilder(
                 self.charge_reception = mapping_cfg["charge_reception"]
             if "charge_common" in mapping_cfg:
                 self.charge_strategy = mapping_cfg["charge_common"]
-            if "windows" in lambda_cfg:
-                self.lambda_windows = lambda_cfg["windows"]
-            if "strategy" in lambda_cfg:
+            if lambda_strategy is None and "strategy" in lambda_cfg:
                 self.lambda_strategy = lambda_cfg["strategy"]
-            if "distribution" in lambda_cfg:
+            if lambda_distribution is None and "distribution" in lambda_cfg:
                 self.lambda_distribution = lambda_cfg["distribution"]
-
-            # Also merge execution config at top level if present
-            if "execution" in fep_config_data:
-                if "execution" not in self.config:
-                    self.config["execution"] = {}
-                self.config["execution"].update(fep_config_data["execution"])
-                print(f"  ✓ Loaded execution config: mode={self.config['execution'].get('mode', 'standard')}")
-                print(f"  ✓ GPU configuration: num_gpus={self.config['execution'].get('num_gpus', 1)}")
-                print(f"  ✓ Parallel windows: {self.config['execution'].get('parallel_windows', 1)}")
-
-        # Extract FEP configuration from config file (if available)
-        fep_cfg = self.config.get("fep", {})
-        if fep_cfg:
-            # Override lambda parameters from config file if specified
-            if "strategy" in fep_cfg and lambda_strategy == "decoupled":
-                self.lambda_strategy = fep_cfg["strategy"]
-            if "distribution" in fep_cfg and lambda_distribution == "nonlinear":
-                self.lambda_distribution = fep_cfg["distribution"]
-            if "lambda_windows" in fep_cfg and lambda_windows == 11:
-                self.lambda_windows = fep_cfg["lambda_windows"]
+            # The CLI supplies 11 even when the flag is absent. Let the schedule
+            # infer an omitted count from custom arrays or explicit stage sizes.
+            if lambda_windows == 11:
+                infer_count = self.lambda_strategy == "custom" or (
+                    self.lambda_strategy == "decoupled" and {"coul_windows", "vdw_windows"} <= lambda_cfg.keys()
+                )
+                self.lambda_windows = lambda_cfg.get("windows", None if infer_count else 11)
         self.forcefield_idx = self.config["forcefield"]["index"]
         self.water_model_idx = self.config["water_model"]["index"]
 

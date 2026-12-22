@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
-from md_harness.ledger.models import MeasurementRecord
+from md_harness.ledger.models import MeasurementRecord, RetirementRecord, derive_retirement_id
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
 from md_harness.mmpbsa import score_input
 from md_harness.physics_feedback import (
@@ -30,9 +31,17 @@ from md_harness.verifier.critic import resolve_disagreement
 
 from .cat_to_prism import (
     DEFAULT_MIN_Z_SPREAD,
+    POSE_SCOPE_FIELDS,
+    PoseKey,
+    PoseScope,
     attach_artifact_idempotent,
+    measurement_scope,
     parse_molblock,
+    pose_fields,
+    pose_retirement_keys,
+    pose_scope,
     register_candidate_idempotent,
+    registered_poses,
     sha256_bytes,
     sha256_file,
     split_sdf_records,
@@ -100,10 +109,7 @@ _NON_ENDPOINT_META_KEYS = frozenset(
         "source",
         "recorded_utc",
         "premise_scope",
-        "protonation_state_id",
-        "pose_cluster",
-        "receptor_id",
-        "structure_id",
+        *POSE_SCOPE_FIELDS,
     }
 )
 
@@ -684,9 +690,7 @@ def extract_prism_measurements(summary_path: str | Path) -> dict[str, Any]:
             for sk, sv in data["premise_scope"].items():
                 if sv is not None:
                     top_scope[str(sk)] = sv
-        for sk in ("protonation_state_id", "pose_cluster", "receptor_id", "structure_id"):
-            if data.get(sk) is not None and str(data[sk]).strip():
-                top_scope[sk] = str(data[sk]).strip()
+        top_scope.update(pose_fields(data))
 
     recorded_utc = utc_iso()
     source_tag = f"prism:{file_hash[:12]}"
@@ -727,9 +731,7 @@ def extract_prism_measurements(summary_path: str | Path) -> dict[str, Any]:
             for sk, sv in row["premise_scope"].items():
                 if sv is not None:
                     row_scope[str(sk)] = sv
-        for sk in ("protonation_state_id", "pose_cluster", "receptor_id", "structure_id"):
-            if row.get(sk) is not None and str(row[sk]).strip():
-                row_scope[sk] = str(row[sk]).strip()
+        row_scope.update(pose_fields(row))
 
         inherited = {**data, **top_meta} if isinstance(data, Mapping) else top_meta
         row_gates[idx] = _evaluate_convergence_gate(row, inherited)
@@ -948,7 +950,7 @@ def _detect_parent_falsifications(
     if hysteresis_bad:
         codes.append("HYSTERESIS_EXCEEDED")
         reasons.append(
-            f"FEP cycle hysteresis exceeds {FEP_HYSTERESIS_LIMIT_KCAL_MOL:g} kcal/mol"
+            f"FEP time-split drift exceeds {FEP_HYSTERESIS_LIMIT_KCAL_MOL:g} kcal/mol"
         )
     if phase_collapse:
         codes.append("PHASE_SPACE_COLLAPSE")
@@ -1112,70 +1114,107 @@ def screening_limits(
     }
 
 
+def _retire_pose_premise(
+    ledger: WorkspaceLedger, key: str, value: str, scope: PoseScope, ids: list[str], reason: str,
+) -> dict[str, Any]:
+    """Retire only the matched records under the enclosing ledger batch lock."""
+    # retire_premise(label, value) would invalidate every receptor forever. Use
+    # the ledger's record-ID retirement path and a scope-qualified replay key.
+    now = utc_iso()
+    cascaded = ledger._cascade_hypotheses_unlocked(
+        set(ids), cascade_status="gated", reason=reason, now_utc=now,
+    )
+    retirement = RetirementRecord(
+        retirement_id=derive_retirement_id(key, value, reason, now),
+        premise_key=key, premise_value=value, reason=reason, retired_utc=now,
+        retired_measurement_ids=ids,
+        cascaded_hypothesis_ids=[h.hypothesis_id for h in cascaded],
+    )
+    ledger._append_jsonl(ledger.retirements_path, retirement.to_dict())
+    payload = {**retirement.to_dict(), "premise_scope": dict(scope)}
+    ledger.append_event("premise_retired", payload)
+    return {**payload, "retired_count": len(ids), "cascaded_count": len(cascaded)}
+
+
 def _synthesize_dmta_feedback_and_commit(
     *,
-    ledger_dir: str | Path | None,
+    ledger: WorkspaceLedger | None,
     auto_retire_falsified: bool,
     gen_report: Mapping[str, Any] | None,
     summary_provenance: Sequence[Mapping[str, Any]],
-    all_measurements: Sequence[Mapping[str, Any]],
+    all_measurements: Sequence[dict[str, Any]],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    by_parent: dict[str, list[Mapping[str, Any]]] = {}
+    # The ledger's active view collapses different scopes of the same endpoint.
+    # Filter materialized history before indexing or deriving any priors.
+    history = ledger.list_measurements(view="all") if ledger else []
+    poses = registered_poses(ledger, history) if ledger else {}
+    retirements = ledger.list_retirements() if ledger else []
+    scopes_by_parent: dict[str, list[PoseScope]] = {}
+    for (pid, scope), hyp in poses.items():
+        if hyp.status == "active":
+            scopes_by_parent.setdefault(pid, []).append(scope)
+    priors_by_pose: dict[PoseKey, list[MeasurementRecord]] = {}
+    ids_by_scope: dict[PoseScope, list[str]] = {}
+    for prior in history:
+        if prior.is_retired or prior.metadata.get("diagnostic_only"):
+            continue
+        scope = measurement_scope(prior)
+        ids_by_scope.setdefault(scope, []).append(prior.record_id)
+        if prior.evidence_class in {"literature", "predicted_model"}:
+            priors_by_pose.setdefault((prior.parent_id, scope), []).append(prior)
+
+    by_pose: dict[PoseKey, list[dict[str, Any]]] = {}
     for m in all_measurements:
-        by_parent.setdefault(str(m["parent_id"]), []).append(m)
+        pid = str(m["parent_id"])
+        explicit = pose_fields(m.get("premise_scope") or {})
+        # Inherit a single whole registration, never a patchwork of prior fields.
+        matches = [s for s in scopes_by_parent.get(pid, ()) if explicit.items() <= dict(s).items()]
+        scope = matches[0] if len(matches) == 1 else pose_scope(explicit)
+        m["premise_scope"] = {**m.get("premise_scope", {}), **dict(scope)}
+        keys = {**m["premise_scope"], **pose_retirement_keys(scope)}
+        rejected = None
+        if len(matches) > 1:
+            rejected = "AMBIGUOUS_PREMISE_SCOPE"
+        elif any(r.premise_key in keys and keys[r.premise_key] == r.premise_value for r in retirements):
+            rejected = "RETIRED_PREMISE"
+        if rejected:
+            m["evidence_class"] = EVIDENCE_CLASS_PREDICTED
+            m["metadata"].update(diagnostic_only=True, scope_rejection=rejected)
+            m["metadata"].pop("mmpbsa_score_input", None)
+        by_pose.setdefault((pid, scope), []).append(m)
 
     # Keep raw observations available for review. Recompute the decision using
     # only eligible rows, including when a parent has both good and failed runs.
     raw_falsifications: dict[str, dict[str, list[str]]] = {}
-    actionable: dict[str, tuple[list[str], list[str]]] = {}
-    decisions = []
-    for pid in sorted(by_parent):
-        codes, reasons = _detect_parent_falsifications(by_parent[pid])
+    actionable: dict[PoseKey, tuple[list[str], list[str]]] = {}
+    decisions_by_pose = {}
+    for key, rows in sorted(by_pose.items()):
+        pid, scope = key
+        codes, reasons = _detect_parent_falsifications(rows)
         if codes:
-            raw_falsifications[pid] = {"codes": codes, "reasons": reasons}
-        eligible = [m for m in by_parent[pid] if m["evidence_class"] == EVIDENCE_CLASS_MEASURED]
+            raw = raw_falsifications.setdefault(pid, {"codes": [], "reasons": []})
+            raw["codes"].extend(codes)
+            raw["reasons"].extend(reasons)
+        eligible = [m for m in rows if m["evidence_class"] == EVIDENCE_CLASS_MEASURED]
         codes, reasons = _detect_parent_falsifications(eligible)
         observations = [
             evidence_item(
                 m["endpoint"], m["value"], m["source"], m["metadata"],
                 m["evidence_class"] == EVIDENCE_CLASS_MEASURED,
             )
-            for m in by_parent[pid]
+            for m in rows
         ]
-        decision = candidate_feedback(pid, observations, codes)
-        decisions.append(decision)
+        rejected = [m["metadata"]["scope_rejection"] for m in rows if m["metadata"].get("scope_rejection")]
+        decision = candidate_feedback(pid, observations, codes, rejected=() if eligible else rejected)
+        decision["premise_scope"] = dict(scope)
+        decisions_by_pose[key] = decision
         if decision["direction"] == "negative":
-            actionable[pid] = (codes, reasons)
-    has_measured = any(row["direction"] != "review" for row in decisions)
+            actionable[key] = (codes, reasons)
 
-    ledger: WorkspaceLedger | None = None
     attached_artifacts: list[Any] = []
     candidates_added = 0
-    prior_by_parent: dict[str, list[MeasurementRecord]] = {}
-    inherited_scope_by_parent: dict[str, dict[str, Any]] = {}
-    falsified_strains: list[float] = []
 
-    if ledger_dir is not None:
-        ledger = WorkspaceLedger(resolve_ledger_dir(ledger_dir=ledger_dir))
-        ledger.init()
-
-        for prior in ledger.list_measurements(view="all"):
-            if (prior.metadata or {}).get("diagnostic_only"):
-                continue
-            if prior.evidence_class in {"literature", "predicted_model"}:
-                prior_by_parent.setdefault(prior.parent_id, []).append(prior)
-            if not prior.is_retired and prior.premise_scope:
-                bucket = inherited_scope_by_parent.setdefault(prior.parent_id, {})
-                for sk in ("protonation_state_id", "pose_cluster", "receptor_id", "structure_id"):
-                    if sk in prior.premise_scope and sk not in bucket:
-                        bucket[sk] = prior.premise_scope[sk]
-            if (
-                prior.parent_id in actionable
-                and "strain" in prior.endpoint.lower()
-                and _to_float(prior.value) is not None
-            ):
-                falsified_strains.append(float(prior.value))
-
+    if ledger is not None:
         # 1) Attach every summary JSON and accepted hydrogenated molecules_h/ SDF FIRST!
         if isinstance(gen_report, Mapping):
             gen_manifest_path = gen_report.get("manifest_path")
@@ -1221,98 +1260,41 @@ def _synthesize_dmta_feedback_and_commit(
 
     committed_measured_ids: list[str] = []
     committed_diagnostic_ids: list[str] = []
-    prism_records_by_parent: dict[str, list[MeasurementRecord]] = {}
-    resolved_prot_by_parent: dict[str, str | None] = {}
-    resolved_cluster_by_parent: dict[str, str | None] = {}
+    prism_records_by_pose: dict[PoseKey, list[MeasurementRecord]] = {}
 
     for m in all_measurements:
         pid = str(m["parent_id"])
-        explicit_scope = dict(m.get("premise_scope") or {})
-        inherited_scope = inherited_scope_by_parent.get(pid, {})
-        prot_id = str(
-            explicit_scope.get("protonation_state_id")
-            or inherited_scope.get("protonation_state_id")
-            or ""
-        ).strip() or None
-        pose_cluster = str(
-            explicit_scope.get("pose_cluster")
-            or inherited_scope.get("pose_cluster")
-            or ""
-        ).strip() or None
-        receptor_id = str(
-            explicit_scope.get("receptor_id")
-            or inherited_scope.get("receptor_id")
-            or "default"
-        ).strip()
-        structure_id = str(
-            explicit_scope.get("structure_id")
-            or inherited_scope.get("structure_id")
-            or ""
-        ).strip() or None
-
-        if m["evidence_class"] == EVIDENCE_CLASS_MEASURED:
-            if prot_id and resolved_prot_by_parent.get(pid) is None:
-                resolved_prot_by_parent[pid] = prot_id
-            if pose_cluster and resolved_cluster_by_parent.get(pid) is None:
-                resolved_cluster_by_parent[pid] = pose_cluster
+        commit_scope = m["premise_scope"]
+        key = (pid, pose_scope(commit_scope))
 
         meta = dict(m.get("metadata") or {})
         if not meta.get("artifact_sha256") and meta.get("summary_sha256"):
             meta["artifact_sha256"] = meta["summary_sha256"]
 
-        is_falsified = pid in actionable and m["evidence_class"] == EVIDENCE_CLASS_MEASURED
-        commit_scope: dict[str, Any] = {"receptor_id": receptor_id}
-        if structure_id:
-            commit_scope["structure_id"] = structure_id
-        if is_falsified and auto_retire_falsified:
-            if prot_id:
-                meta["tested_protonation_state_id"] = prot_id
-            if pose_cluster:
-                meta["tested_pose_cluster"] = pose_cluster
-        else:
-            if prot_id:
-                commit_scope["protonation_state_id"] = prot_id
-            if pose_cluster:
-                commit_scope["pose_cluster"] = pose_cluster
+        measured = m["evidence_class"] == EVIDENCE_CLASS_MEASURED
+        if key in actionable and measured and auto_retire_falsified:
+            for label in ("protonation_state_id", "pose_cluster"):
+                if label in commit_scope:
+                    meta[f"tested_{label}"] = commit_scope[label]
 
         if ledger is not None:
-            if m["evidence_class"] == EVIDENCE_CLASS_MEASURED:
-                rec = ledger.record_measurement(
-                    parent_id=pid,
-                    endpoint=str(m["endpoint"]),
-                    value=m["value"],
-                    evidence_class=EVIDENCE_CLASS_MEASURED,
-                    source=str(m["source"]),
-                    metadata=meta,
-                    recorded_utc=str(m["recorded_utc"]),
-                    premise_scope=commit_scope,
-                    require_provenance=True,
-                )
-                committed_measured_ids.append(rec.record_id)
-            else:
+            if not measured:
                 meta["diagnostic_only"] = True
-                rec = ledger.record_measurement(
-                    parent_id=pid,
-                    endpoint=str(m["endpoint"]),
-                    value=m["value"],
-                    evidence_class=EVIDENCE_CLASS_PREDICTED,
-                    source=str(m["source"]),
-                    metadata=meta,
-                    recorded_utc=str(m["recorded_utc"]),
-                    premise_scope=commit_scope,
-                    require_provenance=False,
-                )
-                committed_diagnostic_ids.append(rec.record_id)
-            prism_records_by_parent.setdefault(pid, []).append(rec)
-        else:
-            derived = MeasurementRecord.from_dict(
-                {
-                    **dict(m),
-                    "metadata": meta,
-                    "premise_scope": commit_scope,
-                }
+            rec = ledger.record_measurement(
+                parent_id=pid,
+                endpoint=str(m["endpoint"]),
+                value=m["value"],
+                evidence_class=m["evidence_class"],
+                source=str(m["source"]),
+                metadata=meta,
+                recorded_utc=str(m["recorded_utc"]),
+                premise_scope=commit_scope,
+                require_provenance=measured,
             )
-            prism_records_by_parent.setdefault(pid, []).append(derived)
+            (committed_measured_ids if measured else committed_diagnostic_ids).append(rec.record_id)
+        else:
+            rec = MeasurementRecord.from_dict({**m, "metadata": meta})
+        prism_records_by_pose.setdefault(key, []).append(rec)
 
     falsification_events: list[dict[str, Any]] = []
     retired_premises: list[dict[str, Any]] = []
@@ -1321,16 +1303,16 @@ def _synthesize_dmta_feedback_and_commit(
     excluded_parent_ids: set[str] = set()
     retired_protonation_state_ids: set[str] = set()
     retired_pose_clusters: set[str] = set()
-    retired_premise_pairs_seen: set[tuple[str, str]] = set()
+    pending_retirements: dict[PoseScope, str] = {}
 
-    for pid in sorted(actionable):
-        codes, reasons = actionable[pid]
+    for key, (codes, reasons) in actionable.items():
+        pid, scope = key
         ev_ids = [
-            r.record_id for r in prism_records_by_parent.get(pid, [])
+            r.record_id for r in prism_records_by_pose[key]
             if r.evidence_class == EVIDENCE_CLASS_MEASURED
         ]
-        prot_id = resolved_prot_by_parent.get(pid)
-        pose_cluster = resolved_cluster_by_parent.get(pid)
+        prot_id = dict(scope).get("protonation_state_id")
+        pose_cluster = dict(scope).get("pose_cluster")
         excluded_parent_ids.add(pid)
         if _is_explicit_premise_id(prot_id):
             retired_protonation_state_ids.add(str(prot_id))
@@ -1340,6 +1322,7 @@ def _synthesize_dmta_feedback_and_commit(
         falsification_events.append(
             {
                 "parent_id": pid,
+                "premise_scope": dict(scope),
                 "codes": codes,
                 "reasons": reasons,
                 "evidence_record_ids": ev_ids,
@@ -1350,59 +1333,47 @@ def _synthesize_dmta_feedback_and_commit(
 
         if ledger is not None and auto_retire_falsified:
             reason_summary = f"PRISM physics falsification ({', '.join(codes)}): {'; '.join(reasons)}"
-            hyp_id = f"hyp_pose_{pid}"
-            existing_hyp = ledger.get_hypothesis(hyp_id)
-            if existing_hyp is not None and existing_hyp.status != "falsified":
+            existing_hyp = poses.get(key)
+            if existing_hyp is not None and existing_hyp.status == "active":
                 f_res = ledger.falsify_hypothesis(
-                    hyp_id,
+                    existing_hyp.hypothesis_id,
                     falsifying_evidence_ids=ev_ids,
                     reason=reason_summary,
                 )
                 falsified_hypotheses.append(f_res)
                 cascaded_hypothesis_ids.update(f_res["cascaded_hypothesis_ids"])
 
-            if _is_explicit_premise_id(pose_cluster):
-                p_val = str(pose_cluster)
-                if ("pose_cluster", p_val) not in retired_premise_pairs_seen:
-                    retired_premise_pairs_seen.add(("pose_cluster", p_val))
-                    r_res = ledger.retire_premise(
-                        "pose_cluster",
-                        p_val,
-                        reason=f"{pid}: {reason_summary}",
-                    )
-                    retired_premises.append(r_res)
-                    cascaded_hypothesis_ids.update(r_res["cascaded_hypothesis_ids"])
+            pending_retirements.setdefault(scope, f"{pid}: {reason_summary}")
 
-            if _is_explicit_premise_id(prot_id):
-                prot_val = str(prot_id)
-                if ("protonation_state_id", prot_val) not in retired_premise_pairs_seen:
-                    retired_premise_pairs_seen.add(("protonation_state_id", prot_val))
-                    r_res = ledger.retire_premise(
-                        "protonation_state_id",
-                        prot_val,
-                        reason=f"{pid}: {reason_summary}",
-                    )
-                    retired_premises.append(r_res)
-                    cascaded_hypothesis_ids.update(r_res["cascaded_hypothesis_ids"])
+    # Direct falsifications precede sibling cascades. Only retire the pre-run
+    # snapshot, not the observations that disproved it.
+    if ledger is not None:
+        for scope, reason in pending_retirements.items():
+            for label, value in pose_retirement_keys(scope).items():
+                if not _is_explicit_premise_id(value):
+                    continue
+                r_res = _retire_pose_premise(ledger, label, value, scope, ids_by_scope.pop(scope, []), reason)
+                retired_premises.append(r_res)
+                cascaded_hypothesis_ids.update(r_res["cascaded_hypothesis_ids"])
 
     disagreement_resolutions: list[dict[str, Any]] = []
     if ledger is not None:
-        for decision in decisions:
+        for key, decision in decisions_by_pose.items():
             if decision["direction"] == "review":
                 continue
             pid = decision["parent_id"]
-            priors = prior_by_parent.get(pid, [])
+            priors = priors_by_pose.get(key, [])
             if not priors:
                 continue
             measured_prism = [
                 r
-                for r in prism_records_by_parent[pid]
+                for r in prism_records_by_pose[key]
                 if r.evidence_class == EVIDENCE_CLASS_MEASURED
             ]
             if not measured_prism:
                 continue
 
-            is_falsified = pid in actionable
+            is_falsified = key in actionable
             prism_classified: list[tuple[MeasurementRecord, str, float]] = []
             for m_rec in measured_prism:
                 cls_res = _classify_binding_favorability(
@@ -1473,18 +1444,41 @@ def _synthesize_dmta_feedback_and_commit(
                     }
                 )
             resolution = resolve_disagreement(signals)
-            disagreement_resolutions.append({"parent_id": pid, **resolution})
+            disagreement_resolutions.append({"parent_id": pid, "premise_scope": dict(key[1]), **resolution})
 
     all_codes = {code for codes, _ in actionable.values() for code in codes}
-    validated_survivor_ids = [r["parent_id"] for r in decisions if r["direction"] == "positive"]
+    falsified_strains = [
+        value for key in actionable for prior in priors_by_pose.get(key, ())
+        if "strain" in prior.endpoint.lower() and (value := _to_float(prior.value)) is not None
+    ]
+    decisions = list(decisions_by_pose.values())
+    # A flat campaign gate cannot encode different receptors or two poses of
+    # one parent. Keep the scoped decisions but withhold cross-scope vetoes.
+    decided = [key for key, row in decisions_by_pose.items() if row["direction"] != "review"]
+    contexts = {
+        tuple((k, v) for k, v in scope if k.startswith(("target", "structure", "receptor", "protocol")))
+        for _, scope in decided
+    }
+    mixed = len(contexts) > 1 or len({pid for pid, _ in decided}) < len(decided)
+    has_measured = bool(decided) and not mixed
+    if mixed:
+        excluded_parent_ids.clear()
+        retired_protonation_state_ids.clear()
+        retired_pose_clusters.clear()
+    fields = feedback_fields(decisions)
+    if mixed:
+        fields["positive_parent_ids"] = []
+        fields["review_parent_ids"] = sorted({r["parent_id"] for r in decisions})
+    validated_survivor_ids = fields["positive_parent_ids"]
 
     validated_fep_winners = [
-        r["parent_id"] for r in decisions if r["direction"] == "positive" and "FAVORABLE_FEP_DDG" in r["codes"]
+        r["parent_id"] for r in decisions
+        if not mixed and r["direction"] == "positive" and "FAVORABLE_FEP_DDG" in r["codes"]
     ]
     conserved_contact_residues: set[str] = set()
     water_bridge_residues: set[str] = set()
-    for pid, recs in prism_records_by_parent.items():
-        if pid not in validated_survivor_ids:
+    for pose, recs in prism_records_by_pose.items():
+        if mixed or decisions_by_pose[pose]["direction"] != "positive":
             continue
         for r in recs:
             if r.evidence_class != EVIDENCE_CLASS_MEASURED:
@@ -1501,7 +1495,7 @@ def _synthesize_dmta_feedback_and_commit(
 
     dmta_feedback: dict[str, Any] = {
         "schema": DMTA_FEEDBACK_SCHEMA,
-        **feedback_fields(decisions),
+        **fields,
         "auto_retire_falsified": auto_retire_falsified,
         "raw_falsifications": raw_falsifications,
         "falsified_count": len(falsification_events),
@@ -1517,7 +1511,7 @@ def _synthesize_dmta_feedback_and_commit(
             "excluded_parent_ids": sorted(excluded_parent_ids),
             "retired_protonation_state_ids": sorted(retired_protonation_state_ids),
             "retired_pose_clusters": sorted(retired_pose_clusters),
-            **screening_limits(all_codes, falsified_strains, has_measured),
+            **screening_limits(set() if mixed else all_codes, falsified_strains, has_measured),
             "conserved_contact_residues": sorted(conserved_contact_residues),
             "water_bridge_residues": sorted(water_bridge_residues),
             "require_explicit_3d_h": has_measured or bool(gen_report and gen_report.get("ok")),
@@ -1638,13 +1632,15 @@ def build_prism_to_cat_handoff(
     dmta_feedback: dict[str, Any] | None = None
     ledger_commit: dict[str, Any] | None = None
     if not errors and gen_ok and summary_ok and (all_measurements or (gen_report is not None and gen_report.get("ok"))):
-        dmta_feedback, ledger_commit = _synthesize_dmta_feedback_and_commit(
-            ledger_dir=ledger_dir,
-            auto_retire_falsified=auto_retire_falsified,
-            gen_report=gen_report,
-            summary_provenance=summary_provenance,
-            all_measurements=all_measurements,
-        )
+        ledger = WorkspaceLedger(resolve_ledger_dir(ledger_dir=ledger_dir)) if ledger_dir is not None else None
+        with ledger.batch_write() if ledger else nullcontext():
+            dmta_feedback, ledger_commit = _synthesize_dmta_feedback_and_commit(
+                ledger=ledger,
+                auto_retire_falsified=auto_retire_falsified,
+                gen_report=gen_report,
+                summary_provenance=summary_provenance,
+                all_measurements=all_measurements,
+            )
 
     ok = len(errors) == 0 and gen_ok and summary_ok
     return {

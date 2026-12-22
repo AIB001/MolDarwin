@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -332,6 +333,17 @@ def _build_antigravity_hooks_manifest(
     return {"moldarwin-guard": guard_spec}
 
 
+def _production_skill(pack: DomainPackSpec) -> SkillSpec:
+    from md_harness.evo.playbook import verified_pack_skill
+
+    manifest = pack.pack_path.read_bytes()
+    text = verified_pack_skill(pack.pack_path.parent, json.loads(manifest))
+    if sha256_bytes(manifest) != pack.pack_sha256 or sha256_bytes(text.encode()) != pack.skill.sha256:
+        raise ValueError("Domain pack changed during admission verification")
+    # Install exactly the verified bytes, never the adjacent draft, archive or evaluator logs.
+    return replace(pack.skill, generated_text=text)
+
+
 def _copy_skill_tree(skill: SkillSpec, dest_root: Path) -> list[Path]:
     """Copy a skill folder (SKILL.md + any sibling references/scripts) to dest_root/<skill.name>/."""
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", skill.name):
@@ -456,7 +468,7 @@ def install_profile(
             for rel in profile.skills
             if not rel.startswith("methods/")
         ]
-        skills.append(pack.skill)
+        skills.append(_production_skill(pack))
     else:
         skills = [load_skill(rel, repo_root=root) for rel in profile.skills]
 
@@ -917,7 +929,7 @@ def export_antigravity_plugin(
             for rel in profile.skills
             if not rel.startswith("methods/")
         ]
-        skills.append(pack.skill)
+        skills.append(_production_skill(pack))
     else:
         skills = [load_skill(rel, repo_root=root) for rel in profile.skills]
 

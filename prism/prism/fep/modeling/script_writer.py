@@ -141,7 +141,7 @@ def _get_execution_settings(config: Optional[dict]) -> dict:
         "parallel_windows": parallel_windows,
         "omp_threads": omp_threads,
         "total_cpus": total_cpus,  # For logging/validation
-        "replicas": int(config.get("replicas", fep_config.get("replicas", 3))),
+        "replicas": max(1, int(config.get("replicas", fep_config.get("replicas", 1)))),
         "is_charmm": is_charmm,  # Pass for logging
         "min_gromacs_version": min_gromacs_version,
         "min_gromacs_reason": min_gromacs_reason,
@@ -161,6 +161,54 @@ def _infer_min_gromacs_version(config: Optional[dict]) -> tuple[Optional[str], O
     if protein_ff.strip() == "amber19sb":
         return "2026.0", "amber19sb CMAP wildcard support requires GROMACS 2026.0+"
     return None, None
+
+
+# The standalone scripts cannot authenticate an earlier run's inputs, settings
+# or output digests. Preserve that attempt for inspection, never as a checkpoint.
+_STAGE_GUARDS = r'''
+archive_previous() {
+    local leg="$1" archive="" item
+    shift
+    for item in "$@"; do
+        if [[ -e "$item" || -L "$item" ]]; then
+            if [[ -z "$archive" ]]; then
+                mkdir -p "$leg/.prism-history"
+                archive=$(mktemp -d "$leg/.prism-history/attempt.XXXXXXXX")
+            fi
+            mv -- "$item" "$archive/"
+        fi
+    done
+}
+
+check_minimization() {
+    local stem="$1" strict="$2" ceiling="$3"
+    if [[ ! -s "$stem.gro" || ! -s "$stem.log" ]]; then
+        echo "Error: incomplete minimization: $stem" >&2
+        return 1
+    fi
+    python - "$stem.log" "$strict" "$ceiling" <<'PY'
+import math
+import re
+import sys
+
+log, strict, ceiling = sys.argv[1:]
+strict, ceiling = float(strict), float(ceiling)
+last = None
+with open(log, errors="replace") as stream:
+    for line in stream:
+        match = re.search(r"Maximum force\s*=\s*(\S*)", line)
+        if match:
+            last = match[1]
+if not last:
+    sys.exit(f"Error: missing final maximum force in {log}")
+force = float(last)
+if not all(map(math.isfinite, (force, strict, ceiling))) or not (0 <= force <= ceiling and strict > 0 and ceiling > 0):
+    sys.exit(f"Error: {log} did not converge (Fmax={force}, ceiling={ceiling})")
+if force > strict:
+    print(f"Warning: soft-core minimization Fmax={force} exceeds {strict} but is within {ceiling}")
+PY
+}
+'''
 
 
 def _write_leg_execution_scripts(
@@ -200,6 +248,35 @@ def _write_leg_execution_scripts(
     get_positive_int "${{OMP_THREADS}}" "PRISM_OMP_THREADS/OMP_NUM_THREADS"
 
     export OMP_NUM_THREADS="${{OMP_THREADS}}"
+
+{textwrap.indent(_STAGE_GUARDS, '    ')}
+    shopt -s nullglob
+    production_mdps=("${{MDP_DIR}}"/prod_*.mdp)
+    if [ "${{#production_mdps[@]}}" -eq 0 ]; then
+        echo "Error: no prod_*.mdp files found in $MDP_DIR" >&2
+        exit 1
+    fi
+    archive_previous "$LEG_DIR" "$LEG_DIR"/window_*
+
+    prepare_window() {{
+        local lambda_idx="$1" lambda_mdp="$2" window_dir="$3"
+        shift 3
+        mkdir "${{window_dir}}"
+        gmx grompp -f "${{MDP_DIR}}/em_short_${{lambda_idx}}.mdp" -c "${{BUILD_DIR}}/npt.gro" -r "${{BUILD_DIR}}/npt.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/em_short.tpr" -po "${{window_dir}}/em_short.out.mdp" -maxwarn 20
+        gmx mdrun -deffnm "${{window_dir}}/em_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" "$@"
+        check_minimization "${{window_dir}}/em_short" "${{PRISM_EM_SHORT_MAX_FORCE:-1000}}" "${{PRISM_EM_SHORT_SOFTCORE_MAX_FORCE:-10000}}"
+        gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -po "${{window_dir}}/npt_short.out.mdp" -maxwarn 20
+        gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES:-5}}" ${{MDRUN_NSTEPS_ARG}}
+        test -s "${{window_dir}}/npt_short.gro"
+        gmx grompp -f "${{lambda_mdp}}" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -po "${{window_dir}}/prod.out.mdp" -maxwarn 20
+    }}
+
+    check_production() {{
+        if [[ ! -s "$1/prod.gro" || ! -s "$1/dhdl.xvg" ]]; then
+            echo "Error: missing production outputs in $1" >&2
+            return 1
+        fi
+    }}
     """
 
     standard_content = textwrap.dedent(f"""\
@@ -251,57 +328,6 @@ def _write_leg_execution_scripts(
     fi
     TOTAL_CONCURRENT=$((NUM_GPUS * PARALLEL_WINDOWS))
     
-    check_em_short() {{
-        local window_dir="$1"
-        local lambda_name="$2"
-        local em_log="${{window_dir}}/em_short.log"
-    
-        if [ ! -f "${{em_log}}" ]; then
-            echo "Error: ${{lambda_name}} missing em_short.log"
-            return 1
-        fi
-    
-        local max_force
-        max_force=$(python - "${{em_log}}" <<'PY'
-    import re
-    import sys
-    from pathlib import Path
-    
-    text = Path(sys.argv[1]).read_text(errors="ignore")
-    match = re.search(r"Maximum force\\s*=\\s*([0-9.eE+-]+)", text)
-    print(match.group(1) if match else "")
-    PY
-    )
-    
-        if [ -z "${{max_force}}" ]; then
-            echo "Error: ${{lambda_name}} em_short maximum force not found"
-            return 1
-        fi
-    
-        python - "${{max_force}}" <<'PY'
-    import math
-    import os
-    import sys
-
-    fmax = float(sys.argv[1])
-    strict_tol = float(os.environ.get("PRISM_EM_SHORT_MAX_FORCE", "1000.0"))
-    softcore_tol = float(os.environ.get("PRISM_EM_SHORT_SOFTCORE_MAX_FORCE", "10000.0"))
-    if not math.isfinite(fmax) or fmax > softcore_tol:
-        sys.exit(2)
-    if fmax > strict_tol:
-        print(
-            f"Warning: soft-core lambda em_short reached machine precision at Fmax={{fmax:.1f}} "
-            f"(> strict {{strict_tol:.1f}}, within soft-core ceiling {{softcore_tol:.1f}}); proceeding to npt_short."
-        )
-    sys.exit(0)
-    PY
-        if [ $? -ne 0 ]; then
-            echo "Error: ${{lambda_name}} em_short did not converge (Fmax=${{max_force}})"
-            return 1
-        fi
-    }}
-    
-    
     echo "Production mode: standard"
     echo "Concurrent windows per GPU: ${{PARALLEL_WINDOWS}}"
     echo "Configured GPUs: ${{NUM_GPUS}} (total concurrent windows: ${{TOTAL_CONCURRENT}})"
@@ -309,24 +335,11 @@ def _write_leg_execution_scripts(
     
     JOB_COUNT=0
     PIDS=()
-    for lambda_mdp in "${{MDP_DIR}}"/prod_*.mdp; do
+    failure=0
+    for lambda_mdp in "${{production_mdps[@]}}"; do
         lambda_name=$(basename "${{lambda_mdp}}" .mdp)
         lambda_idx="${{lambda_name#prod_}}"
         window_dir="${{LEG_DIR}}/window_${{lambda_idx}}"
-        mkdir -p "${{window_dir}}"
-    
-        if [ -f "${{window_dir}}/prod.gro" ]; then
-            echo "  ${{lambda_name}}: already completed"
-            continue
-        fi
-    
-        if [ "${{TOTAL_CONCURRENT}}" -gt 1 ]; then
-            running_jobs=$(find "${{LEG_DIR}}" -maxdepth 1 -name ".run_*" -type f 2>/dev/null | wc -l)
-            while [ "${{running_jobs}}" -ge "${{TOTAL_CONCURRENT}}" ]; do
-                sleep 1
-                running_jobs=$(find "${{LEG_DIR}}" -maxdepth 1 -name ".run_*" -type f 2>/dev/null | wc -l)
-            done
-        fi
     
         if [ "${{#GPU_POOL[@]}}" -gt 0 ]; then
             gpu_idx=$((JOB_COUNT % ${{#GPU_POOL[@]}}))
@@ -355,74 +368,22 @@ def _write_leg_execution_scripts(
                 em_gpu_args="-nb gpu -pme cpu -pin off"
             fi
 
-            echo "$$" > "${{LEG_DIR}}/.run_${{lambda_idx}}"
-            trap 'rm -f "${{LEG_DIR}}/.run_${{lambda_idx}}"' EXIT
-    
-            if [ -f "${{window_dir}}/npt_short.gro" ]; then
-                echo "  ${{lambda_name}}: NPT short already completed"
-            elif [ -f "${{window_dir}}/em_short.gro" ]; then
-                echo "  ${{lambda_name}}: lambda-specific EM already completed"
-                if [ -f "${{window_dir}}/npt_short.tpr" ] && [ -f "${{window_dir}}/npt_short.cpt" ]; then
-                    echo "  ${{lambda_name}}: resuming NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                    gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" -cpi "${{window_dir}}/npt_short.cpt" ${{MDRUN_NSTEPS_ARG}}
-                else
-                    echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                    gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -maxwarn 20
-                    gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" ${{MDRUN_NSTEPS_ARG}}
-                fi
-            elif [ -f "${{window_dir}}/em_short.tpr" ]; then
-                echo "  ${{lambda_name}}: resuming lambda-specific EM"
-                gmx mdrun -deffnm "${{window_dir}}/em_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{em_gpu_args}}
-                check_em_short "${{window_dir}}" "${{lambda_name}}"
-                echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -maxwarn 20
-                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" ${{MDRUN_NSTEPS_ARG}}
-            elif [ -f "${{window_dir}}/npt_short.tpr" ] && [ -f "${{window_dir}}/npt_short.cpt" ]; then
-                echo "  ${{lambda_name}}: resuming NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" -cpi "${{window_dir}}/npt_short.cpt" ${{MDRUN_NSTEPS_ARG}}
-            else
-                echo "  ${{lambda_name}}: starting lambda-specific EM"
-                gmx grompp -f "${{MDP_DIR}}/em_short_${{lambda_idx}}.mdp" -c "${{BUILD_DIR}}/npt.gro" -r "${{BUILD_DIR}}/npt.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/em_short.tpr" -maxwarn 20
-                gmx mdrun -deffnm "${{window_dir}}/em_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{em_gpu_args}}
-                check_em_short "${{window_dir}}" "${{lambda_name}}"
-                echo "  ${{lambda_name}}: starting NPT short on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -maxwarn 20
-                gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" ${{MDRUN_NSTEPS_ARG}}
-            fi
-    
-            if [ -f "${{window_dir}}/prod.gro" ]; then
-                echo "  ${{lambda_name}}: production already completed"
-            else
-                local prod_rc=0
-                if [ -f "${{window_dir}}/prod.tpr" ] && [ -f "${{window_dir}}/prod.cpt" ]; then
-                    echo "  ${{lambda_name}}: resuming production on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" -cpi "${{window_dir}}/prod.cpt" ${{MDRUN_NSTEPS_ARG}} || prod_rc=$?
-                else
-                    echo "  ${{lambda_name}}: starting production on GPU ${{gpu_id}} (slot ${{slot_idx}})"
-                    if [ ! -f "${{window_dir}}/prod.tpr" ]; then
-                        gmx grompp -f "${{lambda_mdp}}" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -maxwarn 20
-                    fi
-                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" ${{MDRUN_NSTEPS_ARG}} || prod_rc=$?
-                fi
-                if [ "${{prod_rc}}" -ne 0 ] || [ ! -f "${{window_dir}}/prod.gro" ]; then
-                    echo "  ${{lambda_name}}: ⚠ primary prod failed (rc=${{prod_rc}}); self-healing single window at dt=0.002 ps with -bonded cpu"
-                    rm -f "${{window_dir}}/prod.cpt" "${{window_dir}}/prod_prev.cpt" "${{window_dir}}/prod.tpr" "${{window_dir}}/prod.dhdl.xvg" "${{window_dir}}"/step*.pdb
-                    python3 -c 'import re, sys; from pathlib import Path; src = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"); m = re.search(r"(?im)^\\s*dt\\s*=\\s*([0-9.]+)", src); sc = 2 if (float(m.group(1)) if m else 0.002) >= 0.003 else 1; out = re.sub(r"(?im)^(\\s*dt\\s*=\\s*)[0-9.]+", r"\\g<1>0.002", src); out = re.sub(r"(?im)^(\\s*nsteps\\s*=\\s*)([0-9]+)", lambda x: f"{{x.group(1)}}{{int(x.group(2))*sc}}", out); out = re.sub(r"(?im)^(\\s*nstdhdl\\s*=\\s*)([0-9]+)", lambda x: f"{{x.group(1)}}{{int(x.group(2))*sc}}", out); out = re.sub(r"(?im)^(\\s*nstlist\\s*=\\s*)[0-9]+", r"\\g<1>80", out); out = re.sub(r"(?im)^(\\s*lincs-order\\s*=\\s*)[0-9]+", r"\\g<1>8", out); Path(sys.argv[2]).write_text(out, encoding="utf-8")' "${{lambda_mdp}}" "${{window_dir}}/prod_2fs_fallback.mdp"
-                    local safe_gpu_args="${{MDRUN_GPU_ARGS//-bonded gpu/-bonded cpu}}"
-                    gmx grompp -f "${{window_dir}}/prod_2fs_fallback.mdp" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -maxwarn 20
-                    gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{safe_gpu_args}} -cpt "${{CPT_MINUTES}}" ${{MDRUN_NSTEPS_ARG}}
-                fi
-            fi
-    
-            rm -f "${{LEG_DIR}}/.run_${{lambda_idx}}"
-            trap - EXIT
-            echo "  ${{lambda_name}}: ✓ Complete"
+            echo "  ${{lambda_name}}: starting on GPU ${{gpu_id}} (slot ${{slot_idx}})"
+            prepare_window "$lambda_idx" "$lambda_mdp" "$window_dir" ${{em_gpu_args}}
+            gmx mdrun -deffnm "${{window_dir}}/prod" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -cpt "${{CPT_MINUTES}}" -dhdl "${{window_dir}}/dhdl.xvg" ${{MDRUN_NSTEPS_ARG}}
+            check_production "$window_dir"
+            echo "  ${{lambda_name}}: complete"
         }}
     
         local_slot=$((JOB_COUNT % TOTAL_CONCURRENT))
         if [ "${{TOTAL_CONCURRENT}}" -gt 1 ]; then
+            if [[ -n "${{PIDS[local_slot]:-}}" ]]; then
+                wait "${{PIDS[local_slot]}}" || failure=1
+                unset 'PIDS[local_slot]'
+                if ((failure)); then break; fi
+            fi
             run_window "${{lambda_idx}}" "${{lambda_name}}" "${{lambda_mdp}}" "${{window_dir}}" "${{gpu_id}}" "${{local_slot}}" &
-            PIDS+=($!)
+            PIDS[local_slot]=$!
             JOB_COUNT=$((JOB_COUNT + 1))
         else
             run_window "${{lambda_idx}}" "${{lambda_name}}" "${{lambda_mdp}}" "${{window_dir}}" "${{gpu_id}}" 0
@@ -431,7 +392,6 @@ def _write_leg_execution_scripts(
     
     if [ "${{TOTAL_CONCURRENT}}" -gt 1 ]; then
         echo "Waiting for all windows to complete..."
-        failure=0
         for job_pid in "${{PIDS[@]}}"; do
             if ! wait "${{job_pid}}"; then
                 failure=1
@@ -477,95 +437,17 @@ def _write_leg_execution_scripts(
     
     MDRUN_GPU_ARGS="-nb gpu -bonded cpu ${{UPDATE_FLAG}} {pme_gpu_flag} -pin off"
     
-    check_em_short() {{
-        local window_dir="$1"
-        local lambda_name="$2"
-        local em_log="${{window_dir}}/em_short.log"
-    
-        if [ ! -f "${{em_log}}" ]; then
-            echo "Error: ${{lambda_name}} missing em_short.log"
-            return 1
-        fi
-    
-        local max_force
-        max_force=$(python - "${{em_log}}" <<'PY'
-    import re
-    import sys
-    from pathlib import Path
-    
-    text = Path(sys.argv[1]).read_text(errors="ignore")
-    match = re.search(r"Maximum force\\s*=\\s*([0-9.eE+-]+)", text)
-    print(match.group(1) if match else "")
-    PY
-    )
-    
-        if [ -z "${{max_force}}" ]; then
-            echo "Error: ${{lambda_name}} em_short maximum force not found"
-            return 1
-        fi
-    
-        python - "${{max_force}}" <<'PY'
-    import math
-    import os
-    import sys
-
-    fmax = float(sys.argv[1])
-    strict_tol = float(os.environ.get("PRISM_EM_SHORT_MAX_FORCE", "1000.0"))
-    softcore_tol = float(os.environ.get("PRISM_EM_SHORT_SOFTCORE_MAX_FORCE", "10000.0"))
-    if not math.isfinite(fmax) or fmax > softcore_tol:
-        sys.exit(2)
-    if fmax > strict_tol:
-        print(
-            f"Warning: soft-core lambda em_short reached machine precision at Fmax={{fmax:.1f}} "
-            f"(> strict {{strict_tol:.1f}}, within soft-core ceiling {{softcore_tol:.1f}}); proceeding to npt_short."
-        )
-    sys.exit(0)
-    PY
-        if [ $? -ne 0 ]; then
-            echo "Error: ${{lambda_name}} em_short did not converge (Fmax=${{max_force}})"
-            return 1
-        fi
-    }}
-    
     window_dirs=()
-    for lambda_mdp in "${{MDP_DIR}}"/prod_*.mdp; do
+    for lambda_mdp in "${{production_mdps[@]}}"; do
         lambda_name=$(basename "${{lambda_mdp}}" .mdp)
         lambda_idx="${{lambda_name#prod_}}"
         window_dir="${{LEG_DIR}}/window_${{lambda_idx}}"
         window_dirs+=("${{window_dir}}")
-        mkdir -p "${{window_dir}}"
-    
-        if [ ! -f "${{window_dir}}/npt_short.gro" ]; then
-            if [ ! -f "${{window_dir}}/em_short.gro" ]; then
-                if [ ! -f "${{window_dir}}/em_short.tpr" ]; then
-                    gmx grompp -f "${{MDP_DIR}}/em_short_${{lambda_idx}}.mdp" -c "${{BUILD_DIR}}/npt.gro" -r "${{BUILD_DIR}}/npt.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/em_short.tpr" -maxwarn 20
-                fi
-                gmx mdrun -deffnm "${{window_dir}}/em_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" -v
-                check_em_short "${{window_dir}}" "${{lambda_name}}"
-            fi
-            if [ ! -f "${{window_dir}}/npt_short.tpr" ]; then
-                gmx grompp -f "${{MDP_DIR}}/npt_short_${{lambda_idx}}.mdp" -c "${{window_dir}}/em_short.gro" -r "${{window_dir}}/em_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/npt_short.tpr" -maxwarn 20
-            fi
-            gmx mdrun -deffnm "${{window_dir}}/npt_short" -ntmpi 1 -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -v ${{MDRUN_NSTEPS_ARG}}
-        fi
-    
-        if [ ! -f "${{window_dir}}/prod.tpr" ]; then
-            gmx grompp -f "${{lambda_mdp}}" -c "${{window_dir}}/npt_short.gro" -p "${{LEG_DIR}}/topol.top" -o "${{window_dir}}/prod.tpr" -maxwarn 20
-        fi
+        prepare_window "$lambda_idx" "$lambda_mdp" "$window_dir" -v
     done
     
     num_windows="${{#window_dirs[@]}}"
-    if [ "${{num_windows}}" -eq 0 ]; then
-        echo "Error: no prod_*.mdp files found in $MDP_DIR"
-        exit 1
-    fi
-    
     gpu_ids=$(seq 0 $((NUM_GPUS - 1)) | awk '{{printf "%s", $0}}')
-    window_cpi="${{window_dirs[0]}}/prod.cpt"
-    cpi_args=()
-    if [ -f "${{window_cpi}}" ]; then
-        cpi_args=(-cpi prod.cpt)
-    fi
     
     echo "Production mode: repex"
     echo "Replica-exchange windows: ${{num_windows}}"
@@ -576,7 +458,10 @@ def _write_leg_execution_scripts(
     mpirun -oversubscribe -np "${{num_windows}}" \\
         gmx_mpi mdrun -deffnm prod -ntomp "${{OMP_THREADS}}" ${{MDRUN_GPU_ARGS}} -replex "${{PRISM_REPLEX_STEPS:-250}}" \\
         -multidir "${{window_dirs[@]}}" -gpu_id "${{gpu_ids}}" -cpt 5 -dhdl dhdl \\
-        "${{cpi_args[@]}}" ${{MDRUN_NSTEPS_ARG}}
+        ${{MDRUN_NSTEPS_ARG}}
+    for window_dir in "${{window_dirs[@]}}"; do
+        check_production "$window_dir"
+    done
     """)
 
     for path, content in ((standard_script, standard_content), (repex_script, repex_content)):
@@ -851,6 +736,7 @@ resolve_leg_dir() {{
     return 1
 }}
 
+{_STAGE_GUARDS}
 # Function to run a single leg / repeat target
 run_leg() {{
     local target_name="$1"
@@ -881,80 +767,23 @@ run_leg() {{
     local INPUT_DIR="${{leg_dir}}/input"
     local BUILD_DIR="${{leg_dir}}/build"
 
-    # Energy minimization
-    mkdir -p ${{BUILD_DIR}}
+    archive_previous "$leg_dir" "$BUILD_DIR" "$leg_dir"/window_*
+    mkdir "$BUILD_DIR"
+    echo "Running energy minimization..."
+    gmx grompp -f "$MDP_DIR/em.mdp" -c "$INPUT_DIR/conf.gro" -p topol.top -o "$BUILD_DIR/em.tpr" -maxwarn 20
+    gmx mdrun -deffnm "$BUILD_DIR/em" -ntmpi 1 -ntomp "$OMP_NUM_THREADS" -pin on -pinoffset "$cpu_offset" -pinstride 1 -v
+    local em_limit="${{PRISM_EM_MAX_FORCE:-1000}}"
+    check_minimization "$BUILD_DIR/em" "$em_limit" "$em_limit"
 
-    if [ -f ${{BUILD_DIR}}/em.gro ]; then
-        echo "✓ EM already completed, skipping..."
-    elif [ -f ${{BUILD_DIR}}/em.tpr ]; then
-        echo "EM checkpoint found, resuming..."
-        gmx mdrun -deffnm ${{BUILD_DIR}}/em -cpi ${{BUILD_DIR}}/em.cpt -ntmpi 1 -ntomp ${{OMP_NUM_THREADS}} -pin on -pinoffset "${{cpu_offset}}" -pinstride 1 -v
-    else
-        echo "Running energy minimization..."
-        gmx grompp -f ${{MDP_DIR}}/em.mdp -c ${{INPUT_DIR}}/conf.gro -p topol.top -o ${{BUILD_DIR}}/em.tpr -maxwarn 20
-        gmx mdrun -deffnm ${{BUILD_DIR}}/em -ntmpi 1 -ntomp ${{OMP_NUM_THREADS}} -pin on -pinoffset "${{cpu_offset}}" -pinstride 1 -v
-    fi
+    echo "Running NVT equilibration..."
+    gmx grompp -f "$MDP_DIR/nvt.mdp" -c "$BUILD_DIR/em.gro" -r "$BUILD_DIR/em.gro" -p topol.top -o "$BUILD_DIR/nvt.tpr" -maxwarn 20
+    gmx mdrun -deffnm "$BUILD_DIR/nvt" -ntmpi 1 -ntomp "$OMP_NUM_THREADS" ${{MDRUN_GPU_ARGS}} -gpu_id 0 -pinoffset "$cpu_offset" -pinstride 1 -v
+    test -s "$BUILD_DIR/nvt.gro"
 
-    # Check EM convergence
-    if [ -f ${{BUILD_DIR}}/em.log ]; then
-        max_force=$(grep -E "Maximum force|Fmax=" ${{BUILD_DIR}}/em.log | tail -1 | grep -oE "[0-9]+\\\\.?[0-9]*e[+-][0-9]+" | tail -1 || true)
-        if [ -n "$max_force" ]; then
-            echo "EM final max force: $max_force kJ/mol/nm"
-            # Warning if force is still high (> 1000 kJ/mol/nm)
-            # Use awk to handle scientific notation comparison
-            if [ "$(echo "$max_force" | awk '{{print ($1 > 1000)}}')" -eq 1 ]; then
-                echo "⚠️  WARNING: EM converged with high force. System may need more minimization."
-            fi
-        fi
-    fi
-
-    # NVT equilibration (must run to completion)
-    if [ -f ${{BUILD_DIR}}/nvt.gro ]; then
-        echo "✓ NVT already completed, skipping..."
-    elif [ -f ${{BUILD_DIR}}/nvt.tpr ]; then
-        if [ -f ${{BUILD_DIR}}/nvt.cpt ]; then
-            echo "NVT checkpoint found, resuming on GPU..."
-            (
-                cd ${{BUILD_DIR}}
-                gmx mdrun -deffnm nvt -ntmpi 1 -ntomp ${{OMP_NUM_THREADS}} ${{MDRUN_GPU_ARGS}} -gpu_id 0 -pinoffset "${{cpu_offset}}" -pinstride 1 -cpi nvt.cpt -v
-            )
-        else
-            echo "⚠️  Previous NVT run failed (no checkpoint), cleaning up and restarting..."
-            rm -f ${{BUILD_DIR}}/nvt.* 2>/dev/null || true
-            echo "Running NVT equilibration..."
-            gmx grompp -f ${{MDP_DIR}}/nvt.mdp -c ${{BUILD_DIR}}/em.gro -r ${{BUILD_DIR}}/em.gro -p topol.top -o ${{BUILD_DIR}}/nvt.tpr -maxwarn 20
-            gmx mdrun -deffnm ${{BUILD_DIR}}/nvt -ntmpi 1 -ntomp ${{OMP_NUM_THREADS}} ${{MDRUN_GPU_ARGS}} -gpu_id 0 -pinoffset "${{cpu_offset}}" -pinstride 1 -v
-        fi
-    else
-        echo "Running NVT equilibration..."
-        gmx grompp -f ${{MDP_DIR}}/nvt.mdp -c ${{BUILD_DIR}}/em.gro -r ${{BUILD_DIR}}/em.gro -p topol.top -o ${{BUILD_DIR}}/nvt.tpr -maxwarn 20
-        gmx mdrun -deffnm ${{BUILD_DIR}}/nvt -ntmpi 1 -ntomp ${{OMP_NUM_THREADS}} ${{MDRUN_GPU_ARGS}} -gpu_id 0 -pinoffset "${{cpu_offset}}" -pinstride 1 -v
-    fi
-
-    # NPT equilibration (must run to completion)
-    if [ -f ${{BUILD_DIR}}/npt.gro ]; then
-        echo "✓ NPT already completed, skipping..."
-    elif [ -f ${{BUILD_DIR}}/npt.tpr ]; then
-        # Check if NPT checkpoint is valid (has corresponding cpt file)
-        if [ -f ${{BUILD_DIR}}/npt.cpt ]; then
-            echo "NPT checkpoint found, resuming on GPU..."
-            (
-                cd ${{BUILD_DIR}}
-                gmx mdrun -deffnm npt -ntmpi 1 -ntomp ${{OMP_NUM_THREADS}} ${{MDRUN_GPU_ARGS}} -gpu_id 0 -pinoffset "${{cpu_offset}}" -pinstride 1 -cpi npt.cpt -v
-            )
-        else
-            # NPT TPR exists but no checkpoint - previous run failed, clean up and restart
-            echo "⚠️  Previous NPT run failed (no checkpoint), cleaning up and restarting..."
-            rm -f ${{BUILD_DIR}}/npt.* 2>/dev/null || true
-            echo "Running NPT equilibration..."
-            gmx grompp -f ${{MDP_DIR}}/npt.mdp -c ${{BUILD_DIR}}/nvt.gro -r ${{BUILD_DIR}}/nvt.gro -t ${{BUILD_DIR}}/nvt.cpt -p topol.top -o ${{BUILD_DIR}}/npt.tpr -maxwarn 20
-            gmx mdrun -deffnm ${{BUILD_DIR}}/npt -ntmpi 1 -ntomp ${{OMP_NUM_THREADS}} ${{MDRUN_GPU_ARGS}} -gpu_id 0 -pinoffset "${{cpu_offset}}" -pinstride 1 -v
-        fi
-    else
-        echo "Running NPT equilibration..."
-        gmx grompp -f ${{MDP_DIR}}/npt.mdp -c ${{BUILD_DIR}}/nvt.gro -r ${{BUILD_DIR}}/nvt.gro -t ${{BUILD_DIR}}/nvt.cpt -p topol.top -o ${{BUILD_DIR}}/npt.tpr -maxwarn 20
-        gmx mdrun -deffnm ${{BUILD_DIR}}/npt -ntmpi 1 -ntomp ${{OMP_NUM_THREADS}} ${{MDRUN_GPU_ARGS}} -gpu_id 0 -pinoffset "${{cpu_offset}}" -pinstride 1 -v
-    fi
+    echo "Running NPT equilibration..."
+    gmx grompp -f "$MDP_DIR/npt.mdp" -c "$BUILD_DIR/nvt.gro" -r "$BUILD_DIR/nvt.gro" -t "$BUILD_DIR/nvt.cpt" -p topol.top -o "$BUILD_DIR/npt.tpr" -maxwarn 20
+    gmx mdrun -deffnm "$BUILD_DIR/npt" -ntmpi 1 -ntomp "$OMP_NUM_THREADS" ${{MDRUN_GPU_ARGS}} -gpu_id 0 -pinoffset "$cpu_offset" -pinstride 1 -v
+    test -s "$BUILD_DIR/npt.gro"
 
     echo "Running FEP production for all lambda windows..."
     echo "Execution mode: ${{EXECUTION_MODE}}"
@@ -1054,7 +883,8 @@ for target in "${{all_targets[@]}}"; do
     if resolve_leg_dir "${{target}}" >/dev/null; then
         run_leg "${{target}}"
     else
-        echo "⚠️  Warning: Directory ${{target}} not found, skipping..."
+        echo "Error: missing FEP directory for $target" >&2
+        exit 1
     fi
 done
 

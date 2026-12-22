@@ -22,7 +22,7 @@ def _generation_manifest(root):
     from rdkit.Chem import AllChem
 
     models = {}
-    for model, smiles in (("targetdiff", "CCCO"), ("pocket2mol", "CCOC")):
+    for model, smiles in (("targetdiff", "CCCO"), ("pocket2mol", "CCOC"), ("molcraft", "CCC")):
         candidate_id = f"{model}_000001"
         sdf = root / "models" / model / "molecules_h" / "candidate_000001_h.sdf"
         sdf.parent.mkdir(parents=True)
@@ -75,7 +75,7 @@ def test_prepare_audit_freeze_grade_screen(tmp_path, monkeypatch, capsys):
 
     lab, library = tmp_path / "lab.csv", tmp_path / "library.csv"
     lab.write_text("smiles\nOCC\nCCN\nCCO\n")
-    library.write_text("smiles\nOCCC\nCCC\nCCCC\nCCCl\nCCF\nCCBr\nCCS\n")
+    library.write_text("smiles\nOCCC\nCCCC\nCCCl\nCCF\nCCBr\nCCS\n")
     curator, frozen, review = (tmp_path / name for name in ("curator", "frozen", "review"))
     prepared = _cli(
         rsi.main,

@@ -10,13 +10,17 @@ Provides advisory quality warnings based on FEP best practices.
 from typing import Optional, TYPE_CHECKING
 import numpy as np
 
+from ..core.units import valid_error
+
 if TYPE_CHECKING:
     from ..core.models import FEResults
 
 
 def check_standard_error_quality(results: "FEResults") -> Optional[str]:
     """Check if standard error exceeds threshold (>1.0 kcal/mol)"""
-    error = results.delta_g_error
+    error = valid_error(results.delta_g_error)
+    if error is None:
+        return "<strong>Method uncertainty unavailable:</strong> The binding free energy error was not estimated."
     if error > 1.0:
         return (
             f"⚠️ <strong>High Standard Error:</strong> ΔΔG error ({error:.2f} kcal/mol) "

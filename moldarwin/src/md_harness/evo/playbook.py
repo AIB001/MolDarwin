@@ -2,19 +2,34 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from md_harness.evo.pareto import load_archive
 from md_harness.evo.wiki import load_physics_wiki, validate_playbook_against_wiki
+from md_harness.ledger.models import canonical_json_bytes, sha256_bytes
+from md_harness.rsi.ratchet import DECISION_SCHEMA, verify_decision_log
 
 PLAYBOOK_SCHEMA = "md-pack-playbook/1"
 VALID_PLAYBOOK_SCHEMAS = (PLAYBOOK_SCHEMA, "md-pack-playbook/2")
 VALID_SECTIONS = ("workflow", "principle", "antipattern")
 VALID_POOLS = ("exploitation", "exploration")
+
+# Trust only these exact pre-admission release artifacts, never a mutable pack's
+# self-declared baseline, generation name, or unsigned lineage verdict.
+_RELEASE_SKILLS = frozenset({
+    "06401ea8e10ee04c704dee10614229800e6872cf5f4ed246ae42b484ec8cdb76",
+    "60d50c800ec857561db251908075391b31c95d52b7b411edccf5bd41f33ce596",
+    "128b4c85f30944c602232c5d7e07278afd7da423467e88e5c0541a582beb54fd",
+    "8bdb8a719d1396fb559b550948a1c78fdcb521e2a2e2d26001790646f393ca09",
+    "bbba2793d6ec462e66ece2ac25516e91364c06939a0dddc79ca893980bc80887",
+})
 
 _TARGET_LEAKAGE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsmdd_\d{3}_[A-Za-z0-9_]+\b", re.IGNORECASE),
@@ -45,6 +60,13 @@ def _clone_probe(probe: dict[str, Any] | None) -> dict[str, Any] | None:
     if probe is None:
         return None
     return json.loads(json.dumps(probe))
+
+
+def _evidence_refs(data: Mapping[str, Any]) -> list[str]:
+    refs = data.get("evidence", [])
+    if not isinstance(refs, list) or not all(isinstance(ref, str) and ref.strip() for ref in refs):
+        raise ValueError("Bullet evidence must be a list of nonempty references")
+    return list(dict.fromkeys(ref.strip() for ref in refs))
 
 
 @dataclass
@@ -109,13 +131,17 @@ class PlaybookBullet:
         raw_probe = data.get("coverage_probe")
         if raw_probe is not None and not isinstance(raw_probe, dict):
             raise ValueError(f"Bullet {data.get('id')!r} coverage_probe must be a JSON object")
+        for field_name in ("helpful", "harmful"):
+            count = data.get(field_name, 0)
+            if type(count) is not int or count < 0:
+                raise ValueError("Playbook credit counts must be nonnegative integers")
         return cls(
             id=str(data["id"]).strip(),
             section=sec,
             text=str(data["text"]).strip(),
-            helpful=int(data.get("helpful", 0)),
-            harmful=int(data.get("harmful", 0)),
-            evidence=[str(x) for x in (data.get("evidence") or [])],
+            helpful=data.get("helpful", 0),
+            harmful=data.get("harmful", 0),
+            evidence=_evidence_refs(data),
             pool=pool,
             precondition=str(data.get("precondition", "") or "").strip(),
             postcondition=str(data.get("postcondition", "") or "").strip(),
@@ -231,7 +257,7 @@ def apply_delta_ops(
                 id=bid,
                 section=str(op_spec.get("section", "principle")),
                 text=str(op_spec["text"]).strip(),
-                evidence=[str(x) for x in (op_spec.get("evidence") or [])],
+                evidence=_evidence_refs(op_spec),
                 pool=str(op_spec.get("pool", "exploitation") or "exploitation").strip(),
                 precondition=str(op_spec.get("precondition", "") or "").strip(),
                 postcondition=str(op_spec.get("postcondition", "") or "").strip(),
@@ -254,6 +280,7 @@ def apply_delta_ops(
             if bid not in idx_map:
                 raise ValueError(f"Cannot PATCH unknown bullet id {bid!r}")
             target_b = bullets[idx_map[bid]]
+            original = target_b.to_dict()
             old_text = target_b.text
             if "text" in op_spec and op_spec["text"] is not None:
                 target_b.text = str(op_spec["text"]).strip()
@@ -288,10 +315,13 @@ def apply_delta_ops(
                     for x in (op_spec.get("knowledge_refs") or [])
                     if str(x).strip()
                 ]
-            if op_spec.get("evidence"):
-                for ev in op_spec["evidence"]:
-                    if str(ev) not in target_b.evidence:
-                        target_b.evidence.append(str(ev))
+            # Moving pools preserves support; changing the rule invalidates its old observations.
+            if target_b.to_dict() != {**original, "pool": target_b.pool}:
+                target_b.helpful = target_b.harmful = 0
+                target_b.evidence.clear()
+            for ev in _evidence_refs(op_spec):
+                if ev not in target_b.evidence:
+                    target_b.evidence.append(ev)
             applied.append(
                 {
                     "op": "PATCH",
@@ -318,11 +348,14 @@ def apply_delta_ops(
             if bid not in idx_map:
                 raise ValueError(f"Cannot CREDIT unknown bullet id {bid!r}")
             b = bullets[idx_map[bid]]
-            b.helpful += int(op_spec.get("helpful_delta", 0))
-            b.harmful += int(op_spec.get("harmful_delta", 0))
-            for ev in op_spec.get("evidence") or []:
-                if str(ev) not in b.evidence:
-                    b.evidence.append(str(ev))
+            helpful, harmful = op_spec.get("helpful_delta", 0), op_spec.get("harmful_delta", 0)
+            if any(type(count) is not int or count < 0 for count in (helpful, harmful)):
+                raise ValueError("Credit increments must be nonnegative integers")
+            b.helpful += helpful
+            b.harmful += harmful
+            for ev in _evidence_refs(op_spec):
+                if ev not in b.evidence:
+                    b.evidence.append(ev)
             applied.append({"op": "CREDIT", "id": bid, "helpful": b.helpful, "harmful": b.harmful})
         else:
             raise ValueError(
@@ -493,7 +526,7 @@ def verify_playbook_delta(
     if not op_errors:
         try:
             candidate, _ = apply_delta_ops(playbook, ops)
-            skill_text = render_skill_from_playbook(candidate)
+            skill_text = _render_skill_preview(candidate)
             skill_lines = len(skill_text.splitlines())
         except Exception as exc:
             violations.append({"code": "APPLY_ERROR", "detail": str(exc)})
@@ -754,72 +787,29 @@ def crossover_playbooks(
             if bb.net_credit >= 0 or bb.section == "workflow":
                 merged.append(PlaybookBullet.from_dict(bb.to_dict()))
         elif ba is not None and bb is not None:
-            if ba.text == bb.text:
-                comb = PlaybookBullet(
-                    id=bid,
-                    section=ba.section,
-                    text=ba.text,
-                    helpful=max(ba.helpful, bb.helpful),
-                    harmful=min(ba.harmful, bb.harmful),
-                    evidence=list(dict.fromkeys(ba.evidence + bb.evidence)),
-                    pool=(
-                        "exploitation"
-                        if "exploitation" in (ba.pool, bb.pool)
-                        else ba.pool
-                    ),
-                    precondition=ba.precondition or bb.precondition,
-                    postcondition=ba.postcondition or bb.postcondition,
-                    coverage_probe=_clone_probe(ba.coverage_probe or bb.coverage_probe),
-                    valid_for_models=list(
-                        dict.fromkeys(ba.valid_for_models + bb.valid_for_models)
-                    ),
-                    knowledge_refs=list(
-                        dict.fromkeys(ba.knowledge_refs + bb.knowledge_refs)
-                    ),
-                )
-                merged.append(comb)
-            else:
+            # Evidence and harm counts belong to one exact rule, not a synthetic
+            # combination of one parent's best credit and the other's least harm.
+            chosen = ba if ba.net_credit >= bb.net_credit else bb
+            child_bullet = PlaybookBullet.from_dict(chosen.to_dict())
+            if ba.text != bb.text:
+                source = parent_a.variant_id if chosen is ba else parent_b.variant_id
                 if bid in ov:
-                    chosen_text = ov[bid].strip()
-                    chosen_parent = ba if ba.net_credit >= bb.net_credit else bb
                     source = "curator_override"
-                elif ba.net_credit >= bb.net_credit:
-                    chosen_text = ba.text
-                    chosen_parent = ba
-                    source = parent_a.variant_id
-                else:
-                    chosen_text = bb.text
-                    chosen_parent = bb
-                    source = parent_b.variant_id
+                    child_bullet.text = ov[bid].strip()
+                    if child_bullet.text != chosen.text:
+                        child_bullet.pool = "exploration"
+                        child_bullet.helpful = child_bullet.harmful = 0
+                        child_bullet.evidence.clear()
                 conflicts.append(
                     {
                         "id": bid,
                         "parent_a_text": ba.text,
                         "parent_b_text": bb.text,
                         "chosen_source": source,
-                        "chosen_text": chosen_text,
+                        "chosen_text": child_bullet.text,
                     }
                 )
-                merged.append(
-                    PlaybookBullet(
-                        id=bid,
-                        section=chosen_parent.section,
-                        text=chosen_text,
-                        helpful=max(ba.helpful, bb.helpful),
-                        harmful=0,
-                        evidence=list(dict.fromkeys(ba.evidence + bb.evidence)),
-                        pool=chosen_parent.pool,
-                        precondition=chosen_parent.precondition,
-                        postcondition=chosen_parent.postcondition,
-                        coverage_probe=_clone_probe(
-                            chosen_parent.coverage_probe or ba.coverage_probe or bb.coverage_probe
-                        ),
-                        valid_for_models=list(chosen_parent.valid_for_models),
-                        knowledge_refs=list(
-                            dict.fromkeys(ba.knowledge_refs + bb.knowledge_refs)
-                        ),
-                    )
-                )
+            merged.append(child_bullet)
 
     child = DomainPlaybook(
         pack_id=parent_a.pack_id,
@@ -852,7 +842,7 @@ def _wiki_tag(bullet: PlaybookBullet) -> str:
     return f" `[wiki:{','.join(bullet.knowledge_refs)}]`"
 
 
-def render_skill_from_playbook(playbook: DomainPlaybook) -> str:
+def _render_skill_preview(playbook: DomainPlaybook) -> str:
     """Deterministically compile exploitation-pool Playbook bullets into a concise SKILL.md."""
     prod_bullets = [b for b in playbook.bullets if b.pool == "exploitation"]
     wf = [b for b in prod_bullets if b.section == "workflow"]
@@ -895,8 +885,144 @@ def render_skill_from_playbook(playbook: DomainPlaybook) -> str:
     return "\n".join(lines) + "\n"
 
 
-def compile_playbook_to_pack(playbook: DomainPlaybook, pack_dir: Path) -> dict[str, Any]:
-    """Save playbook.json, compile SKILL.md, and sync pack.json generation & antipatterns."""
+def render_skill_from_playbook(playbook: DomainPlaybook) -> str:
+    """Render supported rules. Publishing the result additionally requires admission."""
+    for b in playbook.bullets:
+        if b.pool == "exploitation" and (
+            type(b.helpful) is not int or type(b.harmful) is not int
+            or b.harmful < 0 or b.helpful <= b.harmful or not _evidence_refs(b.to_dict())
+        ):
+            raise ValueError(f"Production bullet {b.id!r} requires positive net credit and evidence")
+    return _render_skill_preview(playbook)
+
+
+def playbook_proposal_id(playbook: DomainPlaybook, pack_dir: Path) -> str:
+    """Use this exact identifier as md-rsi record-decision --proposal-id."""
+    skill = pack_dir / "SKILL.md"
+    proposal = {
+        "schema": "md-playbook-mutation/1",
+        "base_skill_sha256": sha256_bytes(skill.read_bytes()) if skill.is_file() else None,
+        "candidate": playbook.to_dict(),
+        "skill_sha256": sha256_bytes(_render_skill_preview(playbook).encode()),
+    }
+    return "playbook:" + sha256_bytes(canonical_json_bytes(proposal))
+
+
+def _signing_key() -> str:
+    key = os.environ.get("MD_RSI_SIGNING_KEY")
+    if not key or not key.strip():
+        raise ValueError("MD_RSI_SIGNING_KEY is required to verify playbook admission")
+    return key
+
+
+def _release_signature(release: dict[str, str]) -> str:
+    return hmac.digest(_signing_key().encode(), canonical_json_bytes(release), "sha256").hex()
+
+
+def _antipatterns(playbook: DomainPlaybook) -> list[str]:
+    return [b.text for b in playbook.bullets if b.section == "antipattern" and b.pool == "exploitation"][:3]
+
+
+def _admission_record(path: Path, proposal_id: str) -> dict[str, Any]:
+    """Read only authenticated decisions; never forward evaluator details to reflection or CLI."""
+    key = _signing_key()
+    try:
+        data = path.read_bytes()
+        check = verify_decision_log(path, signing_key=key)
+        if not check["ok"] or path.read_bytes() != data:
+            raise ValueError
+        records = [json.loads(line) for line in data.splitlines() if line.strip()]
+        record = next(r for r in reversed(records) if r.get("proposal_id") == proposal_id)
+        comparison = record["comparison"]
+        evidence = record["verification_evidence"]
+        tasks = comparison["common_task_ids"]
+        if (
+            record["schema"] != DECISION_SCHEMA or record["signature_alg"] != "hmac-sha256"
+            or record["track"] != "conditional_skill" or record["decision"] != "admit"
+            or record["claims_verified"] is not True or not record["reviewer"].strip()
+            or not isinstance(evidence, list) or not evidence
+            or sha256_bytes("\n".join(evidence).encode()) != record["evidence_sha256"]
+            or not isinstance(tasks, list) or not tasks or len(set(tasks)) != comparison["n_common"]
+            or comparison.get("pairing_errors") or comparison["net_gain"] < 0
+            or any(comparison[f"{side}_{kind}_task_ids"] for side in ("baseline", "candidate")
+                   for kind in ("only", "duplicate"))
+        ):
+            raise ValueError
+        pairs = comparison.get("screen_pairs", {})
+        if pairs and (set(pairs) != set(tasks) or any(
+            pair["protocol"]["split"] != "held_out" for pair in pairs.values()
+        )):
+            raise ValueError
+        for role in ("baseline", "candidate"):
+            refs = {ref for ref in evidence if re.fullmatch(rf"{role}:[0-9a-f]{{64}}", ref)}
+            if not refs or (pairs and refs != {
+                f"{role}:{p[role]['grade_receipt_sha256']}" for p in pairs.values()
+            }):
+                raise ValueError
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration):
+        raise ValueError("Expected a signed held-out conditional_skill admit for this exact mutation") from None
+    return record
+
+
+def _check_support(
+    playbook: DomainPlaybook, base: DomainPlaybook | None, pack_dir: Path, comparison: dict[str, Any],
+) -> None:
+    """Resolve new rules' supporting references against successful development observations."""
+    incumbent = base.by_id() if base is not None else {}
+    archive = load_archive(pack_dir, playbook.pack_id)
+    support: set[str] = set()
+    held_out = set(comparison["common_task_ids"])
+    for variant in archive["variants"]:
+        for tid, fitness in variant["task_fitness"].items():
+            if tid in held_out:
+                raise ValueError("Admission and development evidence must be disjoint")
+            if fitness["passed"] != 1:
+                continue
+            review = variant.get("screen_reviews", {}).get(tid)
+            if review is not None:
+                if review.get("split") != "dev" or not review.get("passed") or not comparison.get("screen_pairs"):
+                    continue
+                support.add(review["grade_receipt_sha256"])
+            support.add(tid)
+    for bullet in playbook.bullets:
+        if bullet.pool != "exploitation" or incumbent.get(bullet.id) == bullet:
+            continue
+        if not support.intersection(bullet.evidence):
+            raise ValueError(f"Production bullet {bullet.id!r} needs a passing development evidence reference")
+
+
+def verified_pack_skill(pack_dir: Path, manifest: dict[str, Any]) -> str:
+    """Check the exact production bytes, including the guardrail exported to AGENTS.md."""
+    if not isinstance(manifest.get("generation"), str) or not manifest["generation"].strip():
+        raise ValueError("Production playbooks require a pack generation")
+    pb = load_playbook(pack_dir)
+    text = render_skill_from_playbook(replace(pb, variant_id=manifest["generation"]))
+    if (
+        pb.pack_id != manifest.get("pack_id") or text.encode() != (pack_dir / "SKILL.md").read_bytes()
+        or _antipatterns(pb) != manifest.get("pruned_antipatterns", [])
+    ):
+        raise ValueError("Production skill or guardrail does not match the playbook")
+    digest = sha256_bytes(text.encode())
+    if digest in _RELEASE_SKILLS:
+        return text
+    release = manifest.get("playbook_admission")
+    if not isinstance(release, dict):
+        raise ValueError("Production skill has no admission receipt")
+    body = dict(release)
+    signature = body.pop("signature", None)
+    if (
+        body.get("schema") != "md-playbook-admission/1" or body.get("skill_sha256") != digest
+        or not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{64}", signature)
+        or not hmac.compare_digest(_release_signature(body), signature)
+    ):
+        raise ValueError("Invalid production playbook admission receipt")
+    return text
+
+
+def compile_playbook_to_pack(
+    playbook: DomainPlaybook, pack_dir: Path, *, admission_receipt: Path | None = None,
+) -> dict[str, Any]:
+    """Persist exploration offline. Only deploy a production change after paired admission."""
     wiki_file = pack_dir / "physics_wiki.json"
     wiki_verified = False
     if wiki_file.is_file():
@@ -909,25 +1035,43 @@ def compile_playbook_to_pack(playbook: DomainPlaybook, pack_dir: Path) -> dict[s
             )
         wiki_verified = True
 
-    save_playbook(playbook, pack_dir)
-    skill_text = render_skill_from_playbook(playbook)
     skill_path = pack_dir / "SKILL.md"
-    skill_path.write_text(skill_text, encoding="utf-8")
-
     pack_path = pack_dir / "pack.json"
-    if pack_path.is_file():
-        manifest = json.loads(pack_path.read_text(encoding="utf-8"))
-        manifest["parent_generation"] = (
-            playbook.parent_ids[0] if playbook.parent_ids else manifest.get("generation")
-        )
+    skill_text = render_skill_from_playbook(playbook)
+    manifest = json.loads(pack_path.read_text(encoding="utf-8")) if pack_path.is_file() else {}
+    if manifest.get("pack_id", playbook.pack_id) != playbook.pack_id:
+        raise ValueError("Playbook and destination pack IDs differ")
+    base = None
+    changed = True
+    if skill_path.is_file():
+        incumbent = verified_pack_skill(pack_dir, manifest)
+        base = load_playbook(pack_dir)
+        # A draft variant name must not alter the runtime heading or pack generation.
+        if render_skill_from_playbook(replace(playbook, variant_id=manifest["generation"])) == incumbent:
+            changed = False
+            skill_text = incumbent
+    if changed:
+        proposal_id = playbook_proposal_id(playbook, pack_dir)
+        if admission_receipt is None:
+            raise ValueError(f"Production change requires --admission-receipt for --proposal-id {proposal_id}")
+        record = _admission_record(admission_receipt, proposal_id)
+        _check_support(playbook, base, pack_dir, record["comparison"])
+        if not manifest:
+            raise ValueError("Production playbooks require a pack manifest")
+        # The private decision log includes held-out task IDs and outcomes. Seal only
+        # its commitment and the deployed artifact, never copy the log to the pack.
+        release = {
+            "schema": "md-playbook-admission/1", "proposal_id": proposal_id,
+            "decision_sha256": record["record_sha256"], "skill_sha256": sha256_bytes(skill_text.encode()),
+        }
+        manifest["playbook_admission"] = {**release, "signature": _release_signature(release)}
+        manifest["parent_generation"] = manifest.get("generation")
         manifest["generation"] = playbook.variant_id
-        ap_bullets = [
-            b.text
-            for b in playbook.bullets
-            if b.section == "antipattern" and b.pool == "exploitation"
-        ]
-        if ap_bullets:
-            manifest["pruned_antipatterns"] = ap_bullets[:3]
+        manifest["pruned_antipatterns"] = _antipatterns(playbook)
+
+    save_playbook(playbook, pack_dir)
+    if changed:
+        skill_path.write_text(skill_text, encoding="utf-8")
         pack_path.write_text(
             json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
@@ -937,6 +1081,8 @@ def compile_playbook_to_pack(playbook: DomainPlaybook, pack_dir: Path) -> dict[s
     return {
         "pack_id": playbook.pack_id,
         "variant_id": playbook.variant_id,
+        "production_changed": changed,
+        "production_generation": manifest["generation"],
         "skill_path": str(skill_path),
         "skill_lines": len(skill_text.splitlines()),
         "bullet_count": len(playbook.bullets),

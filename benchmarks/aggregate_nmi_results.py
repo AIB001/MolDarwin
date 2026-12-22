@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Code-Verified Master NMI Results Aggregator & Statistical Audit Script.
 
 Reads ONLY frozen JSON artifacts, ledgers, and receipts from disk across all MolDarwin NMI
@@ -13,9 +12,14 @@ import argparse
 import json
 import math
 import random
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rbfe_quality
+import tier2_pool
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
@@ -23,7 +27,7 @@ def _load_json(path: Path) -> dict[str, Any] | None:
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -146,18 +150,25 @@ def collect_tier2(runs_root: Path) -> dict[str, Any]:
         return {"status": "pending", "targets": {}}
     per_target: dict[str, Any] = {}
     metrics_by_arm: dict[str, dict[str, list[float]]] = {}
-    target_order: list[str] = []
+    completed = 0
     for tdir in sorted(p for p in t2_root.iterdir() if p.is_dir()):
         fp = tdir / "tier2_summary_v2.json"
         if not fp.is_file():
             fp = tdir / "tier2_summary.json"
         d = _load_json(fp)
-        if not d:
-            continue
+        if not isinstance(d, dict):
+            d = {}
         t = tdir.name
-        target_order.append(t)
-        per_target[t] = d.get("arms", {})
-        for arm, m in (d.get("arms") or {}).items():
+        pool = tier2_pool.load(tdir, d)
+        arms = d.get("arms") if isinstance(d.get("arms"), dict) else {}
+        per_target[t] = {}
+        for arm in tier2_pool.ARMS:
+            m = arms.get(arm) if isinstance(arms.get(arm), dict) else {}
+            grade = tier2_pool.grade(pool, m.get("scores_by_uid"), execution_ok=(
+                d.get("execution_ok") is True and m.get("execution_ok") is True
+            ))
+            per_target[t][arm] = {k: v for k, v in m.items() if k != "scores_by_uid"}
+            per_target[t][arm]["whole_pool"] = grade
             bucket = metrics_by_arm.setdefault(
                 arm,
                 {
@@ -173,18 +184,22 @@ def collect_tier2(runs_root: Path) -> dict[str, Any]:
                     "abs_clogp_r": [],
                 },
             )
+            if grade["status"] != "complete":
+                continue
             for k in ("roc_auc", "clean_roc_auc", "ef1", "clean_ef1", "ef5", "clean_ef5", "bedroc_80_5", "pains_in_top5_pct"):
-                if m.get(k) is not None:
+                if type(m.get(k)) in (int, float) and math.isfinite(m[k]):
                     bucket[k].append(float(m[k]))
             mw_v = m.get("mw_pearson_r")
-            if mw_v is not None:
+            if type(mw_v) in (int, float) and math.isfinite(mw_v):
                 bucket["abs_mw_r"].append(abs(float(mw_v)))
             lp_v = m.get("clogp_pearson_r", m.get("clogp_spearman"))
-            if lp_v is not None:
+            if type(lp_v) in (int, float) and math.isfinite(lp_v):
                 bucket["abs_clogp_r"].append(abs(float(lp_v)))
+        completed += all(m["whole_pool"]["status"] == "complete" for m in per_target[t].values())
 
     agg = {
         arm: {
+            "whole_pool": tier2_pool.aggregate([target[arm]["whole_pool"] for target in per_target.values()]),
             "n_targets": len(b["roc_auc"]),
             "mean_roc_auc": _mean(b["roc_auc"]),
             "mean_clean_roc_auc": _mean(b["clean_roc_auc"]),
@@ -200,19 +215,57 @@ def collect_tier2(runs_root: Path) -> dict[str, Any]:
         for arm, b in sorted(metrics_by_arm.items())
     }
     paired_stats: dict[str, Any] = {}
-    if "B3_molorigin_molcat_full" in metrics_by_arm and "B1_gnina_cnn" in metrics_by_arm:
-        b3, b1 = metrics_by_arm["B3_molorigin_molcat_full"], metrics_by_arm["B1_gnina_cnn"]
-        for metric_k in ("abs_mw_r", "abs_clogp_r", "pains_in_top5_pct", "clean_ef5", "ef1", "clean_roc_auc"):
-            if b3[metric_k] and len(b3[metric_k]) == len(b1[metric_k]):
-                paired_stats[f"B3_vs_B1_{metric_k}"] = {
-                    "wilcoxon_p": _paired_wilcoxon_exact_p(b3[metric_k], b1[metric_k]),
-                    "boot95": _paired_boot95(b3[metric_k], b1[metric_k]),
-                }
+    for metric_k in ("abs_mw_r", "abs_clogp_r", "pains_in_top5_pct", "clean_ef5", "ef1", "clean_roc_auc", "lab_recall"):
+        key = {"abs_mw_r": "mw_pearson_r", "abs_clogp_r": "clogp_pearson_r"}.get(metric_k, metric_k)
+        b3, b1 = [], []
+        for target in per_target.values():
+            pair = (target[tier2_pool.ARMS[3]], target[tier2_pool.ARMS[1]])
+            if not all(m["whole_pool"]["status"] == "complete" for m in pair):
+                continue
+            values = [m["whole_pool"][key] if key == "lab_recall" else m.get(key) for m in pair]
+            if all(type(v) in (float, int) and math.isfinite(v) for v in values):
+                b3.append(abs(values[0]) if key != metric_k else values[0])
+                b1.append(abs(values[1]) if key != metric_k else values[1])
+        if b3:
+            paired_stats[f"B3_vs_B1_{metric_k}"] = {
+                "n_targets": len(b3), "wilcoxon_p": _paired_wilcoxon_exact_p(b3, b1), "boot95": _paired_boot95(b3, b1),
+            }
     return {
-        "n_completed_targets": len(per_target),
+        "n_attempted_targets": len(per_target), "n_completed_targets": completed,
+        "n_incomplete_targets": len(per_target) - completed,
         "aggregate_by_arm": agg,
         "paired_stats_B3_vs_B1": paired_stats,
         "per_target": per_target,
+    }
+
+
+def _collect_rbfe(root: Path) -> dict[str, Any]:
+    targets = {}
+    errors, passed_errors, closures = [], [], []
+    for path in sorted(root.glob("*/tier3_rbfe_cycle_report.json")):
+        report = _load_json(path)
+        if not isinstance(report, dict) or not isinstance(report.get("edges"), list):
+            targets[path.parent.name] = {"status": "invalid_report"}
+            continue
+        result = rbfe_quality.evaluate_edges(report["edges"], expected_cofactor=bool(report.get("cofactor")))
+        targets[path.parent.name] = {**report, **result}
+        if result["cycle_closure_error_kcal_mol"] is not None:
+            closures.append(result["cycle_closure_error_kcal_mol"])
+        for edge in result["edges"]:
+            if edge["abs_error_kcal_mol"] is not None:
+                errors.append(edge["abs_error_kcal_mol"])
+                if edge["validated"]:
+                    passed_errors.append(edge["abs_error_kcal_mol"])
+    mue, rmse = rbfe_quality.error_stats(errors)
+    passed_mue, passed_rmse = rbfe_quality.error_stats(passed_errors)
+    counts = ("n_edges", "n_attempted", "n_completed", "n_validated", "n_rejected", "n_incomplete", "n_l0_passed")
+    return {
+        "source_dir": root.name, "n_targets": len(targets),
+        "n_invalid_reports": sum(t.get("status") == "invalid_report" for t in targets.values()),
+        **{k: sum(t.get(k, 0) for t in targets.values()) for k in counts},
+        "overall_mue_kcal_mol": mue, "overall_rmse_kcal_mol": rmse,
+        "l0_passed_mue_kcal_mol": passed_mue, "l0_passed_rmse_kcal_mol": passed_rmse,
+        "mean_cycle_closure_kcal_mol": _mean(closures), "per_target": targets,
     }
 
 
@@ -278,72 +331,12 @@ def collect_tier3(runs_root: Path) -> dict[str, Any]:
     if not rbfe_root.exists():
         rbfe_root = runs_root / "tier3_rbfe_cycles_v1"
     if rbfe_root.exists():
-        rbfe_targets = {}
-        all_errs, l0_errs, closures = [], [], []
-        n_l0_passed, n_edges_tot = 0, 0
-        for fp in sorted(rbfe_root.glob("*/tier3_rbfe_cycle_report.json")):
-            d = _load_json(fp)
-            if not d:
-                continue
-            rbfe_targets[fp.parent.name] = d
-            if d.get("cycle_closure_error_kcal_mol") is not None:
-                closures.append(float(d["cycle_closure_error_kcal_mol"]))
-            for e in d.get("edges") or []:
-                n_edges_tot += 1
-                if e.get("l0_passed"):
-                    n_l0_passed += 1
-                if e.get("abs_error_kcal_mol") is not None:
-                    val = float(e["abs_error_kcal_mol"])
-                    all_errs.append(val)
-                    if e.get("l0_passed"):
-                        l0_errs.append(val)
-        out["rbfe_cycles"] = {
-            "source_dir": rbfe_root.name,
-            "n_targets": len(rbfe_targets),
-            "n_edges": n_edges_tot,
-            "n_l0_passed": n_l0_passed,
-            "overall_mue_kcal_mol": _mean(all_errs),
-            "overall_rmse_kcal_mol": round(math.sqrt(sum(e * e for e in all_errs) / len(all_errs)), 4) if all_errs else None,
-            "l0_passed_mue_kcal_mol": _mean(l0_errs),
-            "l0_passed_rmse_kcal_mol": round(math.sqrt(sum(e * e for e in l0_errs) / len(l0_errs)), 4) if l0_errs else None,
-            "mean_cycle_closure_kcal_mol": _mean(closures),
-            "per_target": rbfe_targets,
-        }
+        out["rbfe_cycles"] = _collect_rbfe(rbfe_root)
 
     # Optional 0.50 ns/window production-convergence RBFE cohort (paired with 0.25 ns v3)
     prod_root = runs_root / "tier3_rbfe_prod05ns_v4"
     if prod_root.exists() and list(prod_root.glob("*/tier3_rbfe_cycle_report.json")):
-        p_targets = {}
-        p_errs, p_l0_errs, p_clos = [], [], []
-        p_l0, p_tot = 0, 0
-        for fp in sorted(prod_root.glob("*/tier3_rbfe_cycle_report.json")):
-            d = _load_json(fp)
-            if not d:
-                continue
-            p_targets[fp.parent.name] = d
-            if d.get("cycle_closure_error_kcal_mol") is not None:
-                p_clos.append(float(d["cycle_closure_error_kcal_mol"]))
-            for e in d.get("edges") or []:
-                p_tot += 1
-                if e.get("l0_passed"):
-                    p_l0 += 1
-                if e.get("abs_error_kcal_mol") is not None:
-                    val = float(e["abs_error_kcal_mol"])
-                    p_errs.append(val)
-                    if e.get("l0_passed"):
-                        p_l0_errs.append(val)
-        out["rbfe_cycles_prod05ns_v4"] = {
-            "source_dir": prod_root.name,
-            "n_targets": len(p_targets),
-            "n_edges": p_tot,
-            "n_l0_passed": p_l0,
-            "overall_mue_kcal_mol": _mean(p_errs),
-            "overall_rmse_kcal_mol": round(math.sqrt(sum(e * e for e in p_errs) / len(p_errs)), 4) if p_errs else None,
-            "l0_passed_mue_kcal_mol": _mean(p_l0_errs),
-            "l0_passed_rmse_kcal_mol": round(math.sqrt(sum(e * e for e in p_l0_errs) / len(p_l0_errs)), 4) if p_l0_errs else None,
-            "mean_cycle_closure_kcal_mol": _mean(p_clos),
-            "per_target": p_targets,
-        }
+        out["rbfe_cycles_prod05ns_v4"] = _collect_rbfe(prod_root)
     return out
 
 

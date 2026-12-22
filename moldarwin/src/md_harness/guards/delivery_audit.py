@@ -1256,17 +1256,29 @@ def evaluate_stop(
         env_deliv = os.environ.get("MD_GUARD_DELIVERABLE", "").strip()
         if env_deliv:
             raw_deliverables.append(env_deliv)
-    if not raw_deliverables:
-        contract_obj = _load_json_dict_if_exists(cwd / ".md_harness" / "task_contract.json")
-        if contract_obj is not None and isinstance(contract_obj.get("deliverable"), Mapping):
-            auto_deliv = contract_obj["deliverable"].get("file_path")
-            if isinstance(auto_deliv, str) and auto_deliv.strip():
-                raw_deliverables.append(auto_deliv.strip())
+    contract_obj = _load_json_dict_if_exists(cwd / ".md_harness" / "task_contract.json") or {}
+    if not raw_deliverables and isinstance(contract_obj.get("deliverable"), Mapping):
+        auto_deliv = contract_obj["deliverable"].get("file_path")
+        if isinstance(auto_deliv, str) and auto_deliv.strip():
+            raw_deliverables.append(auto_deliv.strip())
 
     seen_deliv: set[Path] = set()
     deliverable_json: dict[str, Any] | None = None
     deliverable_smiles: str | None = None
     deliverable_defects: list[GuardDefect] = []
+    # A generic deliverable must not suppress the registered first-screen check.
+    for declaration in (contract_obj, merged_spec, payload):
+        if declaration.get("task_type") != "first_screen":
+            continue
+        from md_harness.guards.first_screen import SCREEN_ERRORS, FirstScreen
+
+        try:
+            FirstScreen.from_dict(declaration).verify(cwd)
+        except SCREEN_ERRORS as exc:
+            defect = GuardDefect(code="FIRST_SCREEN_INCOMPLETE", message=str(exc)[:300])
+            deliverable_defects.append(defect)
+            defects.append(defect)
+        break
     for raw_p in raw_deliverables:
         p = Path(raw_p)
         resolved = p if p.is_absolute() else (cwd / p)

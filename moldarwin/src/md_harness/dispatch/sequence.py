@@ -26,6 +26,7 @@ def _tasks(stages: dict, required: set[str] | None) -> dict[str, SubagentTask]:
         if not isinstance(stage, dict) or not isinstance(stage.get("task"), dict):
             raise ValueError("Expected a stage with a task")
         task = SubagentTask.from_dict(stage["task"])
+        task.screen_contract()
         if (
             task.host != "script"
             or task.role not in OWNERS
@@ -411,7 +412,8 @@ def run_sequence(spec: dict, runner: SubagentRunner) -> dict:
         if replay:
             run_id = state["runs"][i]["run_id"]
         else:
-            run_id = runner.run_one(task)["run_id"]
+            receipt = runner.run_one(task)
+            run_id = receipt["run_id"]
         trace_path = (runner.runs_dir / run_id / "trace.json").resolve()
         if trace_path.parent.parent != runner.runs_dir or trace_path.parent.name != run_id:
             raise ValueError("Invalid stage trace location")
@@ -423,6 +425,23 @@ def run_sequence(spec: dict, runner: SubagentRunner) -> dict:
         }
         transitions.append(entry)
         try:
+            screen = task.screen_contract()
+            if screen is not None:
+                # Generic workflow evidence need not include the freeze files. Bind
+                # their handoff to the checkpoint and recheck it on every resume.
+                if replay:
+                    collected = runner.collect([run_id])
+                    if not collected["ok"]:
+                        return finish("invalid_evidence")
+                    receipt = collected["receipts"][0]
+                metrics = receipt["metrics"]
+                if (
+                    receipt["status"] != "ok" or metrics.get("screen_verified") is not True
+                    or any(metrics.get(k) != v for k, v in screen.contract().items())
+                ):
+                    return finish("first_screen_incomplete")
+                entry["scientific_trace_path"] = receipt["trace_path"]
+                entry["scientific_trace_sha256"] = metrics["trace_sha256"]
             error, paths = _observe(stages[name], task, trace_path, entry, budget, binding)
             cost = entry.get("decision", {}).get("adaptive", {}).get("cost", 0)
             budget = round(budget - cost, 14)

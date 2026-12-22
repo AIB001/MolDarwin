@@ -938,6 +938,30 @@ def test_gromacs2026_md_and_fep_hardening_and_runner_driver_preference(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("anchor", [None, "A"])
+def test_fep_reference_gates_real_molcat_decisions(tmp_path, reverse, anchor):
+    from md_harness.bridges.prism_to_cat import build_prism_to_cat_handoff
+
+    phys, _ = _load_prism_modules()
+    edges = [
+        dict(from_id=a, to_id=b, ddg_kcal_mol=dg, ddg_err_kcal_mol=0.1,
+             phase_space_overlap=0.3, hysteresis_kcal_mol=0.1, converged=True)
+        for a, b, dg in [("A", "B", -3), ("B", "C", 2)]
+    ]
+    if reverse:
+        edges.reverse()
+    network = phys.analyze_fep_network(edges, anchor_ligand=anchor)
+    summary = phys.compile_prism_bridge_summary(fep_edges=edges, fep_network=network)
+    path = tmp_path / "summary.json"
+    path.write_text(json.dumps(summary))
+    report = build_prism_to_cat_handoff(summary_paths=[path], ledger_dir=tmp_path / "ledger")
+    assert report["ok"]
+    feedback = report["dmta_feedback"]
+    assert feedback["validated_fep_winners"] == (["B", "C"] if anchor else [])
+    assert feedback["molcat_veto_gates"]["excluded_parent_ids"] == []
+
+
 def test_pure_python_md_pbc_kabsch_and_3cycle_fep_readout_and_control_gate_into_prism_to_cat(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -1049,6 +1073,14 @@ def test_pure_python_md_pbc_kabsch_and_3cycle_fep_readout_and_control_gate_into_
     fep_ca = tmp_path / "fep_weak_to_ref"
     _write_synthetic_fep_leg(fep_ca / "bound", true_dg_kcal=1.3, seed=31)
     _write_synthetic_fep_leg(fep_ca / "unbound", true_dg_kcal=3.0, seed=32)
+
+    for edge_root in (fep_ab, fep_bc, fep_ca):
+        hybrid = edge_root / "common" / "hybrid" / "hybrid.itp"
+        hybrid.parent.mkdir(parents=True)
+        hybrid.write_text(
+            "[ atoms ]\n1 C 1 HYB C1 1 0 12 C 0 12\n2 C 1 HYB C2 2 0 12 C 0 12\n"
+            "[ bonds ]\n1 2 1 0.15 200 0.15 200\n", encoding="ascii"
+        )
 
     edge_ab = phys_mod.extract_fep_edge_readout(fep_ab, from_id="ref_anchor", to_id="cand_winner")
     assert edge_ab["estimator"] in {"BAR_stdlib", "MBAR_alchemlyb"}

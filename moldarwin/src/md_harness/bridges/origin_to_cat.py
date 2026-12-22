@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -121,12 +122,56 @@ def _extract_potency_nm(row: Mapping[str, Any]) -> float | None:
     return None
 
 
+def _compound_id(row: Mapping[str, Any]) -> str | None:
+    ids = {
+        str(row[k]).strip() for k in ("parent_id", "candidate_id", "compound_id")
+        if row.get(k) is not None
+    }
+    if not ids and row.get("id") is not None:
+        ids.add(str(row["id"]).strip())
+    if len(ids) > 1 or "" in ids:
+        raise ValueError(f"Conflicting or blank compound IDs: {sorted(ids)}")
+    return next(iter(ids), None)
+
+
+def _index_candidates(
+    rows: Sequence[Mapping[str, Any]], *, allow_generated: bool = False
+) -> dict[str, Mapping[str, Any]]:
+    indexed = {}
+    for idx, row in enumerate(rows):
+        cid = _compound_id(row)
+        if not cid:
+            if not allow_generated:
+                raise ValueError("Missing reviewed candidate ID")
+            cid = f"cand_{idx:04d}"
+        if cid in indexed:
+            raise ValueError(f"Duplicate compound ID: {cid}")
+        indexed[cid] = {**row, "candidate_id": cid}
+    return indexed
+
+
 def _extract_compound_group_key(row: Mapping[str, Any], fallback_id: str | None = None) -> str | None:
-    for key in ("parent_id", "candidate_id", "compound_id", "inchikey", "InChIKey", "smiles", "label", "id"):
+    if cid := _compound_id(row):
+        return cid
+    for key in ("inchikey", "InChIKey", "smiles", "label"):
         val = row.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
     return fallback_id
+
+
+def _target_scope(row: Mapping[str, Any]) -> tuple[str, ...]:
+    accessions = row.get("target_accessions", [])
+    if not isinstance(accessions, list) or not all(isinstance(a, str) and a.strip() for a in accessions):
+        raise ValueError("Expected a list of non-empty target accessions")
+    declared = {a.strip() for a in accessions}
+    explicit = {
+        str(row[k]).strip() for k in ("target_id", "target", "accession")
+        if row.get(k) and row[k] != "unspecified"
+    }
+    if len(explicit) > 1 or (declared and not explicit <= declared):
+        raise ValueError(f"Conflicting measurement targets: {sorted(explicit | declared)}")
+    return tuple(sorted(explicit or declared))
 
 
 def _flatten_potency_records(records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -134,23 +179,30 @@ def _flatten_potency_records(records: Sequence[Mapping[str, Any]]) -> list[dict[
     for idx, row in enumerate(records):
         if not isinstance(row, Mapping):
             continue
-        parent_key = _extract_compound_group_key(row)
+        parent_id = _compound_id(row)
         nested_found = False
         for nested_key in ("measurements", "activities", "bioactivities", "potency_records", "evidence"):
             nested = row.get(nested_key)
             if isinstance(nested, list):
                 nested_found = True
+                parent_targets = _target_scope(row)
                 for sub_idx, item in enumerate(nested):
                     if not isinstance(item, Mapping):
                         continue
                     merged = dict(item)
-                    if _extract_compound_group_key(merged) is None and parent_key is not None:
-                        merged["compound_id"] = parent_key
-                    accessions = row.get("target_accessions")
-                    if isinstance(accessions, list) and accessions:
-                        merged.setdefault("target_accessions", accessions)
-                        if not any(merged.get(k) for k in ("target_id", "target", "accession")):
-                            merged["target_id"] = accessions[0] if len(accessions) == 1 else "unspecified"
+                    if parent_id:
+                        if _compound_id(item) not in (None, parent_id):
+                            raise ValueError(f"Nested measurement contradicts compound ID {parent_id}")
+                        merged["parent_id"] = parent_id
+                    elif _extract_compound_group_key(item) is None:
+                        for key in ("inchikey", "InChIKey", "smiles", "label"):
+                            if row.get(key):
+                                merged[key] = row[key]
+                    targets = _target_scope(item) or parent_targets
+                    if parent_targets and not set(targets).issubset(parent_targets):
+                        raise ValueError(f"Measurement outside target scope of {parent_id}")
+                    if targets:
+                        merged["target_accessions"] = list(targets)
                     # The reviewed schema cites the individual readout in a nested reference.
                     # A compound-level PMID list can describe other readouts entirely.
                     ref = merged.get("reference")
@@ -183,7 +235,7 @@ def challenge_literature_consensus(
         raise ValueError(f"spread_fold_threshold must be finite and > 1.0, got {spread_fold_threshold}")
 
     flat = _flatten_potency_records(records)
-    grouped: dict[str, list[dict[str, Any]]] = {}
+    grouped: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
     for idx, row in enumerate(flat):
         comp_id = _extract_compound_group_key(row, fallback_id=f"compound_{idx}")
         if comp_id is None:
@@ -194,10 +246,12 @@ def challenge_literature_consensus(
         # Keep rows that carry at least one potency, publication, or assay-context signal.
         if pub_id is None and assay_ctx is None and potency_nm is None:
             continue
-        grouped.setdefault(comp_id, []).append(
+        targets = _target_scope(row)
+        grouped.setdefault((comp_id, targets), []).append(
             {
                 "row_index": row.get("_row_index", idx),
                 "compound_id": comp_id,
+                "target_accessions": list(targets),
                 "publication_id": pub_id,
                 "assay_context": assay_ctx,
                 "potency_nm": round(potency_nm, 6) if potency_nm is not None else None,
@@ -206,8 +260,7 @@ def challenge_literature_consensus(
         )
 
     conflict_counterexamples: list[dict[str, Any]] = []
-    for comp_id in sorted(grouped):
-        rows = grouped[comp_id]
+    for (comp_id, targets), rows in sorted(grouped.items()):
         if len(rows) < 2:
             continue
 
@@ -222,6 +275,7 @@ def challenge_literature_consensus(
                         "code": "SINGLE_SOURCE_AMPLIFICATION",
                         "severity": "warning",
                         "compound_id": comp_id,
+                        "target_accessions": list(targets),
                         "record_count": len(pub_rows),
                         "distinct_sources": distinct_pubs,
                         "message": (
@@ -247,6 +301,7 @@ def challenge_literature_consensus(
                     "code": "ASSAY_CONTEXT_CONFLICT",
                     "severity": "error",
                     "compound_id": comp_id,
+                    "target_accessions": list(targets),
                     "record_count": len(ctx_rows),
                     "assay_contexts": distinct_contexts,
                     "message": (
@@ -272,6 +327,7 @@ def challenge_literature_consensus(
                         "code": "POTENCY_SPREAD_CONFLICT",
                         "severity": "error",
                         "compound_id": comp_id,
+                        "target_accessions": list(targets),
                         "record_count": len(potency_rows),
                         "min_nm": round(min_v, 6),
                         "max_nm": round(max_v, 6),
@@ -288,7 +344,7 @@ def challenge_literature_consensus(
 
     return {
         "ok": len(conflict_counterexamples) == 0,
-        "compound_count": len(grouped),
+        "compound_count": len({cid for cid, _ in grouped}),
         "record_count": sum(len(v) for v in grouped.values()),
         "spread_fold_threshold": spread_fold_threshold,
         "conflict_count": len(conflict_counterexamples),
@@ -417,22 +473,36 @@ def _resolve_sdf_candidates(
     return found
 
 
+def _compound_aliases(row: Mapping[str, Any]) -> set[tuple[str, str]]:
+    aliases = {
+        ("label", str(row.get("label") or "").strip()),
+        ("smiles", _extract_smiles(row)),
+        ("inchikey", str(row.get("inchikey") or row.get("InChIKey") or "").strip()),
+    }
+    return {alias for alias in aliases if alias[1]}
+
+
 def _collect_bundle_evidence_rows(
     root: Path,
-    raw_compounds: Sequence[Mapping[str, Any]],
-    reviewed_candidates: Sequence[Mapping[str, Any]],
-) -> list[Mapping[str, Any]]:
+    compounds: Mapping[str, Mapping[str, Any]],
+    reviews: Mapping[str, Mapping[str, Any]],
+    targets: Sequence[str],
+    warnings: list[str],
+) -> list[dict[str, Any]]:
     # Native bundles separate structure identity (compounds/index.json) from
     # the curated measurements (evidence/reviewed.json). Join by ID, never by
     # display label. Do not count the index's summary PMID as another readout.
-    reviews = {
-        key: row
-        for row in reviewed_candidates
-        if (key := row.get("candidate_id") or row.get("parent_id") or row.get("compound_id"))
-    }
+    aliases: dict[tuple[str, str], set[str]] = defaultdict(set)
+    candidate_targets: dict[str, tuple[str, ...]] = {}
     evidence_rows: list[Mapping[str, Any]] = []
-    for row in raw_compounds:
-        review = reviews.get(row.get("candidate_id") or row.get("parent_id") or row.get("compound_id"))
+    for cid, row in compounds.items():
+        for alias in _compound_aliases(row):
+            aliases[alias].add(cid)
+        review = reviews.get(cid, {})
+        declared, reviewed = _target_scope(row), _target_scope(review)
+        if declared and reviewed and not set(reviewed).issubset(declared):
+            raise ValueError(f"Review contradicts target scope of {cid}")
+        candidate_targets[cid] = reviewed or declared
         if review and review.get("measurements"):
             combined = dict(row)
             combined["measurements"] = list(review["measurements"])
@@ -444,6 +514,7 @@ def _collect_bundle_evidence_rows(
             evidence_rows.append(combined)
         else:
             evidence_rows.append(row)
+    scopes: dict[tuple[str, str], set[str]] = {}
     for rel in (
         "evidence/activities.json",
         "evidence/measurements.json",
@@ -454,18 +525,75 @@ def _collect_bundle_evidence_rows(
         path = root / rel
         if not path.is_file():
             continue
-        try:
-            data = _read_json(path)
-        except (OSError, json.JSONDecodeError):
-            continue
+        data = _read_json(path)
         if isinstance(data, list):
             evidence_rows.extend(item for item in data if isinstance(item, Mapping))
         elif isinstance(data, Mapping):
+            if path.name == "dossier.json" and data.get("targets") and isinstance(data["targets"][0], Mapping):
+                # Recheck native bundles (including older reviews) against the
+                # actual collection. Legacy flat exports need no MolOrigin import.
+                from molorigin.workflows.review import reference_target_index
+
+                scopes = reference_target_index(data)
+                if not targets:
+                    targets = [t["accession"] for t in data["targets"]]
             for key in ("activities", "measurements", "potency_records", "bioactivities", "records"):
                 val = data.get(key)
                 if isinstance(val, list):
                     evidence_rows.extend(item for item in val if isinstance(item, Mapping))
-    return evidence_rows
+
+    def source_targets(ref: Mapping[str, Any], declared: tuple[str, ...]) -> tuple[str, ...]:
+        key = (ref.get("source"), str(ref.get("record_id") or ""))
+        scope = scopes.get(key)
+        if scope is None and (key[0] == "bindingdb" or (key[0] == "chembl" and key[1].isdigit())):
+            raise ValueError(f"Missing target provenance for {key[0]}:{key[1]}")
+        if scope is None:
+            return declared
+        matched = scope.intersection(declared) if declared else scope
+        if not matched:
+            raise ValueError(f"Target mismatch for {key[0]}:{key[1]}: {declared}")
+        return tuple(sorted(matched))
+
+    for cid, scope in candidate_targets.items():
+        if targets and not set(scope).issubset(targets):
+            raise ValueError(f"Candidate {cid} is outside the bundle target scope")
+        for ref in reviews.get(cid, {}).get("references", []):
+            source_targets(ref, scope)
+
+    resolved = []
+    for row in _flatten_potency_records(evidence_rows):
+        cid = _compound_id(row)
+        if cid is None:
+            matches = set()
+            for alias in _compound_aliases(row):
+                owners = aliases.get(alias, set())
+                if owners and alias[1] in compounds and alias[1] not in owners:
+                    raise ValueError(f"Compound alias collides with ID: {alias[1]}")
+                matches.update(owners)
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous compound aliases for {sorted(matches)}")
+            cid = next(iter(matches), None)
+        if cid is None:
+            continue
+        if cid not in compounds:
+            warnings.append(f"unknown_evidence_compound_id:{cid}")
+            continue
+        row["parent_id"] = cid
+        declared = candidate_targets[cid]
+        scope = _target_scope(row) or declared
+        if declared and not set(scope).issubset(declared):
+            raise ValueError(f"Measurement outside target scope of {cid}")
+        if row.get("reference") is not None:
+            scope = source_targets(row["reference"], scope)
+        if row.get("source") and row.get("record_id") is not None:
+            scope = source_targets(row, scope)
+        if targets and not set(scope).issubset(targets):
+            raise ValueError(f"Measurement for {cid} is outside the bundle target scope")
+        if scope:
+            row["target_accessions"] = list(scope)
+            row["target_id"] = scope[0] if len(scope) == 1 else "unspecified"
+        resolved.append(row)
+    return resolved
 
 
 def _extract_literature_measurements_from_row(
@@ -543,7 +671,6 @@ def _commit_origin_to_cat_to_ledger(
     targets: Sequence[str],
     receptors: Sequence[Mapping[str, Any]],
     compounds: Sequence[Mapping[str, Any]],
-    unresolved_compounds: Sequence[Mapping[str, Any]],
     retired_structures: Sequence[Mapping[str, Any]],
     evidence_rows: Sequence[Mapping[str, Any]],
     conflicts: Sequence[Mapping[str, Any]],
@@ -582,7 +709,7 @@ def _commit_origin_to_cat_to_ledger(
     candidates_added = 0
     candidates_existing = 0
     candidate_conflicts: list[str] = []
-    compound_lookup: dict[str, str] = {}
+    registered_ids: set[str] = set()
     compound_origin_struct: dict[str, str] = {}
 
     for comp in compounds:
@@ -598,6 +725,9 @@ def _commit_origin_to_cat_to_ledger(
         elif c_status == "conflict":
             candidate_conflicts.append(pid)
             continue
+        else:
+            continue
+        registered_ids.add(pid)
 
         if comp.get("sdf_path"):
             sdf_p = Path(str(comp["sdf_path"]))
@@ -607,28 +737,11 @@ def _commit_origin_to_cat_to_ledger(
                 )
                 attached_artifacts.append(art)
 
-        for alias in (
-            comp.get("parent_id"),
-            comp.get("candidate_id"),
-            comp.get("label"),
-            comp.get("smiles"),
-            comp.get("inchikey"),
-        ):
-            if isinstance(alias, str) and alias.strip():
-                compound_lookup.setdefault(alias.strip(), pid)
-
         orig = comp.get("origin")
         if isinstance(orig, Mapping):
             orig_sid = orig.get("structure_id") or orig.get("pdb_id")
             if isinstance(orig_sid, str) and orig_sid.strip():
                 compound_origin_struct[pid] = orig_sid.strip()
-
-    unresolved_keys: set[str] = set()
-    for unres in unresolved_compounds:
-        for k in ("candidate_id", "label"):
-            val = unres.get(k)
-            if isinstance(val, str) and val.strip():
-                unresolved_keys.add(val.strip())
 
     default_target = str(targets[0]) if len(targets) == 1 else "unspecified"
     existing_lit = {
@@ -647,18 +760,10 @@ def _commit_origin_to_cat_to_ledger(
     }
 
     recorded_measurement_ids: list[str] = []
-    flat_rows = _flatten_potency_records(evidence_rows)
-    for row in flat_rows:
-        raw_key = _extract_compound_group_key(row)
-        if raw_key is None or raw_key in unresolved_keys or raw_key in candidate_conflicts:
+    for row in evidence_rows:
+        parent_id = row["parent_id"]
+        if parent_id not in registered_ids:
             continue
-        parent_id = compound_lookup.get(raw_key)
-        if parent_id is None:
-            row_smiles = _extract_smiles(row)
-            if row_smiles and row_smiles in compound_lookup:
-                parent_id = compound_lookup[row_smiles]
-            else:
-                continue
 
         extracted_items = _extract_literature_measurements_from_row(row)
         if not extracted_items:
@@ -1132,7 +1237,7 @@ def build_origin_to_cat_manifest(
                 ]
                 for sdf_entry in comp_index.get("sdf") or []:
                     if isinstance(sdf_entry, Mapping) and sdf_entry.get("candidate_id"):
-                        cid = str(sdf_entry["candidate_id"])
+                        cid = str(sdf_entry["candidate_id"]).strip()
                         sdf_index_by_id.setdefault(cid, []).append(sdf_entry)
                         if sdf_entry.get("status") != "written":
                             warnings.append(
@@ -1166,10 +1271,18 @@ def build_origin_to_cat_manifest(
                 }
             )
 
-    for idx, row in enumerate(raw_compounds):
-        candidate_id = str(
-            row.get("candidate_id") or row.get("parent_id") or row.get("compound_id") or f"cand_{idx:04d}"
+    targets_list = [str(t) for t in (run_meta.get("targets") or [])]
+    try:
+        indexed = _index_candidates(raw_compounds, allow_generated=True)
+        reviews = _index_candidates(reviewed_candidates)
+        evidence_rows = _collect_bundle_evidence_rows(
+            root, indexed, reviews, targets_list, warnings
         )
+    except (OSError, ImportError, KeyError, TypeError, ValueError) as exc:
+        errors.append({"code": "INVALID_EVIDENCE_IDENTITY", "message": str(exc)})
+        indexed, evidence_rows = {}, []
+
+    for candidate_id, row in indexed.items():
         label = str(row.get("label") or candidate_id)
         identity_status = str(row.get("identity_status") or "").strip().lower()
         smiles = _extract_smiles(row)
@@ -1246,7 +1359,6 @@ def build_origin_to_cat_manifest(
         )
 
     # 3. VeriHarness Literature Consensus Challenger.
-    evidence_rows = _collect_bundle_evidence_rows(root, raw_compounds, reviewed_candidates)
     consensus_report = challenge_literature_consensus(
         evidence_rows,
         spread_fold_threshold=spread_fold_threshold,
@@ -1254,26 +1366,32 @@ def build_origin_to_cat_manifest(
     conflict_counterexamples = consensus_report["conflict_counterexamples"]
     # Keep MolOrigin's adjudication and the original comparison group even if
     # the caller selects a different threshold for the independent check.
-    by_candidate = {
-        finding["compound_id"]: finding
+    by_scope = {
+        (finding["compound_id"], tuple(finding["target_accessions"])): finding
         for finding in conflict_counterexamples
         if finding["code"] == "POTENCY_SPREAD_CONFLICT"
     }
     for conflict in reviewed_conflicts:
-        cid = str(conflict.get("candidate_id") or conflict.get("compound_id") or "").strip()
-        if not cid:
+        try:
+            cid = _compound_id(conflict)
+            if cid not in indexed:
+                raise ValueError(f"Unknown conflict compound ID: {cid}")
+            scope = _target_scope(conflict) or _target_scope(reviews.get(cid, indexed[cid]))
+        except ValueError as exc:
+            errors.append({"code": "INVALID_EVIDENCE_IDENTITY", "message": str(exc)})
             continue
-        if cid not in by_candidate:
+        if (cid, scope) not in by_scope:
             finding = {
                 "kind": "ARBITER_LITERATURE_CONFLICT",
                 "code": "MOLORIGIN_REVIEW_CONFLICT",
                 "severity": "warning",
                 "compound_id": cid,
+                "target_accessions": list(scope),
                 "message": "MolOrigin review flagged conflicting measurements.",
             }
             conflict_counterexamples.append(finding)
-            by_candidate[cid] = finding
-        by_candidate[cid].setdefault("reviewed_conflicts", []).append(conflict)
+            by_scope[cid, scope] = finding
+        by_scope[cid, scope].setdefault("reviewed_conflicts", []).append(conflict)
     if reviewed_conflicts:
         consensus_report.update(
             ok=not conflict_counterexamples,
@@ -1337,7 +1455,6 @@ def build_origin_to_cat_manifest(
         tsv_hash, tsv_bytes = sha256_file(tsv_path)
         library_tsv_info = {"path": str(tsv_path), "sha256": tsv_hash, "bytes": tsv_bytes}
 
-    targets_list = [str(t) for t in (run_meta.get("targets") or [])]
     ledger_commit: dict[str, Any] | None = None
     if ok and ledger_dir is not None:
         ledger_commit = _commit_origin_to_cat_to_ledger(
@@ -1346,7 +1463,6 @@ def build_origin_to_cat_manifest(
             targets=targets_list,
             receptors=receptors,
             compounds=compounds,
-            unresolved_compounds=unresolved_compounds,
             retired_structures=retired_structures,
             evidence_rows=evidence_rows,
             conflicts=conflict_counterexamples,

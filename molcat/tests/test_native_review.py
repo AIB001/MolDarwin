@@ -37,9 +37,13 @@ def test_partial_coverage_and_bounded_review():
     atoms = {r["candidate_id"]: to_molcat_evidence_atom(r) for r in report["ranked"]}
     assert atoms["private-second"]["metrics"]["score_sources"] == ["unidock_score"]
     assert atoms["private-third"]["metrics"]["score_sources"] == []
+    assert atoms["private-second"]["l0_passed"] is False
+    assert atoms["private-third"]["l0_passed"] is False
+    assert report["comparable_count"] == 1
+    assert report["zone_counts"]["reject_cheap"] == 2
     required, signals = inspect_report(report)
     assert not required
-    assert signals == set(REVIEW_SKILLS)
+    assert signals == set(REVIEW_SKILLS) - {"routing_saturated"}
     details = review_details(report, sorted(signals))
     assert set(details) == signals
     assert len(json.dumps(details).encode()) <= 600
@@ -107,6 +111,12 @@ def test_offline_score_cli_returns_native_report_or_input_error(tmp_path, capsys
     report = json.loads(capsys.readouterr().out)
     assert report["engine_coverage"]["fallback_rows"] == 1
     assert "partial_coverage" in inspect_report(report)[1]
+    data.write_text(json.dumps([{"candidate_id": "x", "unidock_score": -12}]))
+    panel = ["--require-engine", "unidock_score", "--require-engine", "gnina_cnn_affinity"]
+    assert main([*args, *panel]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["comparable_count"] == 0
+    assert report["ranked"][0]["missing_engines"] == ["gnina_cnn_affinity"]
     data.write_text(json.dumps([{"candidate_id": "x"}]))
     assert main(args) == 1
     assert json.loads(capsys.readouterr().err)["error"]["code"] == "INVALID_SCORE_INPUT"

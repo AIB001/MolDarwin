@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import math
 import re
 import shutil
 import sys
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -978,7 +979,7 @@ def enforce_invariant_vanishing_bond_lengths(hybrid_itp: str | Path) -> dict[str
 def audit_hybrid_topology_l0(hybrid_itp: str | Path) -> dict[str, Any]:
     """First-principles L0 pre-flight topology audit for alchemical hybrid ITPs.
 
-    Verifies four physical invariants required for unbiased RBFE free energies
+    Checks basic prerequisites for interpreting an RBFE transformation
     (Boresch & Karplus 1999; Mey et al., LiveCoMS 2020; Fleck et al., JCTC 2021):
       1. Boresch-Karplus dummy-bridge separability: every connected component of
          dummy atoms in State A (and State B) has at most ONE active (k > 0) bond
@@ -987,12 +988,15 @@ def audit_hybrid_topology_l0(hybrid_itp: str | Path) -> dict[str, Any]:
          in both State A and State B toggles force constant between 0 and > 0.
       3. Zero vanishing-bond zero-length cliffs: no bond with k = 0 has b0 = 0.
       4. Net charge conservation: |q_A - q_B| < 0.05 e and near-integer endpoint charge.
+      5. At least one shared, non-dummy heavy atom in the serialized topology.
     """
     path = Path(hybrid_itp).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Hybrid ITP not found: {path}")
 
     atoms: dict[int, tuple[bool, bool, float, float]] = {}  # idx -> (dumA, dumB, qA, qB)
+    shared_heavy_count = 0
+    invalid_atoms = False
     bonds: list[tuple[int, int, float, float, float, float]] = []
     section: str | None = None
 
@@ -1004,16 +1008,29 @@ def audit_hybrid_topology_l0(hybrid_itp: str | Path) -> dict[str, Any]:
             section = code[1:-1].strip().lower()
             continue
         parts = code.split()
-        if section == "atoms" and len(parts) >= 8:
+        if section == "atoms":
+            if len(parts) not in (8, 11):
+                invalid_atoms = True
+                continue
             try:
                 idx = int(parts[0])
                 t_a = parts[1]
                 q_a = float(parts[6])
+                m_a = float(parts[7])
                 t_b = parts[8] if len(parts) >= 11 else t_a
                 q_b = float(parts[9]) if len(parts) >= 11 else q_a
+                m_b = float(parts[10]) if len(parts) >= 11 else m_a
             except ValueError:
+                invalid_atoms = True
                 continue
-            atoms[idx] = (t_a.upper().startswith("DUM"), t_b.upper().startswith("DUM"), q_a, q_b)
+            if (idx <= 0 or idx in atoms or min(m_a, m_b) <= 0
+                    or not all(math.isfinite(v) for v in (q_a, q_b, m_a, m_b))):
+                invalid_atoms = True
+                continue
+            dummy_a, dummy_b = t_a.upper().startswith("DUM"), t_b.upper().startswith("DUM")
+            atoms[idx] = (dummy_a, dummy_b, q_a, q_b)
+            if not dummy_a and not dummy_b and min(m_a, m_b) > 4.0:
+                shared_heavy_count += 1
         elif section == "bonds" and len(parts) >= 5:
             try:
                 i, j = int(parts[0]), int(parts[1])
@@ -1088,6 +1105,12 @@ def audit_hybrid_topology_l0(hybrid_itp: str | Path) -> dict[str, Any]:
             zero_length_vanishing_bonds.append([i, j])
 
     reasons: list[str] = []
+    if not atoms or invalid_atoms:
+        reasons.append("MISSING_OR_INVALID_HYBRID_ATOMS")
+    if not shared_heavy_count:
+        reasons.append("NO_MAPPED_REAL_HEAVY_ATOM")
+    if any(abs(q - round(q)) >= 0.05 for q in (q_a_tot, q_b_tot)):
+        reasons.append("NONINTEGER_ENDPOINT_CHARGE")
     if dummy_bridges:
         reasons.append(f"BORESCH_KARPLUS_DUMMY_BRIDGE:{len(dummy_bridges)}")
     if teleported_real_bonds:
@@ -1101,6 +1124,7 @@ def audit_hybrid_topology_l0(hybrid_itp: str | Path) -> dict[str, Any]:
         "schema": FEP_TOPOLOGY_L0_SCHEMA,
         "path": str(path),
         "n_atoms": len(atoms),
+        "n_shared_heavy_atoms": shared_heavy_count,
         "n_dummy_atoms": sum(1 for v in atoms.values() if v[0] or v[1]),
         "q_state_a": round(q_a_tot, 4),
         "q_state_b": round(q_b_tot, 4),
@@ -1791,30 +1815,36 @@ def recommend_fep_windows(
 
 def solve_cycle_closure_mle(
     edges: Sequence[Mapping[str, Any]],
+    *,
+    anchor: str | None = None,
 ) -> dict[str, Any]:
     """Variance-weighted maximum-likelihood (DiffNet / WLS) cycle-closure solver.
 
     Solves ``min_g sum_e w_e * ((g[to_e] - g[from_e]) - ddg_e)^2`` subject to
     ``mean(g) = 0``, where ``w_e = 1 / max(err_e, 0.05)^2``. Returns globally
     consistent per-ligand ``dg_mle``, reconciled per-edge ``ddg_mle``, and
-    cycle-closure residuals.
+    cycle-closure residuals. When an anchor is supplied, report contrasts to
+    that ligand with the full covariance of the fitted difference.
     """
     valid: list[tuple[str, str, float, float]] = []
     ligs_set: set[str] = set()
     for e in edges:
+        if any(e.get(k, True) is not True for k in ("converged", "l0_passed", "quality_passed")):
+            continue
         fa = e.get("from_id") or e.get("ligand_a")
         fb = e.get("to_id") or e.get("ligand_b")
         ddg = e.get("pred_ddg_kcal_mol", e.get("ddg_kcal_mol"))
-        err = e.get("pred_ddg_err_kcal_mol", e.get("ddg_err_kcal_mol", 0.15))
+        err = e.get("pred_ddg_err_kcal_mol", e.get("ddg_err_kcal_mol", e.get("uncertainty_kcal_mol")))
         if not fa or not fb or ddg is None:
             continue
         try:
             ddg_f = float(ddg)
-            err_f = max(0.05, float(err) if err is not None else 0.15)
+            err_f = float(err)
         except (TypeError, ValueError):
             continue
-        if not math.isfinite(ddg_f):
+        if not math.isfinite(ddg_f) or not math.isfinite(err_f) or err_f <= 0:
             continue
+        err_f = max(0.05, err_f)
         fa_s, fb_s = str(fa), str(fb)
         valid.append((fa_s, fb_s, ddg_f, err_f))
         ligs_set.add(fa_s)
@@ -1822,7 +1852,7 @@ def solve_cycle_closure_mle(
 
     ligands = sorted(ligs_set)
     n = len(ligands)
-    if n < 2 or not valid:
+    if n < 2 or not valid or (anchor is not None and anchor not in ligs_set):
         return {
             "ok": False,
             "n_ligands": n,
@@ -1863,8 +1893,8 @@ def solve_cycle_closure_mle(
     for col in range(m):
         piv = max(range(col, m), key=lambda r: abs(inv_aug[r][col]))
         if abs(inv_aug[piv][col]) < 1e-12:
-            # Disconnected graph fallback: anchor each component lightly
-            inv_aug[col][col] = 1e-9
+            return {"ok": False, "n_ligands": n, "n_edges": len(valid), "ligands": {},
+                    "edges": [], "chi2": None, "max_residual_kcal_mol": None}
         else:
             inv_aug[col], inv_aug[piv] = inv_aug[piv], inv_aug[col]
         diag = inv_aug[col][col]
@@ -1877,15 +1907,18 @@ def solve_cycle_closure_mle(
 
     cov = [[inv_aug[r][m + c] for c in range(n)] for r in range(n)]
     g = [sum(cov[r][c] * b[c] for c in range(n)) for r in range(n)]
-    g_mean = sum(g) / n
+    g_mean = sum(g) / n if anchor is None else g[idx[anchor]]
     g = [v - g_mean for v in g]
 
     lig_out: dict[str, dict[str, float]] = {}
     for lid, i in idx.items():
-        var = max(0.0, cov[i][i])
+        var = cov[i][i]
+        if anchor is not None:
+            j = idx[anchor]
+            var += cov[j][j] - 2.0 * cov[i][j]
         lig_out[lid] = {
             "dg_mle_kcal_mol": round(g[i], 4),
-            "dg_mle_err_kcal_mol": round(math.sqrt(var), 4),
+            "dg_mle_err_kcal_mol": round(math.sqrt(max(0.0, var)), 6),
         }
 
     edge_out: list[dict[str, Any]] = []
@@ -1983,25 +2016,147 @@ def _gro_com_and_pocket_counts(
     }
 
 
+FEP_CHARGE_TOLERANCE = 1e-3
+
+
+def fep_hybrid_charge_delta(hybrid_itp: Path) -> tuple[float, float, float]:
+    """Read PRISM's explicit A/B atom charges without treating unknown rows as neutral."""
+    atoms: dict[int, tuple[float, float]] = {}
+    section = None
+    for line_no, raw in enumerate(hybrid_itp.read_text(encoding="utf-8").splitlines(), 1):
+        code = raw.partition(";")[0].strip()
+        if not code:
+            continue
+        if code.startswith("#"):
+            raise ValueError(f"Unresolved hybrid directive at {hybrid_itp}:{line_no}")
+        if code.startswith("[") and code.endswith("]"):
+            section = code[1:-1].strip().lower()
+            if section == "atoms" and atoms:
+                raise ValueError(f"Multiple hybrid atom sections in {hybrid_itp}")
+            continue
+        if section != "atoms":
+            continue
+        fields = code.split()
+        try:
+            if len(fields) not in (8, 11):
+                raise ValueError("incomplete A/B parameters")
+            index = int(fields[0])
+            qa = float(fields[6])
+            qb = float(fields[9]) if len(fields) == 11 else qa
+            if index < 1 or index in atoms or not (math.isfinite(qa) and math.isfinite(qb)):
+                raise ValueError("invalid index or charge")
+            if not all(0 < float(mass) < math.inf for mass in fields[7::3]):
+                raise ValueError("invalid atom mass")
+        except ValueError as exc:
+            raise ValueError(f"Invalid hybrid atom at {hybrid_itp}:{line_no}: {exc}") from exc
+        atoms[index] = (qa, qb)
+    if not atoms:
+        raise ValueError(f"Missing hybrid atoms in {hybrid_itp}")
+    q_a = math.fsum(a for a, _ in atoms.values())
+    q_b = math.fsum(b for _, b in atoms.values())
+    if not math.isfinite(q_b - q_a):
+        raise ValueError(f"Non-finite hybrid charge change in {hybrid_itp}")
+    return q_a, q_b, q_b - q_a
+
+
+def fep_coion_artifacts(leg_dir: Path) -> list[str]:
+    """Detect a legacy co-ion even if its metadata was removed."""
+    names = ("coion_metadata.json", "alchemical_coion.itp", "alchemical_coion_atomtypes.itp")
+    found = [name for name in names if (leg_dir / name).exists() or (leg_dir / name).is_symlink()]
+    top = leg_dir / "topol.top"
+    if top.exists() or top.is_symlink():
+        for line in top.read_text(encoding="utf-8").splitlines():
+            if re.search(r"\bALCH_(?:NA|CL)\b|alchemical_coion", line.partition(";")[0], re.I):
+                found.append(top.name)
+                break
+    return found
+
+
+def _audit_fep_charge(root: Path, hybrid_itp: Path, repeat: int) -> dict[str, Any]:
+    # Legacy receipts describe the ion delta, not the resolved box charges at A and B.
+    # No receipt can authorize a charge-changing edge under this protocol.
+    flags: list[str] = []
+    delta = None
+    try:
+        _, _, delta = fep_hybrid_charge_delta(hybrid_itp)
+    except (OSError, ValueError, OverflowError) as exc:
+        flags.append(f"INVALID_HYBRID_CHARGES({exc})")
+    charge_change = delta is not None and abs(delta) > FEP_CHARGE_TOLERANCE
+    if charge_change:
+        flags.append(f"UNSUPPORTED_FEP_CHARGE_CHANGE({delta:+.6g})")
+
+    legs: dict[str, dict[str, Any]] = {}
+    for name in ("bound", "unbound"):
+        leg = _fep_repeat_dir(root, name, repeat)
+        path = leg / "coion_metadata.json"
+        info: dict[str, Any] = {"path": str(path)}
+        legs[name] = info
+        try:
+            if not leg.is_dir():
+                info["status"] = "missing_leg"
+                flags.append(f"MISSING_FEP_LEG({name},repeat={repeat})")
+                continue
+            info["artifacts"] = fep_coion_artifacts(leg)
+            if path.name not in info["artifacts"]:
+                info["status"] = "missing"
+                continue
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict) or meta.get("leg") != name:
+                raise ValueError(f"Expected a {name} co-ion record")
+            json.dumps(meta, allow_nan=False)
+            info.update(status="unsupported", metadata=meta)
+        except OSError as exc:
+            info.update(status="unreadable", error=str(exc))
+        except (ValueError, RecursionError) as exc:
+            info.update(status="invalid", error=str(exc))
+
+    has_coion = any(info.get("artifacts") for info in legs.values())
+    if has_coion:
+        flags.append("UNSUPPORTED_FEP_COION")
+    for name, info in legs.items():
+        if info["status"] == "missing" and not (charge_change or has_coion):
+            info["status"] = "not_required"
+        elif info["status"] in ("missing", "invalid", "unreadable"):
+            flags.append(f"COION_METADATA_{info['status'].upper()}({name})")
+    return {
+        "protocol": "charge_preserving_only",
+        "passed": not flags,
+        "flags": flags,
+        "ligand_delta_q": delta,
+        "legs": legs,
+    }
+
+
 def audit_fep_physics_l0_plus(
     edge_dir: str | Path,
     *,
+    repeat: int = 1,
     expected_cofactor: bool = False,
     max_ligand_drift_angstrom: float = 3.5,
 ) -> dict[str, Any]:
     """L0+ physics quality auditor for an FEP edge (water, cofactor, drift, complexity, stability)."""
     ed = Path(edge_dir)
-    fep_root = ed / "GMX_PROLIG_FEP" if (ed / "GMX_PROLIG_FEP").is_dir() else ed
+    fep_root = (
+        ed / "GMX_PROLIG_FEP"
+        if (ed / "GMX_PROLIG_FEP").is_dir() and not (ed / "bound").is_dir()
+        else ed
+    )
     flags: list[str] = []
 
     hyb_itp = fep_root / "common" / "hybrid" / "hybrid.itp"
-    complexity = recommend_fep_windows(hyb_itp)
+    if not hyb_itp.is_file():
+        hyb_itp = fep_root / "hybrid.itp"
+    charge_audit = _audit_fep_charge(fep_root, hyb_itp, repeat)
+    flags.extend(charge_audit["flags"])
+    delta = charge_audit["ligand_delta_q"]
+    complexity = recommend_fep_windows(hyb_itp) if delta is not None else {}
+    complexity["delta_q"] = round(abs(delta), 4) if delta is not None else None
     if complexity.get("bridge_recommended"):
         flags.append(
             f"LARGE_PERTURBATION_BRIDGE_RECOMMENDED(n_dummy={complexity['n_dummy_atoms']},n_heavy={complexity['n_perturbed_heavy']})"
         )
 
-    bound_rep = fep_root / "bound" / "repeat1"
+    bound_rep = _fep_repeat_dir(fep_root, "bound", repeat)
     ref_gro = bound_rep / "build" / "npt.gro"
     if not ref_gro.is_file():
         ref_gro = bound_rep / "input" / "conf.gro"
@@ -2042,13 +2197,6 @@ def audit_fep_physics_l0_plus(
     if barostat_warnings > 5:
         flags.append(f"BAROSTAT_OSCILLATION_WARNINGS({barostat_warnings})")
 
-    coion_meta: dict[str, Any] | None = None
-    for cand_coion in (bound_rep / "coion_metadata.json", fep_root / "bound" / "coion_metadata.json"):
-        if cand_coion.is_file():
-            with contextlib.suppress(Exception):
-                coion_meta = json.loads(cand_coion.read_text(encoding="utf-8"))
-            break
-
     return {
         "schema": "md-fep-physics-l0-plus-audit/1",
         "passed": len([f for f in flags if not f.startswith("LARGE_PERTURBATION")]) == 0,
@@ -2057,8 +2205,9 @@ def audit_fep_physics_l0_plus(
         "pocket_water_count_8A": ref_info.get("pocket_water_count_8A"),
         "cofactor_resnames": cofactors,
         "cofactor_present": bool(cofactors),
-        "coion_applied": bool(coion_meta is not None),
-        "coion_metadata": coion_meta,
+        "charge_audit": charge_audit,
+        "coion_applied": False if charge_audit["passed"] else None,
+        "coion_metadata": charge_audit["legs"]["bound"].get("metadata"),
         "max_endstate_ligand_drift_angstrom": round(max_drift_a, 3) if max_drift_a is not None else None,
         "lincs_warnings": lincs_warnings,
         "barostat_warnings": barostat_warnings,
@@ -3575,9 +3724,9 @@ def _find_window_xvg(window_dir: Path) -> Path | None:
 
 
 def _parse_dhdl_xvg_stdlib(xvg_path: Path) -> dict[str, Any]:
-    """Parse GROMACS ``dhdl.xvg`` headers (``@ s* legend``, ``@ yaxis``) and numerical rows."""
+    """Read one fixed-state GROMACS XVG, converting declared energies to kcal/mol."""
     legends: dict[int, str] = {}
-    yaxis = "(kJ/mol)"
+    axes: list[str] = []
     subtitle = ""
     rows: list[list[float]] = []
 
@@ -3588,14 +3737,19 @@ def _parse_dhdl_xvg_stdlib(xvg_path: Path) -> dict[str, Any]:
         if s.startswith("@"):
             m_ser = _XVG_SERIES_RE.match(s)
             if m_ser:
-                legends[int(m_ser.group(1))] = m_ser.group(2)
+                series = int(m_ser.group(1))
+                if series in legends:
+                    raise ValueError(f"Duplicate XVG legend s{series} in {xvg_path}")
+                legends[series] = m_ser.group(2)
                 continue
             m_y = _XVG_YAXIS_RE.match(s)
             if m_y:
-                yaxis = m_y.group(1)
+                axes.append(m_y.group(1))
                 continue
             m_sub = _XVG_SUBTITLE_RE.match(s)
             if m_sub:
+                if subtitle and subtitle != m_sub.group(1):
+                    raise ValueError(f"Conflicting temperature or state subtitles in {xvg_path}")
                 subtitle = m_sub.group(1)
             continue
 
@@ -3604,8 +3758,9 @@ def _parse_dhdl_xvg_stdlib(xvg_path: Path) -> dict[str, Any]:
             vals = [float(tok) for tok in parts]
         except ValueError as exc:
             raise ValueError(f"Invalid numerical row in {xvg_path}: {raw_line!r}") from exc
-        if vals:
-            rows.append(vals)
+        if not all(map(math.isfinite, vals)):
+            raise ValueError(f"Nonfinite XVG data in {xvg_path}")
+        rows.append(vals)
 
     if not rows:
         raise ValueError(f"No data rows found in {xvg_path}")
@@ -3616,19 +3771,24 @@ def _parse_dhdl_xvg_stdlib(xvg_path: Path) -> dict[str, Any]:
         if len(row) != n_cols:
             raise ValueError(f"Inconsistent column count in {xvg_path} row {idx}: {len(row)} vs {n_cols}")
 
-    unit_to_kcal = 1.0 if "kcal" in yaxis.lower() else (1.0 / KJ_PER_KCAL)
-    scaled_rows = [
-        [row[0], *(v * unit_to_kcal for v in row[1:])]
-        for row in rows
-    ]
+    if set(legends) != set(range(n_cols - 1)):
+        raise ValueError(f"Missing or out-of-range XVG series legend in {xvg_path}")
+    unit = _xvg_energy_unit(axes, legends, xvg_path)
+    if unit == "kJ/mol":
+        for row in rows:
+            row[1:] = [v / KJ_PER_KCAL for v in row[1:]]
+
+    temperature, state_from_sub, components, sampled = _xvg_subtitle(subtitle, xvg_path)
 
     dhdl_cols: list[tuple[int, str, float | None]] = []
     delta_h_cols: list[tuple[int, str, tuple[float, ...] | None, int | None]] = []
 
     for s_idx in range(n_cols - 1):
         col_idx = s_idx + 1
-        leg = legends.get(s_idx, "")
-        low = leg.strip().lower()
+        leg = legends[s_idx]
+        low = re.sub(r"[\[(]?\s*k(?:j|cal)\s*/\s*mol\s*[\])]?$", "", leg.strip().lower()).strip()
+        if low.startswith("thermodynamic state"):
+            raise ValueError(f"Variable-state XVG is not a fixed window: {xvg_path}")
         if low.startswith("pv"):
             continue
         is_deriv = any(tok in low for tok in ("dh/d", "dv/d", "dvpot/d", "dekin/d"))
@@ -3636,38 +3796,132 @@ def _parse_dhdl_xvg_stdlib(xvg_path: Path) -> dict[str, Any]:
             tok in low
             for tok in ("\\xd", "delta h", "deltah", "\\delta h", "δh", "Δh".lower(), "dh to", "dh (", "dh(")
         )
-        if not legends and s_idx == 0:
-            is_deriv = True
-
         if is_deriv:
-            nums = [float(x) for x in _FLOAT_TOKEN_RE.findall(leg)]
-            lam_val = nums[-1] if nums else None
+            lam_val = None
+            if "=" in low:
+                values = _xvg_lambda_tuple(low.partition("=")[2], xvg_path)
+                if len(values) != 1:
+                    raise ValueError(f"Expected a single derivative lambda in {xvg_path}: {leg}")
+                lam_val = values[0]
             dhdl_cols.append((col_idx, leg, lam_val))
         elif is_delta:
-            state_match = re.search(r"(?:lambda_|state\s*)(\d+)", low)
-            explicit_state = int(state_match.group(1)) if state_match else None
-            # Strip trailing state/index markers before extracting float vector if state_match hit
-            cleaned_leg = re.sub(r"\\?lambda_\d+", "", leg, flags=re.IGNORECASE)
-            nums = tuple(float(x) for x in _FLOAT_TOKEN_RE.findall(cleaned_leg))
-            delta_h_cols.append((col_idx, leg, nums if nums else None, explicit_state))
+            target, explicit_state = _xvg_delta_target(low, xvg_path)
+            delta_h_cols.append((col_idx, leg, target, explicit_state))
 
     if not dhdl_cols and not delta_h_cols:
-        # Fallback: first observable column is dH/dlambda
-        dhdl_cols.append((1, legends.get(0, "dH/dlambda"), None))
+        raise ValueError(f"Missing work and derivative legends in {xvg_path}")
 
-    state_from_sub: int | None = None
-    sub_state_m = re.search(r"state\s+(\d+)", subtitle, re.IGNORECASE)
-    if sub_state_m:
-        state_from_sub = int(sub_state_m.group(1))
+    # Tuple coordinates follow the subtitle's component order, not series order.
+    names = tuple(_xvg_component(leg) for _, leg, _ in dhdl_cols)
+    if any(names):
+        if not all(names) or len(set(names)) != len(names):
+            raise ValueError(f"Ambiguous derivative components in {xvg_path}")
+        if components:
+            if set(components) != set(names):
+                raise ValueError(f"Inconsistent lambda components in {xvg_path}")
+            dhdl_cols = [dhdl_cols[names.index(name)] for name in components]
+        else:
+            components = names
+    if not sampled:
+        sampled = tuple(v for _, _, v in dhdl_cols if v is not None)
+    if not sampled or (dhdl_cols and len(dhdl_cols) != len(sampled)):
+        raise ValueError(f"Missing or incomplete sampled lambda state in {xvg_path}")
+    for i, (_, _, value) in enumerate(dhdl_cols):
+        if value is not None and sampled[i] != value:
+            raise ValueError(f"Conflicting sampled lambda state in {xvg_path}")
 
     return {
         "path": str(xvg_path),
-        "rows": scaled_rows,
+        "rows": rows,
         "n_cols": n_cols,
         "dhdl_cols": dhdl_cols,
         "delta_h_cols": delta_h_cols,
         "subtitle_state": state_from_sub,
+        "sampled_lambda": sampled,
+        "lambda_components": components,
+        "energy_unit": unit,
+        "temperature": temperature,
     }
+
+
+def _xvg_energy_unit(axes: Sequence[str], legends: Mapping[int, str], path: Path) -> str:
+    """A common axis or every individual series must specify the same energy unit."""
+    unit_re = re.compile(r"\b(?:[a-z]+\s*/\s*mol|kcal|kj|kt|cal|j|ev)\b", re.I)
+    units: set[str] = set()
+    for label in [*axes, *legends.values()]:
+        declared = {re.sub(r"\s", "", u.lower()) for u in unit_re.findall(label)}
+        if not declared and (not axes or label in axes):
+            raise ValueError(f"Missing XVG energy unit in {path}: {label}")
+        units.update(declared)
+    if units == {"kj/mol"}:
+        return "kJ/mol"
+    if units == {"kcal/mol"}:
+        return "kcal/mol"
+    raise ValueError(f"Conflicting or unsupported XVG energy units {sorted(units)} in {path}")
+
+
+def _xvg_lambda_tuple(text: str, path: Path) -> tuple[float, ...]:
+    """Parse the complete coordinate, never a numeric substring of a malformed label."""
+    text = text.strip()
+    if text.startswith("(") and text.endswith(")"):
+        text = text[1:-1]
+    parts = [token.strip() for token in text.split(",")]
+    if not all(_FLOAT_TOKEN_RE.fullmatch(token) for token in parts):
+        raise ValueError(f"Invalid lambda state {text!r} in {path}")
+    values = tuple(map(float, parts))
+    if not all(0 <= value <= 1 for value in values):
+        raise ValueError(f"Out-of-range lambda state {text!r} in {path}")
+    return values
+
+
+def _xvg_component(legend: str) -> str:
+    component = re.search(r"\b[a-z]+-lambda\b", legend.lower())
+    return component[0] if component else ""
+
+
+def _xvg_subtitle(
+    subtitle: str, path: Path
+) -> tuple[float | None, int | None, tuple[str, ...], tuple[float, ...]]:
+    text = subtitle.lower().replace(r"\xl\f{}", "lambda")
+    temperature = None
+    temp_key = r"\b(?:t|temperature)\s*[:=]\s*"
+    temp = re.search(temp_key, text)
+    if temp:
+        reading = re.match(
+            rf"({_FLOAT_TOKEN_RE.pattern})\s*(?:\(\s*k\s*\)|k\b|(?=$|lambda\b|state\b))", text[temp.end() :]
+        )
+        if not reading or not 0 < float(reading[1]) < math.inf:
+            raise ValueError(f"Invalid XVG temperature in {path}: {subtitle}")
+        temperature = float(reading[1])
+        text = text[: temp.start()] + text[temp.end() + reading.end() :]
+        if re.search(temp_key, text):
+            raise ValueError(f"Ambiguous XVG temperature in {path}: {subtitle}")
+
+    state = re.search(r"\bstate\s*(\d+)(?=\s|:|$)\s*:?", text)
+    if len(re.findall(r"\bstate(?=\b|\d)", text)) != int(state is not None):
+        raise ValueError(f"Invalid or ambiguous XVG state in {path}: {subtitle}")
+    if state:
+        text = text[state.end() :].strip()
+    components = tuple(re.findall(r"\b[a-z]+-lambda\b", text))
+    values = ()
+    if "=" in text or (state and text):
+        values = _xvg_lambda_tuple(text.split("=", 1)[-1], path)
+    if components and (len(set(components)) != len(components) or len(components) != len(values)):
+        raise ValueError(f"Ambiguous lambda components in {path}: {subtitle}")
+    return temperature, int(state[1]) if state else None, components, values
+
+
+def _xvg_delta_target(label: str, path: Path) -> tuple[tuple[float, ...] | None, int | None]:
+    # A state number is an index, not an extra coordinate in the lambda tuple.
+    text = re.split(r"\bto\b", label, maxsplit=1)[-1].strip()
+    text = re.sub(r"^(?:\\xd\\f\{\}h|\\?delta\s*h|dh|\u03b4h)\s*", "", text)
+    state = re.search(r"\b(?:lambda_|state\s*)(\d+)(?=\s|:|\)|$)", text)
+    if state:
+        text = (text[: state.start()] + text[state.end() :]).replace("()", "").strip(" :")
+        if not text:
+            return None, int(state[1])
+    text = re.sub(r"^(?:lambda|[a-z]+-lambda)\s*=\s*", "", text)
+    return _xvg_lambda_tuple(text, path), int(state[1]) if state else None
 
 
 def _resolve_target_delta_col(
@@ -3682,37 +3936,20 @@ def _resolve_target_delta_col(
     delta_cols: Sequence[tuple[int, str, tuple[float, ...] | None, int | None]] = parsed_win[
         "delta_h_cols"
     ]
-    if not delta_cols:
-        return None
-    if len(delta_cols) == n_windows:
-        return delta_cols[target_idx][0]
-    for col_idx, _leg, _nums, explicit_state in delta_cols:
-        if explicit_state == target_idx:
-            return col_idx
-    target_vec = window_lambdas[target_idx]
-    best_col: int | None = None
-    best_dist = 1e-3
-    for col_idx, _leg, nums, _st in delta_cols:
-        if nums is None or len(nums) != len(target_vec):
-            continue
-        dist = max(abs(a - b) for a, b in zip(nums, target_vec, strict=True))
-        if dist < best_dist:
-            best_dist = dist
-            best_col = col_idx
-    if best_col is not None:
-        return best_col
-    # Relative neighbor ordering when calc-lambda-neighbors = 1 (left, self, right or left, right)
-    if win_idx == 0 and target_idx == 1 and len(delta_cols) >= 1:
-        # Either [self=0, right] or [right]
-        for col_idx, _, _, _ in delta_cols:
-            if any(abs(r[col_idx]) > 1e-12 for r in parsed_win["rows"][:10]):
-                return col_idx
-        return delta_cols[-1][0]
-    if win_idx == n_windows - 1 and target_idx == n_windows - 2 and len(delta_cols) >= 1:
-        return delta_cols[0][0]
-    if len(delta_cols) in {2, 3} and abs(target_idx - win_idx) == 1:
-        return delta_cols[0][0] if target_idx < win_idx else delta_cols[-1][0]
-    return None
+    states = {vec: i for i, vec in enumerate(window_lambdas)}
+    if len(states) != n_windows:
+        raise ValueError("Missing or ambiguous sampled lambda states")
+    by_state: dict[int, int] = {}
+    for col_idx, label, vector, explicit in delta_cols:
+        target = states.get(vector) if vector is not None else explicit
+        if target is None or not 0 <= target < n_windows:
+            raise ValueError(f"Unknown BAR target state in window {win_idx}: {label}")
+        if explicit is not None and explicit != target:
+            raise ValueError(f"Conflicting BAR target state in window {win_idx}: {label}")
+        if target in by_state:
+            raise ValueError(f"Ambiguous BAR target state {target} in window {win_idx}")
+        by_state[target] = col_idx
+    return by_state.get(target_idx)
 
 
 def _estimate_leg_from_sliced_rows(
@@ -3724,14 +3961,14 @@ def _estimate_leg_from_sliced_rows(
 ) -> dict[str, Any]:
     """Compute leg ΔG (kcal/mol) and per-pair overlaps on a given slice of rows per window."""
     k_win = len(parsed_windows)
+    if k_win < 2 or len(window_lambdas) != k_win or len(sliced_rows_per_win) != k_win:
+        raise ValueError("Missing FEP windows or sampled states")
     kt_kcal = R_KCAL_MOL_K * float(temp_k)
     beta = 1.0 / kt_kcal
 
     # 1. Thermodynamic Integration (TI) across all derivative components (if present)
-    has_ti = all(bool(w["dhdl_cols"]) for w in parsed_windows)
-    n_comp = len(parsed_windows[0]["dhdl_cols"]) if has_ti else 0
-    if has_ti and any(len(w["dhdl_cols"]) != n_comp for w in parsed_windows):
-        has_ti = False
+    n_comp = len(window_lambdas[0])
+    has_ti = all(len(w["dhdl_cols"]) == n_comp for w in parsed_windows)
 
     dg_ti = 0.0
     ti_overlaps: list[float] = []
@@ -3747,15 +3984,9 @@ def _estimate_leg_from_sliced_rows(
                 col_b = parsed_windows[k + 1]["dhdl_cols"][c_idx][0]
                 mean_a = sum(r[col_a] for r in rows_a) / len(rows_a)
                 mean_b = sum(r[col_b] for r in rows_b) / len(rows_b)
-                d_lam = (
-                    (lam_b[c_idx] - lam_a[c_idx])
-                    if c_idx < len(lam_a) and c_idx < len(lam_b)
-                    else (1.0 / max(1, k_win - 1))
-                )
+                d_lam = lam_b[c_idx] - lam_a[c_idx]
                 dg_ti += 0.5 * (mean_a + mean_b) * d_lam
                 pair_d_lam_norm += abs(d_lam)
-            col0_a = parsed_windows[k]["dhdl_cols"][0][0]
-            col0_b = parsed_windows[k + 1]["dhdl_cols"][0][0]
             sum_a = [
                 sum(r[col_info[0]] for col_info in parsed_windows[k]["dhdl_cols"]) for r in rows_a
             ]
@@ -3763,7 +3994,6 @@ def _estimate_leg_from_sliced_rows(
                 sum(r[col_info[0]] for col_info in parsed_windows[k + 1]["dhdl_cols"])
                 for r in rows_b
             ]
-            _ = (col0_a, col0_b)
             ti_overlaps.append(
                 _gaussian_dhdl_overlap(
                     sum_a,
@@ -3773,8 +4003,19 @@ def _estimate_leg_from_sliced_rows(
                 )
             )
 
+    # TI-only output is valid, but it cannot repair an incomplete BAR leg.
+    if not any(w["delta_h_cols"] for w in parsed_windows):
+        if not has_ti:
+            raise ValueError("Missing BAR work and incomplete TI derivatives in XVG files")
+        return {
+            "estimator": "TI_stdlib",
+            "dg_kcal_mol": dg_ti,
+            "dg_ti_kcal_mol": dg_ti,
+            "adjacent_lambda_overlap": ti_overlaps,
+            "overlap_min": min(ti_overlaps),
+        }
+
     # 2. Bennett Acceptance Ratio (BAR) + exact 2-state MBAR overlap across adjacent pairs
-    has_bar = True
     dg_bar = 0.0
     bar_overlaps: list[float] = []
     for k in range(k_win - 1):
@@ -3793,31 +4034,20 @@ def _estimate_leg_from_sliced_rows(
             window_lambdas=window_lambdas,
         )
         if f_col is None or r_col is None:
-            has_bar = False
-            break
+            raise ValueError(f"Missing BAR target state for adjacent windows {k} and {k + 1}")
         wf = [beta * r[f_col] for r in sliced_rows_per_win[k]]
         wr = [beta * r[r_col] for r in sliced_rows_per_win[k + 1]]
         df_kt, ov = _solve_bar_pair_kt(wf, wr)
         dg_bar += df_kt * kt_kcal
         bar_overlaps.append(ov)
 
-    if has_bar:
-        return {
-            "estimator": "BAR_stdlib",
-            "dg_kcal_mol": dg_bar,
-            "dg_ti_kcal_mol": dg_ti if has_ti else None,
-            "adjacent_lambda_overlap": bar_overlaps,
-            "overlap_min": min(bar_overlaps) if bar_overlaps else 0.0,
-        }
-    if has_ti:
-        return {
-            "estimator": "TI_stdlib",
-            "dg_kcal_mol": dg_ti,
-            "dg_ti_kcal_mol": dg_ti,
-            "adjacent_lambda_overlap": ti_overlaps,
-            "overlap_min": min(ti_overlaps) if ti_overlaps else 0.0,
-        }
-    raise ValueError("Neither BAR ΔH columns nor TI dH/dλ columns could be extracted from XVG files")
+    return {
+        "estimator": "BAR_stdlib",
+        "dg_kcal_mol": dg_bar,
+        "dg_ti_kcal_mol": dg_ti if has_ti else None,
+        "adjacent_lambda_overlap": bar_overlaps,
+        "overlap_min": min(bar_overlaps),
+    }
 
 
 def _estimate_leg_stdlib(
@@ -3828,16 +4058,33 @@ def _estimate_leg_stdlib(
     temp_k: float,
 ) -> dict[str, Any]:
     """Full pure-Python stdlib FEP leg estimator with block-averaging error & half-split."""
+    if not math.isfinite(temp_k) or temp_k <= 0 or not 0 <= discard_fraction < 1:
+        raise ValueError("Invalid FEP analysis temperature or discard fraction")
+    if len(xvg_files) < 2:
+        raise ValueError(f"Missing FEP windows in {leg_dir}")
     parsed_windows = [_parse_dhdl_xvg_stdlib(p) for p in xvg_files]
     k_win = len(parsed_windows)
 
-    window_lambdas: list[tuple[float, ...]] = []
+    window_lambdas = [pw["sampled_lambda"] for pw in parsed_windows]
+    n_comp = len(window_lambdas[0])
+    names = {pw["lambda_components"] for pw in parsed_windows if pw["lambda_components"]}
+    if len(names) > 1 or any(len(v) != n_comp for v in window_lambdas):
+        raise ValueError(f"Inconsistent lambda state components in {leg_dir}")
+    if len({pw["energy_unit"] for pw in parsed_windows}) != 1:
+        raise ValueError(f"Conflicting XVG energy units in {leg_dir}")
     for idx, pw in enumerate(parsed_windows):
-        vals = [c[2] for c in pw["dhdl_cols"] if c[2] is not None]
-        if vals:
-            window_lambdas.append(tuple(vals))
-        else:
-            window_lambdas.append((idx / max(1, k_win - 1),))
+        path = xvg_files[idx]
+        parent = path.parent.parent if path.parent.name == "prod" else path.parent
+        window = re.fullmatch(r"window_(\d+)", parent.name)
+        if (window and int(window[1]) != idx) or pw["subtitle_state"] not in (None, idx):
+            raise ValueError(f"Expected contiguous window state {idx} at {path}")
+        if pw["temperature"] is not None and pw["temperature"] != temp_k:
+            raise ValueError(f"XVG temperature {pw['temperature']} K differs from {temp_k} K in {path}")
+    if window_lambdas[0] != (0.0,) * n_comp or window_lambdas[-1] != (1.0,) * n_comp:
+        raise ValueError(f"Missing lambda endpoints in {leg_dir}")
+    for a, b in zip(window_lambdas, window_lambdas[1:]):
+        if a == b or any(x > y for x, y in zip(a, b, strict=True)):
+            raise ValueError(f"Duplicate or out-of-order lambda states {a}, {b} in {leg_dir}")
 
     trimmed_rows: list[list[list[float]]] = []
     for pw in parsed_windows:
@@ -3852,7 +4099,8 @@ def _estimate_leg_stdlib(
 
     # Block-averaging statistical uncertainty across correlated time series
     min_samples = min(len(r) for r in trimmed_rows)
-    n_blocks = min(5, min_samples // 2) if min_samples >= 4 else 0
+    # Short traces also use the fitted observable, never an arbitrary first column.
+    n_blocks = min(5, min_samples // 2) if min_samples >= 4 else min_samples
     if n_blocks >= 2:
         block_dgs: list[float] = []
         for b in range(n_blocks):
@@ -3870,15 +4118,7 @@ def _estimate_leg_stdlib(
         var_mean = sum((x - mean_blk) ** 2 for x in block_dgs) / (n_blocks * (n_blocks - 1))
         unc = math.sqrt(max(0.0, var_mean))
     else:
-        # Analytical fallback for ultra-short (<4 frame) synthetic series
-        col0 = parsed_windows[0]["dhdl_cols"][0][0] if parsed_windows[0]["dhdl_cols"] else 1
-        var_acc = 0.0
-        for r in trimmed_rows:
-            vals = [row[col0] for row in r]
-            m = sum(vals) / len(vals)
-            v = sum((x - m) ** 2 for x in vals) / max(1, len(vals) * max(1, len(vals) - 1))
-            var_acc += v / max(1, (k_win - 1) ** 2)
-        unc = math.sqrt(max(0.0, var_acc))
+        unc = 0.0
 
     # First-half vs second-half trajectory estimates for hysteresis check
     first_half: list[Sequence[Sequence[float]]] = []
@@ -3897,6 +4137,7 @@ def _estimate_leg_stdlib(
     return {
         "leg_dir": str(leg_dir),
         "windows": k_win,
+        "state_coverage": [list(state) for state in window_lambdas],
         "estimator": full["estimator"],
         "dg_kcal_mol": round(full["dg_kcal_mol"], 4),
         "dg_ti_kcal_mol": (
@@ -3931,6 +4172,8 @@ def _try_estimate_leg_alchemlyb(
         import pandas as pd
         from alchemlyb.estimators import MBAR
         from alchemlyb.parsing.gmx import extract_u_nk
+        from prism.fep.analysis.core.units import AnalysisDataError, energy_metadata, fitted_frames
+        from prism.fep.analysis.core.xvg_parser import _check_xvg_header
     except ImportError:
         return None
 
@@ -3947,17 +4190,14 @@ def _try_estimate_leg_alchemlyb(
         return df
 
     def _fit_mbar(slices: Sequence[Any]) -> tuple[float, float, list[float]]:
+        energy_metadata(slices, temp_k)
         combined = pd.concat(list(slices))
         mbar = MBAR(maximum_iterations=500).fit(combined)
-        unit = str(getattr(mbar.delta_f_, "attrs", {}).get("energy_unit", "kT")).lower()
-        if "kcal" in unit:
-            scale = 1.0
-        elif "kj" in unit:
-            scale = 1.0 / KJ_PER_KCAL
-        else:
-            scale = R_KCAL_MOL_K * float(temp_k)
-        dg = float(mbar.delta_f_.iloc[0, -1]) * scale
-        err = float(mbar.d_delta_f_.iloc[0, -1]) * scale
+        metadata = energy_metadata(fitted_frames(mbar), temp_k)
+        dg = metadata.to_kcal(mbar.delta_f_.iloc[0, -1])
+        err = metadata.error_kcal(mbar.d_delta_f_.iloc[0, -1])
+        if err is None:
+            raise AnalysisDataError("MBAR fit has no valid endpoint uncertainty")
         off_diag: list[float] = []
         ov = np.asarray(getattr(mbar, "overlap_matrix", []), dtype=float)
         if ov.ndim == 2 and ov.shape[0] >= 2:
@@ -3975,6 +4215,7 @@ def _try_estimate_leg_alchemlyb(
         second_dfs = []
         half_cap = max(50, int(max_samples_per_window) // 2)
         for xvg in xvg_files:
+            _check_xvg_header(xvg, temp_k)
             u_nk = extract_u_nk(str(xvg), T=temp_k)
             n_rows = len(u_nk)
             start = int(n_rows * discard_fraction)
@@ -4011,6 +4252,9 @@ def _try_estimate_leg_alchemlyb(
         ):
             return None
         clean_off_diag = [v if math.isfinite(v) else 0.0 for v in off_diag]
+    except AnalysisDataError:
+        # A different estimator cannot repair contradictory units or temperatures.
+        raise
     except (ArithmeticError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return None
 
@@ -4030,25 +4274,32 @@ def _try_estimate_leg_alchemlyb(
     }
 
 
-def _resolve_fep_leg_dir(root: Path, leg_name: str, repeat: int) -> tuple[Path, list[Path]]:
+def _fep_repeat_dir(root: Path, leg_name: str, repeat: int) -> Path:
+    if type(repeat) is not int or repeat < 1:
+        raise ValueError("FEP repeat must be a positive integer")
     base = root / leg_name
-    candidates = [
-        base / f"repeat{repeat}",
-        base,
-        *(sorted(p for p in base.glob("repeat*") if p.is_dir()) if base.is_dir() else []),
-    ]
-    for cand in candidates:
-        if not cand.is_dir():
-            continue
-        win_dirs = sorted(p for p in cand.glob("window_*") if p.is_dir())
-        if not win_dirs:
-            continue
-        xvgs = [xvg for xvg in (_find_window_xvg(w) for w in win_dirs) if xvg is not None]
-        if len(xvgs) >= 2:
-            return cand, xvgs
-    raise FileNotFoundError(
-        f"Fewer than 2 completed lambda window dhdl.xvg files found for {leg_name!r} under {root}"
-    )
+    if repeat == 1 and not any(p.is_dir() for p in base.glob("repeat*")):
+        return base
+    return base / f"repeat{repeat}"
+
+
+def _resolve_fep_leg_dir(root: Path, leg_name: str, repeat: int) -> tuple[Path, list[Path]]:
+    leg = _fep_repeat_dir(root, leg_name, repeat)
+    windows = [p for p in leg.glob("window_*") if p.is_dir()]
+    if len(windows) < 2:
+        raise FileNotFoundError(f"Missing FEP windows for {leg_name} repeat {repeat} at {leg}")
+    windows.sort(key=lambda p: int(p.name.removeprefix("window_")))
+    indices = [int(p.name.removeprefix("window_")) for p in windows]
+    planned = sorted(int(p.stem[5:]) for p in (leg / "mdps").glob("prod_*.mdp") if p.stem[5:].isdigit())
+    if indices != list(range(len(indices))) or (planned and planned != indices):
+        raise ValueError(f"Incomplete or unexpected FEP window set at {leg}")
+    xvgs = []
+    for window in windows:
+        xvg = _find_window_xvg(window)
+        if xvg is None or not xvg.stat().st_size:
+            raise FileNotFoundError(f"Missing production XVG at {window}")
+        xvgs.append(xvg)
+    return leg, xvgs
 
 
 def extract_fep_edge_readout(
@@ -4072,6 +4323,10 @@ def extract_fep_edge_readout(
 
     bound_dir, bound_xvgs = _resolve_fep_leg_dir(root, "bound", repeat)
     unbound_dir, unbound_xvgs = _resolve_fep_leg_dir(root, "unbound", repeat)
+    if len(bound_xvgs) != len(unbound_xvgs):
+        raise ValueError("Bound and unbound FEP window counts differ")
+    if not math.isfinite(temp_k) or temp_k <= 0 or not 0 <= discard_fraction < 1:
+        raise ValueError("Invalid FEP analysis temperature or discard fraction")
 
     bound = _try_estimate_leg_alchemlyb(
         bound_xvgs, leg_dir=bound_dir, discard_fraction=discard_fraction, temp_k=temp_k
@@ -4080,6 +4335,7 @@ def extract_fep_edge_readout(
         bound = _estimate_leg_stdlib(
             bound_xvgs, leg_dir=bound_dir, discard_fraction=discard_fraction, temp_k=temp_k
         )
+        bound["fallback_reason"] = "MBAR_unavailable_or_fit_failed"
 
     unbound = _try_estimate_leg_alchemlyb(
         unbound_xvgs, leg_dir=unbound_dir, discard_fraction=discard_fraction, temp_k=temp_k
@@ -4088,6 +4344,7 @@ def extract_fep_edge_readout(
         unbound = _estimate_leg_stdlib(
             unbound_xvgs, leg_dir=unbound_dir, discard_fraction=discard_fraction, temp_k=temp_k
         )
+        unbound["fallback_reason"] = "MBAR_unavailable_or_fit_failed"
 
     ddg = round(bound["dg_kcal_mol"] - unbound["dg_kcal_mol"], 4)
     ddg_err = round(
@@ -4126,32 +4383,31 @@ def extract_fep_edge_readout(
     hysteresis = round(abs(ddg_first - ddg_second), 4)
 
     topology_l0_audit: dict[str, Any] | None = None
-    hybrid_candidates = [
-        root / "common" / "hybrid" / "hybrid.itp",
-        *sorted(root.rglob("hybrid.itp")),
-    ]
+    hybrid_candidates = [root / "common" / "hybrid" / "hybrid.itp", root / "hybrid.itp"]
     for cand_itp in hybrid_candidates:
         if cand_itp.is_file():
-            with contextlib.suppress(Exception):
-                topology_l0_audit = audit_hybrid_topology_l0(cand_itp)
+            topology_l0_audit = audit_hybrid_topology_l0(cand_itp)
             break
 
-    topo_ok = True
-    if topology_l0_audit is not None:
-        topo_ok = (
-            int(topology_l0_audit.get("dummy_bridge_count", 0)) == 0
-            and int(topology_l0_audit.get("teleported_real_bond_count", 0)) == 0
-        )
-
+    physics_l0_plus_audit = audit_fep_physics_l0_plus(root, repeat=repeat)
+    if topology_l0_audit is not None and "MISSING_OR_INVALID_HYBRID_ATOMS" in topology_l0_audit["reasons"]:
+        # L0 excludes invalid rows, so even finite sums can be partial.
+        topology_l0_audit.update(q_state_a=None, q_state_b=None, net_charge_change=None)
+    topo_ok = (
+        topology_l0_audit is not None
+        and topology_l0_audit.get("passed") is True
+        and physics_l0_plus_audit["charge_audit"]["passed"] is True
+    )
+    estimators = {"bound": bound["estimator"], "unbound": unbound["estimator"]}
     converged = (
-        phase_overlap >= DEFAULT_MIN_OVERLAP_THRESHOLD
-        and hysteresis <= DEFAULT_FEP_HYSTERESIS_LIMIT_KCAL
+        len(overlaps) == 2
+        and 0 < ddg_err < math.inf
+        and len(set(estimators.values())) == 1
+        and physics_l0_plus_audit.get("passed") is True
+        and phase_overlap >= DEFAULT_MIN_OVERLAP_THRESHOLD
+        and max(hysteresis, bound_hyst, unbound_hyst) <= DEFAULT_FEP_HYSTERESIS_LIMIT_KCAL
         and topo_ok
     )
-
-    physics_l0_plus_audit: dict[str, Any] | None = None
-    with contextlib.suppress(Exception):
-        physics_l0_plus_audit = audit_fep_physics_l0_plus(root)
 
     return {
         "schema": FEP_EDGE_READOUT_SCHEMA,
@@ -4168,7 +4424,10 @@ def extract_fep_edge_readout(
         "topology_l0_passed": topo_ok,
         "topology_l0_audit": topology_l0_audit,
         "physics_l0_plus_audit": physics_l0_plus_audit,
-        "estimator": bound["estimator"],
+        "estimator": bound["estimator"] if len(set(estimators.values())) == 1 else "mixed",
+        "leg_estimators": estimators,
+        "leg_sources": {"bound": str(bound_dir), "unbound": str(unbound_dir)},
+        "time_split_drift_kcal_mol": hysteresis,
         "ddg_kcal_mol": ddg,
         "ddg_err_kcal_mol": ddg_err,
         "uncertainty_kcal_mol": ddg_err,
@@ -4200,67 +4459,92 @@ def extract_fep_edge_readout(
 # ---------------------------------------------------------------------------
 
 
-def _solve_weighted_mle(
-    nodes: Sequence[str],
-    edges: Sequence[Mapping[str, Any]],
-    anchor: str,
-) -> dict[str, float]:
-    """Pure-Python Gaussian-elimination weighted least-squares MLE anchored at ``anchor = 0.0``."""
-    unknowns = [n for n in nodes if n != anchor]
-    idx = {n: i for i, n in enumerate(unknowns)}
-    m = len(unknowns)
-    if m == 0:
-        return {anchor: 0.0}
-
-    ata = [[0.0] * m for _ in range(m)]
-    atb = [0.0] * m
-
-    for e in edges:
-        u, v = str(e["from_id"]), str(e["to_id"])
-        ddg = float(e["ddg_kcal_mol"])
-        unc = max(float(e["uncertainty_kcal_mol"]), 0.05)
-        w = 1.0 / (unc * unc)
-        iu = idx.get(u)
-        iv = idx.get(v)
-        if iv is not None:
-            ata[iv][iv] += w
-            atb[iv] += w * ddg
-        if iu is not None:
-            ata[iu][iu] += w
-            atb[iu] -= w * ddg
-        if iu is not None and iv is not None:
-            ata[iu][iv] -= w
-            ata[iv][iu] -= w
-
-    for i in range(m):
-        if ata[i][i] == 0.0:
-            ata[i][i] = 1e-12
-
-    aug = [ata[i] + [atb[i]] for i in range(m)]
-    for col in range(m):
-        piv = max(range(col, m), key=lambda r: abs(aug[r][col]))
-        aug[col], aug[piv] = aug[piv], aug[col]
-        diag = aug[col][col]
-        if abs(diag) < 1e-15:
+def _fep_cycle_basis(
+    nodes: Sequence[str], edges: Sequence[Mapping[str, Any]], limit: float
+) -> tuple[int, list[dict[str, Any]]]:
+    """Check one independent closure per non-tree edge, retaining parallel observations."""
+    adj: dict[str, list[tuple[str, int, float]]] = defaultdict(list)
+    for i, edge in enumerate(edges):
+        u, v, value = edge["from_id"], edge["to_id"], edge["ddg_kcal_mol"]
+        adj[u].append((v, i, value))
+        adj[v].append((u, i, -value))
+    parent: dict[str, str] = {}
+    parent_edge: dict[str, int] = {}
+    depth: dict[str, int] = {}
+    potential: dict[str, float] = {}
+    tree: set[int] = set()
+    components = 0
+    for root in nodes:
+        if root in depth:
             continue
-        for r in range(col + 1, m):
-            factor = aug[r][col] / diag
-            for c in range(col, m + 1):
-                aug[r][c] -= factor * aug[col][c]
+        components += 1
+        depth[root], potential[root] = 0, 0.0
+        queue = deque([root])
+        while queue:
+            u = queue.popleft()
+            for v, i, value in adj[u]:
+                if v not in depth:
+                    parent[v], depth[v] = u, depth[u] + 1
+                    parent_edge[v] = i
+                    potential[v] = potential[u] + value
+                    tree.add(i)
+                    queue.append(v)
 
-    sol = [0.0] * m
-    for r in range(m - 1, -1, -1):
-        diag = aug[r][r]
-        if abs(diag) < 1e-15:
-            sol[r] = 0.0
+    cycles = []
+    for i, edge in enumerate(edges):
+        if i in tree:
             continue
-        rem = aug[r][m] - sum(aug[r][c] * sol[c] for c in range(r + 1, m))
-        sol[r] = rem / diag
+        u, v = edge["from_id"], edge["to_id"]
+        residual = edge["ddg_kcal_mol"] + potential[u] - potential[v]
+        left, right = [v], [u]
+        variances = [edge["uncertainty_kcal_mol"] ** 2]
+        while left[-1] != right[-1]:
+            side = left if depth[left[-1]] > depth[right[-1]] else right
+            variances.append(edges[parent_edge[side[-1]]]["uncertainty_kcal_mol"] ** 2)
+            side.append(parent[side[-1]])
+        path = left + right[-2::-1]
+        sigma = math.sqrt(math.fsum(variances))
+        cycles.append({
+            "nodes": path,
+            "length": len(path),
+            "closure_residual_kcal_mol": round(residual, 4),
+            "closure_sigma_kcal_mol": round(sigma, 6),
+            "standardized_residual": round(residual / sigma, 4) if sigma else None,
+            "within_limit": abs(residual) <= limit,
+        })
+    return components, cycles
 
-    out = {anchor: 0.0}
-    for n, i in idx.items():
-        out[n] = round(sol[i], 4)
-    return out
+
+def _fep_pair_checks(edges: Sequence[Mapping[str, Any]], limit: float) -> dict[str, Any]:
+    """Keep independent repeat and reverse checks separate from half-trajectory drift."""
+    estimates: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for edge in edges:
+        estimates[edge["from_id"], edge["to_id"]].append(edge["ddg_kcal_mol"])
+    repeat, reverse = [], []
+    for (u, v), forward in estimates.items():
+        if len(forward) >= 2:
+            repeat.append(max(forward) - min(forward))
+        backward = estimates.get((v, u))
+        if u < v and backward:
+            reverse.append(max(abs(min(forward) + min(backward)), abs(max(forward) + max(backward))))
+
+    def report(values: list[float]) -> dict[str, Any]:
+        return {
+            "pairs_checked": len(values),
+            "max_disagreement_kcal_mol": round(max(values), 4) if values else None,
+            "passed": max(values) <= limit if values else None,
+        }
+
+    return {"replicate_consistency": report(repeat), "forward_reverse_consistency": report(reverse)}
+
+
+def _fep_edge_set_sha256(edges: Sequence[Mapping[str, Any]]) -> str:
+    """Bind a fit to the complete observations, including repeats and vetoes."""
+    digests = []
+    for edge in edges:
+        data = json.dumps(dict(edge), sort_keys=True, separators=(",", ":"), default=str)
+        digests.append(hashlib.sha256(data.encode("utf-8")).digest())
+    return hashlib.sha256(b"".join(sorted(digests))).hexdigest()
 
 
 def analyze_fep_network(
@@ -4271,26 +4555,41 @@ def analyze_fep_network(
     max_edge_uncertainty_kcal: float = DEFAULT_MAX_EDGE_UNCERTAINTY_KCAL,
     min_overlap_threshold: float = DEFAULT_MIN_OVERLAP_THRESHOLD,
 ) -> dict[str, Any]:
-    """Audit an RBFE perturbation network: weighted MLE ΔG and 3-/4-cycle closure residuals."""
+    """Fit qualified edges and audit a cycle basis before publishing relative contrasts."""
     valid_edges: list[dict[str, Any]] = []
     failed_edges: list[dict[str, Any]] = []
     flagged_edges: list[dict[str, Any]] = []
 
+    declared_nodes = {str(edge[key]) for edge in edges for key in ("from_id", "to_id") if edge.get(key)}
+    if anchor_ligand is not None and anchor_ligand not in declared_nodes:
+        raise ValueError("FEP anchor is absent from the supplied network")
+    # Quarantine every conflicting claim about a run, not just the last occurrence.
+    runs = [
+        (str(Path(raw["fep_dir"]).resolve()), str(raw.get("repeat", 1))) if raw.get("fep_dir") else None
+        for raw in edges
+    ]
+    run_counts = Counter(runs)
     for i, raw in enumerate(edges):
         eid = str(raw.get("edge_id") or f"{raw.get('from_id')}->{raw.get('to_id')}_{i}")
         status = str(raw.get("status", "ok")).lower()
-        if status != "ok":
-            failed_edges.append({"edge_id": eid, "status": status})
+        if not _readout_passed(raw):
+            failed_edges.append({"edge_id": eid, "status": status if status != "ok" else "unverified"})
+            continue
+        if not raw.get("from_id") or not raw.get("to_id") or raw["from_id"] == raw["to_id"]:
+            raise ValueError(f"Edge {eid!r} requires two distinct ligand IDs")
+        if not _is_finite_number(raw.get("ddg_kcal_mol")):
+            failed_edges.append({"edge_id": eid, "status": "missing_or_invalid_ddg"})
             continue
         ddg = float(raw["ddg_kcal_mol"])
-        raw_unc = raw.get("uncertainty_kcal_mol", raw.get("ddg_err_kcal_mol", 0.0))
-        unc = float(raw_unc if raw_unc is not None else 0.0)
-        if not (math.isfinite(ddg) and math.isfinite(unc) and unc >= 0.0):
-            raise ValueError(f"Edge {eid!r} has non-finite ddg or negative uncertainty")
+        raw_unc = raw.get("uncertainty_kcal_mol", raw.get("ddg_err_kcal_mol"))
+        if not _is_finite_number(raw_unc) or raw_unc <= 0:
+            failed_edges.append({"edge_id": eid, "status": "invalid_uncertainty"})
+            continue
+        unc = float(raw_unc)
         ov_raw = raw.get("overlap_min", raw.get("phase_space_overlap"))
-        ov_val = float(ov_raw) if ov_raw is not None else None
+        ov_val = float(ov_raw) if _is_finite_number(ov_raw) else None
         hyst_raw = raw.get("hysteresis_kcal_mol")
-        hyst_val = float(hyst_raw) if hyst_raw is not None else None
+        hyst_val = float(hyst_raw) if _is_finite_number(hyst_raw) else None
         rec = {
             "edge_id": eid,
             "from_id": str(raw["from_id"]),
@@ -4300,12 +4599,18 @@ def analyze_fep_network(
             "overlap_min": ov_val,
             "hysteresis_kcal_mol": hyst_val,
         }
-        valid_edges.append(rec)
         reasons: list[str] = []
         if unc > max_edge_uncertainty_kcal:
             reasons.append(f"uncertainty_{unc:.2f}_exceeds_{max_edge_uncertainty_kcal}")
-        if ov_val is not None and ov_val < min_overlap_threshold:
-            reasons.append(f"overlap_{ov_val:.3f}_below_{min_overlap_threshold}")
+        if ov_val is None or not math.isfinite(ov_val) or not min_overlap_threshold <= ov_val <= 1:
+            reasons.append("missing_or_invalid_overlap")
+        if hyst_val is None or not math.isfinite(hyst_val) or abs(hyst_val) > DEFAULT_FEP_HYSTERESIS_LIMIT_KCAL:
+            reasons.append("missing_or_excessive_time_drift")
+        for key in ("bound_hysteresis_kcal_mol", "unbound_hysteresis_kcal_mol"):
+            if key in raw and (not _is_finite_number(raw[key]) or abs(raw[key]) > DEFAULT_FEP_HYSTERESIS_LIMIT_KCAL):
+                reasons.append(f"invalid_{key}")
+        if runs[i] is not None and run_counts[runs[i]] > 1:
+            reasons.append("duplicate_observation")
         topo_audit = raw.get("topology_l0_audit")
         if isinstance(topo_audit, Mapping):
             if int(topo_audit.get("dummy_bridge_count", 0)) > 0:
@@ -4314,106 +4619,35 @@ def analyze_fep_network(
                 reasons.append(f"teleported_real_bonds_{int(topo_audit['teleported_real_bond_count'])}")
         if reasons:
             flagged_edges.append({"edge_id": eid, "reasons": reasons})
+        else:
+            valid_edges.append(rec)
 
-    pair_vals: dict[tuple[str, str], list[float]] = defaultdict(list)
-    adj: dict[str, set[str]] = defaultdict(set)
-    nodes_set: set[str] = set()
-    for e in valid_edges:
-        u, v = e["from_id"], e["to_id"]
-        nodes_set.add(u)
-        nodes_set.add(v)
-        adj[u].add(v)
-        adj[v].add(u)
-        pair_vals[(u, v)].append(e["ddg_kcal_mol"])
-        pair_vals[(v, u)].append(-e["ddg_kcal_mol"])
-
-    nodes = sorted(nodes_set)
-    signed = {k: sum(vals) / len(vals) for k, vals in pair_vals.items()}
-
-    cycles: list[dict[str, Any]] = []
-    seen_cycles: set[tuple[str, ...]] = set()
-
-    def _canon_cycle(seq: tuple[str, ...]) -> tuple[str, ...]:
-        rots = [seq[k:] + seq[:k] for k in range(len(seq))]
-        rev = tuple(reversed(seq))
-        rots += [rev[k:] + rev[:k] for k in range(len(rev))]
-        return min(rots)
-
-    for a in nodes:
-        for b in sorted(adj[a]):
-            if b <= a:
-                continue
-            for c in sorted(adj[b]):
-                if c == a or c <= a:
-                    continue
-                if a in adj[c]:
-                    key3 = _canon_cycle((a, b, c))
-                    if key3 not in seen_cycles:
-                        seen_cycles.add(key3)
-                        res3 = signed[(a, b)] + signed[(b, c)] + signed[(c, a)]
-                        cycles.append(
-                            {
-                                "nodes": [a, b, c],
-                                "length": 3,
-                                "closure_residual_kcal_mol": round(res3, 4),
-                                "within_limit": abs(res3) <= cycle_closure_limit_kcal,
-                            }
-                        )
-                for d in sorted(adj[c]):
-                    if d in {a, b, c} or d <= a:
-                        continue
-                    if a in adj[d]:
-                        key4 = _canon_cycle((a, b, c, d))
-                        if key4 not in seen_cycles:
-                            seen_cycles.add(key4)
-                            res4 = (
-                                signed[(a, b)]
-                                + signed[(b, c)]
-                                + signed[(c, d)]
-                                + signed[(d, a)]
-                            )
-                            cycles.append(
-                                {
-                                    "nodes": [a, b, c, d],
-                                    "length": 4,
-                                    "closure_residual_kcal_mol": round(res4, 4),
-                                    "within_limit": abs(res4) <= cycle_closure_limit_kcal,
-                                }
-                            )
-
-    components = 0
-    visited: set[str] = set()
-    for n in nodes:
-        if n in visited:
-            continue
-        components += 1
-        stack = [n]
-        while stack:
-            cur = stack.pop()
-            if cur in visited:
-                continue
-            visited.add(cur)
-            stack.extend(adj[cur] - visited)
-
+    valid_edges.sort(key=lambda e: (e["from_id"], e["to_id"], e["ddg_kcal_mol"], e["uncertainty_kcal_mol"]))
+    nodes = sorted(declared_nodes)
+    components, cycles = _fep_cycle_basis(nodes, valid_edges, cycle_closure_limit_kcal)
+    pair_checks = _fep_pair_checks(valid_edges, cycle_closure_limit_kcal)
     mle: dict[str, float] | None = None
+    errors: dict[str, float] = {}
     anchor_used: str | None = None
     mle_status = "not_taken_empty_or_disconnected"
-    if nodes and components == 1:
-        if anchor_ligand and anchor_ligand in nodes_set:
-            anchor_used = anchor_ligand
-        elif valid_edges:
-            anchor_used = valid_edges[0]["from_id"]
-        else:
-            anchor_used = nodes[0]
-        mle = _solve_weighted_mle(nodes, valid_edges, anchor=anchor_used)
-        mle_status = f"weighted_mle_anchored_at_{anchor_used}"
+    if valid_edges and components == 1:
+        # A deterministic gauge permits inspection, not candidate vetoes.
+        anchor_used = anchor_ligand or nodes[0]
+        fit = solve_cycle_closure_mle(valid_edges, anchor=anchor_used)
+        if fit["ok"]:
+            mle = {n: row["dg_mle_kcal_mol"] for n, row in fit["ligands"].items()}
+            errors = {n: row["dg_mle_err_kcal_mol"] for n, row in fit["ligands"].items()}
+            mle_status = f"weighted_mle_anchored_at_{anchor_used}"
 
     max_hyst = max((abs(c["closure_residual_kcal_mol"]) for c in cycles), default=None)
     cycles_failed = [c for c in cycles if not c["within_limit"]]
 
     return {
         "schema": FEP_NETWORK_SCHEMA,
+        "edge_set_sha256": _fep_edge_set_sha256(edges),
         "anchor_ligand": anchor_used,
+        "reference_declared": anchor_ligand is not None,
+        "relative_dg_err_kcal_mol": errors,
         "n_ligands": len(nodes),
         "n_edges_total": len(edges),
         "n_edges_valid": len(valid_edges),
@@ -4422,16 +4656,19 @@ def analyze_fep_network(
         "flagged_edges": flagged_edges,
         "connected_components": components,
         "cycles_checked": len(cycles),
+        "cycle_closure_tested": bool(cycles),
+        **pair_checks,
         "cycles_exceeding_limit": len(cycles_failed),
         "max_cycle_closure_abs_kcal_mol": round(max_hyst, 4) if max_hyst is not None else None,
         "cycles": cycles[:50],
         "relative_dg_kcal_mol": mle,
         "relative_dg_status": mle_status,
         "network_converged": bool(
-            valid_edges
+            mle
             and not failed_edges
             and not flagged_edges
             and not cycles_failed
+            and all(check["passed"] is not False for check in pair_checks.values())
             and components == 1
         ),
         "thresholds": {
@@ -4790,6 +5027,9 @@ def compile_prism_bridge_summary(
         if isinstance(fep_network, Mapping)
         else (analyze_fep_network(fep_edges) if fep_edges else None)
     )
+    if isinstance(fep_network, Mapping) and "edge_set_sha256" in fep_network:
+        if fep_network["edge_set_sha256"] != _fep_edge_set_sha256(fep_edges):
+            raise ValueError("FEP network does not match the supplied edges; refit before reporting")
     resolved_gate: dict[str, Any] | None = (
         dict(control_gate) if isinstance(control_gate, Mapping) else None
     )
@@ -4878,7 +5118,8 @@ def compile_prism_bridge_summary(
             name = edge.get("estimator")
             names.add(name.strip() if isinstance(name, str) else "")
             info = _source_fields(edge, (
-                "edge_id", "from_id", "to_id", "fep_dir", "estimator", "status", "converged",
+                "edge_id", "from_id", "to_id", "fep_dir", "estimator", "leg_estimators", "leg_sources",
+                "status", "converged", "time_split_drift_kcal_mol",
                 "ddg_kcal_mol", "ddg_err_kcal_mol", "uncertainty_kcal_mol", "phase_space_overlap",
                 "hysteresis_kcal_mol", "topology_l0_passed", "l0_plus_passed", "premise_scope",
                 "control_gate_passed", "quality_passed", "diagnostic_only", "convergence_unreported", *leg_metrics,
@@ -4937,13 +5178,6 @@ def compile_prism_bridge_summary(
         if isinstance(resolved_network, Mapping) and resolved_network.get("anchor_ligand")
         else None
     )
-    net_cycle_hyst = (
-        float(resolved_network["max_cycle_closure_abs_kcal_mol"])
-        if isinstance(resolved_network, Mapping)
-        and _is_finite_number(resolved_network.get("max_cycle_closure_abs_kcal_mol"))
-        else None
-    )
-
     if isinstance(mle_map, Mapping) and mle_map:
         incident_edges: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
         for edge in fep_edges:
@@ -4951,15 +5185,11 @@ def compile_prism_bridge_summary(
                 if edge.get(key) is not None:
                     incident_edges[str(edge[key])].append(edge)
 
-        cycle_hyst_by_node: dict[str, float] = {}
-        if isinstance(resolved_network, Mapping):
-            for cyc in resolved_network.get("cycles") or []:
-                if not isinstance(cyc, Mapping):
-                    continue
-                res_abs = abs(float(cyc.get("closure_residual_kcal_mol", 0.0)))
-                for n in cyc.get("nodes") or []:
-                    nid = str(n)
-                    cycle_hyst_by_node[nid] = max(cycle_hyst_by_node.get(nid, 0.0), res_abs)
+        node_errors = resolved_network.get("relative_dg_err_kcal_mol", {})
+        declared = (
+            resolved_network.get("reference_declared") is True
+            and anchor_id in mle_map and "edge_set_sha256" in resolved_network
+        )
 
         for lig_id, rel_dg in mle_map.items():
             lid = str(lig_id)
@@ -4974,16 +5204,18 @@ def compile_prism_bridge_summary(
 
             incident = incident_edges.get(lid, [])
             _merge_edges(rec, incident)
-            if not incident or resolved_network.get("network_converged", True) is not True:
+            if not incident or resolved_network.get("network_converged") is not True:
                 rec["converged"] = False
+            error = node_errors.get(lid) if isinstance(node_errors, Mapping) else None
+            if _is_finite_number(error) and error > 0:
+                rec["ddg_err_kcal_mol"] = error
+            # Preserve imported diagnostics but do not let an arbitrary gauge or
+            # missing fit covariance trigger a recommendation in the bridge.
+            if not declared or "ddg_err_kcal_mol" not in rec:
+                rec["metadata"]["diagnostic_only"] = True
+                if resolved_network.get("schema") == FEP_NETWORK_SCHEMA:
+                    rec["converged"] = False
             inc = [edge for edge in incident if str(edge.get("status", "ok")).lower() == "ok"]
-            errs = [
-                float(e.get("ddg_err_kcal_mol", e.get("uncertainty_kcal_mol", 0.0)))
-                for e in inc
-                if _is_finite_number(e.get("ddg_err_kcal_mol", e.get("uncertainty_kcal_mol")))
-            ]
-            if errs:
-                rec["ddg_err_kcal_mol"] = round(min(errs), 4)
 
             ovs = [
                 float(e.get("phase_space_overlap", e.get("overlap_min")))
@@ -5001,12 +5233,8 @@ def compile_prism_bridge_summary(
                 for e in inc
                 if _is_finite_number(e.get("hysteresis_kcal_mol"))
             ]
-            node_cyc_hyst = cycle_hyst_by_node.get(lid, net_cycle_hyst)
-            hyst_candidates = [*edge_hysts]
-            if node_cyc_hyst is not None:
-                hyst_candidates.append(node_cyc_hyst)
-            if hyst_candidates:
-                max_h = round(max(hyst_candidates), 4)
+            if edge_hysts:
+                max_h = round(max(map(abs, edge_hysts)), 4)
                 rec["hysteresis_kcal_mol"] = max_h
                 if max_h > DEFAULT_FEP_HYSTERESIS_LIMIT_KCAL:
                     rec["converged"] = False
@@ -5036,6 +5264,8 @@ def compile_prism_bridge_summary(
                     rec[dst_key] = float(edge[src_key])
             _merge_edges(rec, [edge])
             _copy_edge_details(rec, edge)
+            # Raw edges without a valid network fit are diagnostics, not anchored contrasts.
+            rec["metadata"]["diagnostic_only"] = True
             if resolved_network and resolved_network.get("network_converged", True) is not True:
                 rec["converged"] = False
             if str(edge.get("status", "ok")).lower() != "ok":

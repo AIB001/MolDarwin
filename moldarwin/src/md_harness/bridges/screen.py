@@ -200,6 +200,18 @@ def _validated_rows(report: dict[str, Any], parents: dict[str, str]) -> Iterator
     mad = report.get("mad_robust_fusion_active", False)
     if type(mad) is not bool:
         raise ValueError("Invalid MolCat fusion status")
+    observed = {key for key in engines if any(key in row for row in rows)}
+    required = report.get("required_engines", [])
+    if (
+        not isinstance(required, list)
+        or not all(isinstance(key, str) and key in engines for key in required)
+        or len(set(required)) != len(required)
+    ):
+        raise ValueError("Invalid MolCat required engines")
+    # Legacy reports may omit the panel. Never mix partial vectors with a consensus.
+    panel = set(required)
+    if len(observed) >= 2:
+        panel.update(observed)
 
     # Traces follow input order, not the order of the ranked rows.
     traces = {trace["entity_id"]: trace for trace in report["trace_rows"]}
@@ -225,6 +237,13 @@ def _validated_rows(report: dict[str, Any], parents: dict[str, str]) -> Iterator
             or ("mad_robust_consensus" in probes) != (mad and len(sources) >= 2)
         ):
             raise ValueError("Invalid MolCat score sources or probes")
+        missing = sorted(panel.difference(sources))
+        if (
+            row.get("score_comparable", not missing) is not (not missing)
+            or row.get("missing_engines", missing) != missing
+            or (missing and row["zone"] != "reject_cheap")
+        ):
+            raise ValueError("MolCat engine coverage disagrees with ranking eligibility")
         if any(
             row.get(k) is not None and native.finite_score(row[k]) is None for k in numeric_fields
         ):
@@ -242,7 +261,7 @@ def _validated_rows(report: dict[str, Any], parents: dict[str, str]) -> Iterator
         if previous is not None and key < previous:
             raise ValueError("MolCat ranked rows are out of routing or score order")
         previous = key
-        yield row
+        yield {**row, "missing_engines": missing} if missing else row
 
 
 def _score_rows(
@@ -263,7 +282,12 @@ def _score_rows(
             "routing_zone": row["zone"],
         }
         veto = _veto(row)
-        if veto:
+        if row.get("missing_engines"):
+            yield dict(
+                item, rank=None, decision="failed", reason="incomplete_engine_coverage",
+                missing_engines=row["missing_engines"],
+            )
+        elif veto:
             yield dict(item, rank=None, decision="rejected", reason=veto)
         else:
             rank += 1

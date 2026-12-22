@@ -17,8 +17,8 @@ from molcat.artifacts import (
 )
 from molcat.io.atomic import DestinationExistsError, atomic_write_bytes
 from molcat.pipeline import CompiledStage
+from molcat.runtime.cache_inputs import configuration_identity, external_input_digests
 from molcat.runtime.models import CacheEntry
-from molcat.runtime.cache_inputs import configuration_identity
 
 EXECUTION_SEMANTICS_VERSION = "molcat.local-stage/v1"
 _CACHE_KEY_RE = re.compile(r"^cache:sha256:([0-9a-f]{64})$")
@@ -40,13 +40,20 @@ def stage_cache_key(
     """Return an identity for one stage invocation.
 
     Verified registered bundles use content identity rather than their location.
-    Unpinned external paths remain part of config; callers must validate pinned
-    external inputs before consulting this key.
+    External file inputs bind both the configured locator and the observed bytes.
 
     Every request-port-qualified dataset view is included, rather than only
     containing artifact IDs.  Different ports of one multi-output artifact,
     or different request-port bindings, can therefore never alias.
     """
+    return stage_invocation(stage, input_ref)[0]
+
+
+def stage_invocation(
+    stage: CompiledStage,
+    input_ref: ArtifactDatasetRef | Mapping[str, ArtifactDatasetRef] | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Return the key and the exact dependency digests used to construct it."""
 
     if not isinstance(stage, CompiledStage):
         raise TypeError("stage must be a CompiledStage")
@@ -111,7 +118,10 @@ def stage_cache_key(
             for port, ref in sorted(inputs.items())
         },
     }
-    return make_cache_key(invocation)
+    external = external_input_digests(stage.descriptor.id, stage.config)
+    if external:
+        invocation["external_inputs_sha256"] = external
+    return make_cache_key(invocation), external
 
 
 def _cache_digest(cache_key: str) -> str:

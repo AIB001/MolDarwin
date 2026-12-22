@@ -70,6 +70,30 @@ def test_invalid_percentile_rejected(inputs, percent):
     assert not args["output_dir"].exists()
 
 
+def test_partial_score_is_a_failed_measurement_not_a_chemical_rejection(inputs):
+    from molcat.screening_engine import score_and_route_library
+
+    args, _, event = inputs
+    report = score_and_route_library([
+        {"candidate_id": "a", "unidock_score": -15},
+        {"candidate_id": "b", "unidock_score": -10, "gnina_cnn_affinity": 7.5},
+    ])
+    args["scores"].write_text(json.dumps(report))
+    args["exits"].write_text(json.dumps(event))
+    receipt = screen.freeze_screen(**args)
+    rows = [json.loads(line) for line in Path(receipt["trace_path"]).read_text().splitlines()]
+    failed = next(row for row in rows if row["entity_id"] == "a")
+    assert failed["rank"] is None and failed["decision"] == "failed"
+    assert failed["reason"] == "incomplete_engine_coverage"
+    assert failed["scores"] == {"unidock_score": -15}
+    assert failed["missing_engines"] == ["gnina_cnn_affinity"]
+    assert receipt["counts"]["failed"] == 2
+    partial = next(row for row in report["ranked"] if row["candidate_id"] == "a")
+    partial.update(score_comparable=True, missing_engines=[])
+    with pytest.raises(ValueError, match="coverage"):
+        list(screen._score_rows(report, {"a": "C", "b": "CC"}, 1))
+
+
 def test_duplicate_json_fields_cannot_hide_an_outcome(inputs):
     args, report, event = inputs
     args["scores"].write_text(json.dumps(report))

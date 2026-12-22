@@ -103,10 +103,61 @@ def topology_rejections(metadata: Mapping[str, Any]) -> set[str]:
     if metadata.get("topology_l0_passed") is False:
         reasons.add("TOPOLOGY_L0_FAILED")
     audit = metadata.get("topology_l0_audit")
-    if audit is None:
-        return reasons
+    physics = metadata.get("physics_l0_plus_audit")
+
+    def check_delta(delta: Any) -> None:
+        if type(delta) not in (int, float) or not math.isfinite(delta):
+            reasons.add("TOPOLOGY_INVALID_AUDIT")
+        elif abs(delta) > _MAX_CHARGE_CHANGE:
+            reasons.add(f"TOPOLOGY_NET_CHARGE_DRIFT:{delta:.3f}")
+
+    if isinstance(physics, Mapping):
+        complexity = physics.get("complexity")
+        if isinstance(complexity, Mapping) and "delta_q" in complexity:
+            check_delta(complexity["delta_q"])
+
+    # A legacy co-ion receipt cannot prove absolute system charges, even with zero drift.
+    for source in (metadata, audit, physics):
+        if source is None:
+            continue
+        if not isinstance(source, Mapping):
+            reasons.add("TOPOLOGY_INVALID_AUDIT")
+            continue
+        if (
+            source.get("coion_applied", False) is not False
+            or source.get("requires_coion", False) is not False
+            or source.get("coion_metadata") is not None
+            or source.get("coion_name") is not None
+        ):
+            reasons.add("TOPOLOGY_UNSUPPORTED_COION")
+        for key in ("net_charge_change", "ligand_delta_q"):
+            if key in source:
+                check_delta(source[key])
+        if "charge_audit" in source:
+            charge = source["charge_audit"]
+            if not isinstance(charge, Mapping):
+                reasons.add("TOPOLOGY_INVALID_AUDIT")
+                continue
+            legs = charge.get("legs")
+            if (
+                charge.get("passed") is not True
+                or charge.get("protocol") != "charge_preserving_only"
+                or charge.get("flags") != []
+                or not isinstance(legs, Mapping)
+                or any(
+                    not isinstance(legs.get(name), Mapping)
+                    or legs[name].get("status") != "not_required"
+                    or legs[name].get("artifacts") != []
+                    or legs[name].get("error") is not None
+                    or legs[name].get("metadata") is not None
+                    for name in ("bound", "unbound")
+                )
+            ):
+                reasons.add("TOPOLOGY_CHARGE_AUDIT_FAILED")
+            check_delta(charge.get("ligand_delta_q"))
+
     if not isinstance(audit, Mapping):
-        return {"TOPOLOGY_INVALID_AUDIT"}
+        return reasons
     for key, code in (
         ("dummy_bridge_count", "DUMMY_BRIDGE"),
         ("teleported_real_bond_count", "TELEPORTED_BOND"),
@@ -117,12 +168,12 @@ def topology_rejections(metadata: Mapping[str, Any]) -> set[str]:
             reasons.add("TOPOLOGY_INVALID_AUDIT")
         elif count:
             reasons.add(f"TOPOLOGY_{code}:{count}")
-    delta = audit.get("net_charge_change")
-    if delta is not None:
-        if type(delta) not in (int, float) or not math.isfinite(delta):
+    if "q_state_a" in audit or "q_state_b" in audit:
+        qa, qb = audit.get("q_state_a"), audit.get("q_state_b")
+        if any(type(q) not in (int, float) or not math.isfinite(q) for q in (qa, qb)):
             reasons.add("TOPOLOGY_INVALID_AUDIT")
-        elif abs(delta) > _MAX_CHARGE_CHANGE:
-            reasons.add(f"TOPOLOGY_NET_CHARGE_DRIFT:{delta:.3f}")
+        else:
+            check_delta(qb - qa)
     if audit.get("passed", True) is not True:
         reasons.add("TOPOLOGY_L0_FAILED")
     return reasons
@@ -177,8 +228,8 @@ def measured_rows(observations: Sequence[dict[str, Any]]) -> list[dict[str, floa
             key, value = "md_ligand_rmsd_angstrom", value * 10
         metrics[key] = value
         if key in ("fep_ddg_kcal_mol", "fep_dg_kcal_mol"):
-            error = item.get("uncertainty", 0)
-            if type(error) in (float, int) and math.isfinite(error) and error >= 0:
+            error = item.get("uncertainty")
+            if type(error) in (float, int) and math.isfinite(error) and error > 0:
                 metrics[f"lower_{key}"] = value - error
                 if key == "fep_ddg_kcal_mol":
                     metrics["upper_ddg"] = value + error

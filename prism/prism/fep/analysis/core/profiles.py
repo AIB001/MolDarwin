@@ -7,50 +7,53 @@ Lambda-profile helpers for FEP analysis.
 
 from typing import Any, Dict, Optional
 
+from .units import energy_metadata, fitted_frames
+
 
 def extract_lambda_data(fitted_model: Any, estimator_name: str) -> Optional[Dict[str, Any]]:
-    """Extract lambda-dependent profile data from a fitted estimator."""
+    """Extract profiles in kcal/mol without modifying the fitted frames."""
     if fitted_model is None:
         return None
+
+    delta_f = getattr(fitted_model, "delta_f_", None)
+    dhdl_df = getattr(fitted_model, "dhdl", None) if estimator_name.upper() == "TI" else None
+    if delta_f is None and dhdl_df is None:
+        return None
+    units = energy_metadata(fitted_frames(fitted_model))
 
     lambda_data: Dict[str, Any] = {
         "lambdas": [],
         "dhdl": [],
         "cumulative_dg": [],
+        "cumulative_dg_error": [],
         "state_dg": [],
         "overlap_matrix": None,  # Only for MBAR
     }
 
-    if estimator_name == "TI" and hasattr(fitted_model, "dhdl"):
-        dhdl_df = fitted_model.dhdl
+    if delta_f is not None:
+        lambda_data["cumulative_dg"] = [units.to_kcal(v) for v in delta_f.iloc[0]]
+        errors = getattr(fitted_model, "d_delta_f_", None)
+        lambda_data["cumulative_dg_error"] = (
+            [units.error_kcal(v) for v in errors.iloc[0]] if errors is not None else [None] * delta_f.shape[1]
+        )
+
+    if dhdl_df is not None:
         n_states = len(dhdl_df)
         lambda_data["lambdas"] = list(range(n_states))
-        lambda_data["dhdl"] = [float(v) for v in dhdl_df.sum(axis=1).values]
-        if hasattr(fitted_model, "delta_f_"):
-            lambda_data["cumulative_dg"] = [float(v) for v in fitted_model.delta_f_.iloc[0].values]
-    elif hasattr(fitted_model, "delta_f_"):
-        delta_f = fitted_model.delta_f_
+        lambda_data["dhdl"] = [units.to_kcal(v) for v in dhdl_df.sum(axis=1, skipna=False)]
+    else:
         n_states = delta_f.shape[0]
         if n_states > 1:
             lambda_data["lambdas"] = [float(i) / (n_states - 1) for i in range(n_states)]
         else:
             lambda_data["lambdas"] = [0.0]
 
-        for i in range(n_states):
-            if i == 0:
-                lambda_data["state_dg"].append(0.0)
-            else:
-                lambda_data["state_dg"].append(float(delta_f.iloc[0, i]))
-
-        lambda_data["cumulative_dg"] = lambda_data["state_dg"].copy()
-        lambda_data["dhdl"] = [0.0] * n_states
+        lambda_data["state_dg"] = lambda_data["cumulative_dg"].copy()
 
         # Extract overlap matrix for MBAR
-        if hasattr(fitted_model, "overlap_matrix"):
-            overlap_matrix = fitted_model.overlap_matrix
-            if overlap_matrix is not None:
-                # Convert to list for JSON serialization
-                lambda_data["overlap_matrix"] = overlap_matrix.tolist()
+        overlap_matrix = getattr(fitted_model, "overlap_matrix", None)
+        if overlap_matrix is not None:
+            lambda_data["overlap_matrix"] = overlap_matrix.tolist()
 
     if not lambda_data["lambdas"]:
         return None
@@ -61,6 +64,14 @@ def extract_lambda_data(fitted_model: Any, estimator_name: str) -> Optional[Dict
 def build_lambda_profiles(fitted_bound: Any, fitted_unbound: Any, estimator_name: str) -> Dict[str, Any]:
     """Build bound/unbound lambda profiles for one or more repeats."""
     estimator = estimator_name.upper()
+    frames = [
+        frame
+        for leg in (fitted_bound, fitted_unbound)
+        for model in (leg if isinstance(leg, list) else [leg])
+        for frame in fitted_frames(model)
+    ]
+    if frames:
+        energy_metadata(frames)
 
     if isinstance(fitted_bound, list):
         bound_profiles = [extract_lambda_data(fitted, estimator) for fitted in fitted_bound]

@@ -11,6 +11,13 @@ single-estimator and multi-estimator report generators.
 from typing import Optional, Dict, Any, Tuple
 import json as _json
 
+from .core.units import format_error, valid_error
+
+
+def _error_bars(errors: list) -> dict:
+    values = [valid_error(value) for value in errors]
+    return {"type": "data", "array": values, "visible": any(value is not None for value in values)}
+
 
 def _axis_style(title: str) -> Dict[str, Any]:
     """Return a consistent Plotly axis style."""
@@ -119,7 +126,7 @@ def build_lambda_plots_html(
     dhdl_unbound_traces = []
 
     for i, bound_profile in enumerate(bound_list):
-        repeat_label = f"Repeat {i+1}" if len(bound_list) > 1 else "Bound"
+        repeat_label = f"Repeat {i + 1}" if len(bound_list) > 1 else "Bound"
         lambdas = bound_profile.get("lambdas", [])
         cumulative_dg = bound_profile.get("cumulative_dg", [])
         dhdl = bound_profile.get("dhdl", [])
@@ -129,6 +136,7 @@ def build_lambda_plots_html(
                 {
                     "x": lambdas,
                     "y": cumulative_dg,
+                    "error_y": _error_bars(bound_profile.get("cumulative_dg_error", [])),
                     "mode": "lines+markers",
                     "name": repeat_label,
                     "line": {"width": 2},
@@ -149,7 +157,7 @@ def build_lambda_plots_html(
             )
 
     for i, unbound_profile in enumerate(unbound_list):
-        repeat_label = f"Repeat {i+1}" if len(unbound_list) > 1 else "Unbound"
+        repeat_label = f"Repeat {i + 1}" if len(unbound_list) > 1 else "Unbound"
         lambdas = unbound_profile.get("lambdas", [])
         cumulative_dg = unbound_profile.get("cumulative_dg", [])
         dhdl = unbound_profile.get("dhdl", [])
@@ -159,6 +167,7 @@ def build_lambda_plots_html(
                 {
                     "x": lambdas,
                     "y": cumulative_dg,
+                    "error_y": _error_bars(unbound_profile.get("cumulative_dg_error", [])),
                     "mode": "lines+markers",
                     "name": repeat_label,
                     "line": {"width": 2},
@@ -272,9 +281,9 @@ def build_repeats_table_html(
         </tr>
         <tr style="font-weight: bold; background: #e8f5e9;">
             <td>stderr</td>
-            <td class="value">{statistics.get("bound_stderr", 0):.2f}</td>
-            <td class="value">{statistics.get("unbound_stderr", 0):.2f}</td>
-            <td class="value">{statistics.get("ddG_stderr", 0):.2f}</td>
+            <td class="value">{format_error(statistics.get("bound_stderr"))}</td>
+            <td class="value">{format_error(statistics.get("unbound_stderr"))}</td>
+            <td class="value">{format_error(statistics.get("ddG_stderr"))}</td>
         </tr>
         """
 
@@ -531,7 +540,7 @@ def build_time_convergence_html(
             {
                 "x": x,
                 "y": y,
-                "error_y": {"type": "data", "array": err, "visible": True},
+                "error_y": _error_bars(err),
                 "name": "Bound",
                 "mode": "lines+markers",
                 "line": {"width": 3, "color": "rgb(76,175,80)"},
@@ -547,7 +556,7 @@ def build_time_convergence_html(
             {
                 "x": x,
                 "y": y,
-                "error_y": {"type": "data", "array": err, "visible": True},
+                "error_y": _error_bars(err),
                 "name": "Unbound",
                 "mode": "lines+markers",
                 "line": {"width": 3, "color": "rgb(244,67,54)"},
@@ -605,16 +614,16 @@ def build_bootstrap_html(
     </div>"""
 
     ddG_values = bootstrap_data.get("ddG_values", [])
-    ddG_mean = bootstrap_data.get("ddG_mean", 0.0)
-    ddG_std = bootstrap_data.get("ddG_std", 0.0)
-    ddG_stderr = bootstrap_data.get("ddG_stderr", 0.0)
-    n_bootstrap = bootstrap_data.get("n_bootstrap", 0)
 
     if not ddG_values:
         return """<div class="alert">
         <strong>ℹ️ Note:</strong> Bootstrap analysis yielded no data.
     </div>"""
 
+    ddG_mean = bootstrap_data["ddG_mean"]
+    ddG_std = format_error(bootstrap_data.get("ddG_std"), 3)
+    ddG_stderr = format_error(bootstrap_data.get("ddG_stderr"), 3)
+    n_bootstrap = bootstrap_data["n_bootstrap"]
     suffix_token = plot_suffix.lstrip("-")
     plot_id = f"bootstrap-hist-{suffix_token}" if suffix_token else "bootstrap-hist-plot"
 
@@ -650,8 +659,8 @@ def build_bootstrap_html(
             <thead><tr><th>Metric</th><th>Value</th></tr></thead>
             <tbody>
                 <tr><td><strong>Mean ΔΔG</strong></td><td class="value">{ddG_mean:.3f} kcal/mol</td></tr>
-                <tr><td><strong>Std Dev</strong></td><td class="value">{ddG_std:.3f} kcal/mol</td></tr>
-                <tr><td><strong>Stderr</strong></td><td class="value">{ddG_stderr:.3f} kcal/mol</td></tr>
+                <tr><td><strong>Std Dev</strong></td><td class="value">{ddG_std} kcal/mol</td></tr>
+                <tr><td><strong>Stderr</strong></td><td class="value">{ddG_stderr} kcal/mol</td></tr>
                 <tr><td><strong>N Bootstrap</strong></td><td class="value">{n_bootstrap}</td></tr>
             </tbody>
         </table>

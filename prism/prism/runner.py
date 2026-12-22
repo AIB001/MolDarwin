@@ -63,6 +63,7 @@ ENV_CONFIDENTIAL_MODE = "MD_GUARD_CONFIDENTIAL_MODE"
 ENV_MOLDARWIN_LEDGER_DIR = "MOLDARWIN_LEDGER_DIR"
 
 PREFIX_CERTIFICATE_SCHEMA = "md-prefix-certificate/1"
+_FEP_JOB = ".prism-fep-job.json"
 
 R3_LOCAL_FORCEFIELDS = frozenset({"gaff", "gaff2", "openff", "openff-2.0.0", "openff_unconstrained", "smirnoff"})
 R4_EXTERNAL_FORCEFIELDS: dict[str, str] = {
@@ -986,6 +987,199 @@ def _file_id(path: Path) -> tuple[int, int, int] | None:
     return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
+def _fep_root(directory: Path) -> Path:
+    nested = directory / "GMX_PROLIG_FEP"
+    if nested.is_dir() and (directory / "bound").is_dir():
+        raise ValueError("AMBIGUOUS_FEP_ROOT")
+    return nested if nested.is_dir() else directory
+
+
+def _fep_ids(args: argparse.Namespace) -> tuple[str, str]:
+    ref, mut = _resolve_fep_ligands(args)
+    return (
+        str(getattr(args, "from_id", None) or (ref.stem if ref else "ref")),
+        str(getattr(args, "to_id", None) or (mut.stem if mut else "mut")),
+    )
+
+
+def _existing_fep_output(root: Path) -> bool:
+    # The builder can overwrite the scaffold while leaving the old windows in place.
+    paths = ("GMX_PROLIG_FEP", "bound", "unbound", "common/hybrid", "hybrid.itp", "prism_summary.json", "fep_scaffold.json")
+    return any((root / name).exists() or (root / name).is_symlink() for name in paths)
+
+
+def _fep_source_hashes(args: argparse.Namespace, command: Sequence[str], root: Path) -> dict[str, str]:
+    """Bind both original and title-sanitized inputs to the supervised run."""
+    sources = [*_resolve_fep_ligands(args), *(getattr(args, k, None) for k in ("protein", "config", "fep_config"))]
+    sources.extend(command[i + 1] for i, arg in enumerate(command[:-1]) if arg in {"-lf", "--mutant"})
+    if (root / "preflight.json").is_file():
+        sources.append(root / "preflight.json")
+    digest = _load_physics_readout()._sha256_file
+    return {str(p): digest(p) for p in {Path(s).expanduser().resolve() for s in sources if s}}
+
+
+def _fep_build_hashes(root: Path) -> dict[str, str]:
+    """Only static scaffold inputs, never GROMACS scratch files or run outputs."""
+    digest = _load_physics_readout()._sha256_file
+    files = [
+        p for p in root.rglob("*")
+        if (
+            p.suffix in {".top", ".itp", ".sh"}
+            or p.name in {"fep_scaffold.json", "lambda_schedule.json", "coion_metadata.json"}
+            or (p.suffix == ".mdp" and p.parent.name == "mdps")
+            or (p.suffix == ".gro" and p.parent.name in {"input", "hybrid"})
+        )
+        and ".prism-history" not in p.parts and p.is_file()
+    ]
+    return {str(p): digest(p) for p in files}
+
+
+def _fep_windows(root: Path, count: int | None) -> list[Path]:
+    """Resolve both legs before running; never substitute an available repeat for a missing one."""
+    windows: list[Path] = []
+    expected = None
+    for name in ("bound", "unbound"):
+        leg = root / name
+        repeats = sorted(d for d in leg.glob("repeat*") if d.is_dir())
+        if repeats and (not (leg / "repeat1").is_dir() or (leg / "mdps").is_dir()):
+            raise ValueError("INVALID_FEP_REPEATS")
+        for directory in repeats or [leg]:
+            mdps = sorted((directory / "mdps").glob("prod_*.mdp"))
+            indices = [p.stem.removeprefix("prod_") for p in mdps]
+            if (
+                len(indices) < 2 or (count is not None and len(indices) != count)
+                or not all(i.isdigit() for i in indices)
+                or sorted(map(int, indices)) != list(range(len(indices)))
+            ):
+                raise ValueError("INVALID_FEP_WINDOW_SCHEDULE")
+            layout = ([d.name for d in repeats], indices)
+            if expected is not None and layout != expected:
+                raise ValueError("INCONSISTENT_FEP_WINDOW_SCHEDULE")
+            expected = layout
+            windows.extend(directory / f"window_{i}" for i in indices)
+    return windows
+
+
+def _validate_fep_protocol(
+    root: Path, windows: Sequence[Path], *, hardened: bool, prod_ns: float | None,
+) -> dict[str, Any]:
+    """Check every leg after driver preparation, allowing only declared production overrides."""
+    if __package__:
+        from .fep_protocol import validate_fep_mdps
+    else:
+        from runpy import run_path
+
+        validate_fep_mdps = run_path(str(Path(__file__).with_name("fep_protocol.py")))["validate_fep_mdps"]
+
+    manifest = json.loads((root / "fep_scaffold.json").read_bytes())
+    protocol = manifest["protocol"]
+    stages = protocol["stages"]
+    dirs = sorted({window.parent / "mdps" for window in windows})
+    if (
+        manifest["lambda_windows"] != protocol["n_windows"]
+        or len(windows) != len(dirs) * protocol["n_windows"]
+    ):
+        raise ValueError("INVALID_FEP_PROTOCOL")
+    prod = dict(stages["prod"])
+    if hardened:
+        prod["calc-lambda-neighbors"] = -1
+        if prod_ns is not None:
+            prod["nsteps"] = max(1, round(float(prod_ns) * 1000.0 / prod["dt"]))
+    effective = {**protocol, "stages": {**stages, "prod": prod}}
+    for directory in dirs:
+        if json.loads((directory / "lambda_schedule.json").read_bytes()) != protocol:
+            raise ValueError("INCONSISTENT_FEP_PROTOCOL")
+        validate_fep_mdps(directory, effective)
+    return prod
+
+
+def _fep_output_hashes(root: Path, windows: Sequence[Path]) -> dict[str, str]:
+    phys = _load_physics_readout()
+    actual = {
+        w for leg in (root / "bound", root / "unbound") for w in leg.rglob("window_*")
+        if w.is_dir() and ".prism-history" not in w.parts
+    }
+    if not actual:
+        raise ValueError("MISSING_PHYSICS_SUMMARY")
+    if actual != set(windows):
+        raise ValueError("INCOMPLETE_FEP_WINDOWS")
+    hashes = {}
+    for directory in windows:
+        xvg = phys._find_window_xvg(directory)
+        if not xvg or xvg.resolve() != xvg or not xvg.stat().st_size:
+            raise ValueError("MISSING_FEP_WINDOW_RESULT")
+        hashes[str(xvg)] = phys._sha256_file(xvg)
+        for name in ("prod.out.mdp", "prod.gro", "prod.tpr"):
+            path = directory / name
+            if path.is_file():
+                hashes[str(path)] = phys._sha256_file(path)
+    return hashes
+
+
+def _verify_fep_evidence(state: Mapping[str, Any]) -> None:
+    root = Path(state["fep_root"])
+    digest = _load_physics_readout()._sha256_file
+    if state.get("topology_l0_passed") is not True:
+        raise ValueError("Unverified FEP topology")
+    if state["stage"] == "completed" and not (state.get("fep_outputs") and state.get("summary")):
+        raise ValueError("Missing FEP evidence")
+    if any(digest(Path(p)) != sha for p, sha in state["fep_sources"].items()):
+        raise ValueError("FEP_INPUT_CHANGED")
+    if _fep_build_hashes(root) != state["fep_build"]:
+        raise ValueError("FEP_BUILD_CHANGED")
+    if "fep_outputs" in state:
+        windows = _fep_windows(root, None)
+        if _fep_output_hashes(root, windows) != state["fep_outputs"]:
+            raise ValueError("FEP_OUTPUT_CHANGED")
+
+
+def _check_fep_readout(root: Path, from_id: str, to_id: str) -> None:
+    """Raw imports have no job state; managed results must still match their original run."""
+    path = root / _FEP_JOB
+    if root.name == "GMX_PROLIG_FEP" and not path.exists():
+        path = root.parent / _FEP_JOB
+    if not path.exists():
+        return
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if state["stage"] not in {"built", "completed"} or Path(state["fep_root"]) != root:
+        raise ValueError("INCOMPLETE_FEP_JOB")
+    if (state["from_id"], state["to_id"]) != (from_id, to_id):
+        raise ValueError("FEP_ENDPOINT_MISMATCH")
+    _verify_fep_evidence(state)
+
+
+def _fep_temperature(root: Path, requested: float | None = None, *, required: bool = False) -> float:
+    """Reconcile the final production thermostats and any recorded XVG temperatures."""
+    temperatures = set() if requested is None else {float(requested)}
+    for mdp in root.rglob("prod*.mdp"):
+        if ".prism-history" in mdp.parts or not re.fullmatch(r"prod(?:_\d+|\.out)?\.mdp", mdp.name):
+            continue
+        refs = re.findall(r"(?im)^\s*ref[-_]t\s*=([^;\n]*)", mdp.read_text(encoding="utf-8"))
+        if len(refs) != 1 or not refs[0].strip():
+            raise ValueError(f"Missing or ambiguous production ref-t in {mdp}")
+        temperatures.update(float(v) for v in refs[0].split())
+    for leg in (root / "bound", root / "unbound"):
+        for window in leg.rglob("window_*"):
+            if ".prism-history" in window.parts or not window.is_dir():
+                continue
+            xvg = _load_physics_readout()._find_window_xvg(window)
+            if xvg is None:
+                continue
+            with xvg.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if line.strip() and not line.lstrip().startswith(("#", "@")):
+                        break
+                    match = re.search(r'@\s*subtitle\s+".*?\bT\s*=\s*([^\s(]+)\s*\(?K\b', line)
+                    if match:
+                        temperatures.add(float(match[1]))
+                        break
+    if not temperatures and not required:
+        return 310.0  # Legacy raw readout with no temperature metadata.
+    if len(temperatures) != 1 or not all(math.isfinite(t) and t > 0 for t in temperatures):
+        raise ValueError("INVALID_OR_INCONSISTENT_FEP_TEMPERATURE")
+    return temperatures.pop()
+
+
 def _mmpbsa_input_hashes(args: argparse.Namespace) -> dict[str, str]:
     sources = {"receptor": Path(args.protein)}
     if args.config:
@@ -1048,6 +1242,16 @@ def _run_lifecycle(spec: dict[str, Any]) -> int:
     try:
         _save_stage(path, state, "building")
         before = {p: _file_id(p) for p in _driver_paths(root, method)} if method in SPECIAL_DRIVERS else {}
+        if method == "fep":
+            if _existing_fep_output(root):
+                raise ValueError("STALE_FEP_OUTPUT")
+            before = {p: _file_id(p) for p in (root / "run_fep.sh", root / "build/run_fep.sh")}
+            args.run_id = spec["run_id"]
+            args.from_id, args.to_id = _fep_ids(args)
+            if args.from_id == args.to_id:
+                raise ValueError("AMBIGUOUS_FEP_ENDPOINTS")
+            state.update(from_id=args.from_id, to_id=args.to_id, scientific_validation="not_run")
+            state["fep_sources"] = spec.get("fep_sources") or _fep_source_hashes(args, spec["command"], root)
         # The MM/PBSA builder deletes its output tree. Never lose a prior result.
         if method == "mmpbsa" and (root / "GMX_PROLIG_MMPBSA" / "FINAL_RESULTS_MMPBSA.dat").exists():
             raise ValueError("STALE_METHOD_RESULT")
@@ -1075,6 +1279,32 @@ def _run_lifecycle(spec: dict[str, Any]) -> int:
             state["fep_mode"] = mode
             args.fep_mode = mode
             os.environ["PRISM_FEP_MODE"] = mode
+            fep_root = _fep_root(root)
+            state["fep_root"] = str(fep_root)
+            if any(
+                p.is_file() for leg in (fep_root / "bound", fep_root / "unbound")
+                for p in leg.rglob("*") if p.suffix in {".xvg", ".cpt", ".tpr"} or p.name == "prod.gro"
+            ):
+                raise ValueError("STALE_FEP_OUTPUT")
+            hybrid = fep_root / "common/hybrid/hybrid.itp"
+            if not hybrid.exists():
+                hybrid = fep_root / "hybrid.itp"
+            state["topology_l0_passed"] = False
+            if not hybrid.is_file():
+                raise ValueError("MISSING_FEP_TOPOLOGY")
+            audit = _load_physics_readout().audit_hybrid_topology_l0(hybrid)
+            json.dumps(audit, allow_nan=False)  # Keep a malformed audit out of the failure receipt.
+            state["topology_l0_audit"] = audit
+            if audit.get("passed") is not True or not audit.get("n_atoms"):
+                raise ValueError("FEP_TOPOLOGY_L0_FAILED")
+            state["topology_l0_passed"] = True
+            windows = _fep_windows(fep_root, getattr(args, "lambda_windows", None))
+            state["effective_fep_production"] = _validate_fep_protocol(
+                fep_root, windows, hardened=args.harden_gmx2026, prod_ns=getattr(args, "prod_ns", None),
+            )
+            state["fep_build"] = _fep_build_hashes(fep_root)
+            state["temp_k"] = _fep_temperature(fep_root, required=True)
+            _verify_fep_evidence(state)
         if not args.execute_driver:
             _save_stage(path, state, "built")
             return 0
@@ -1118,7 +1348,17 @@ def _run_lifecycle(spec: dict[str, Any]) -> int:
             summary_path = root / "prism_summary.json"
             summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
         else:
-            summary_path = _auto_extract_post_run_summary(args, root)
+            if method == "fep":
+                state["fep_outputs"] = _fep_output_hashes(fep_root, windows)
+                _verify_fep_evidence(state)
+            summary_path = _auto_extract_post_run_summary(args, root, state=state if method == "fep" else None)
+            if method == "fep" and summary_path:
+                records = json.loads(summary_path.read_text(encoding="utf-8"))["records"]
+                validated = bool(records) and all(
+                    row.get("converged") is True and not row.get("metadata", {}).get("diagnostic_only")
+                    for row in records
+                )
+                state["scientific_validation"] = "passed" if validated else "unverified"
         if summary_path:
             state["summary"] = str(summary_path)
             state["sha256"] = _load_physics_readout()._sha256_file(summary_path)
@@ -1164,6 +1404,14 @@ def _stage_info(
         metrics["stage"] = state["stage"]
         if state.get("fep_mode"):
             metrics["fep_mode"] = state["fep_mode"]
+        if meta["mode"] == "fep":
+            for key in ("topology_l0_passed", "scientific_validation", "temp_k"):
+                if key in state:
+                    metrics[key] = state[key]
+            if state["stage"] in {"built", "completed"}:
+                if any(key in meta and state[key] != meta[key] for key in ("from_id", "to_id", "fep_mode")):
+                    raise ValueError("Unexpected FEP job identity")
+                _verify_fep_evidence(state)
         if state.get("drivers"):
             metrics["driver_exit_code"] = state["drivers"][-1]["exit_code"]
             metrics["driver_executed"] = all(d["exit_code"] == 0 for d in state["drivers"])
@@ -1191,6 +1439,8 @@ def _stage_info(
     except (ValueError, KeyError, OSError, TypeError):
         warnings.append("invalid_prism_job_evidence")
         metrics["quality_passed"] = False
+        if meta["mode"] == "fep":
+            metrics["scientific_validation"] = "unverified"
         status = "error"
     return status, metrics, state
 
@@ -1264,7 +1514,7 @@ def _apply_gmx2026_hardening(args: argparse.Namespace, output_dir: Path) -> dict
         ]
         mdp_patch = phys.patch_prism_fep_mdps(
             target_fep,
-            prod_ns=float(prod_ns) if prod_ns is not None else 2.0,
+            prod_ns=float(prod_ns) if prod_ns is not None else None,
             calc_lambda_neighbors=-1,
             zero_trr=True,
         )
@@ -1277,13 +1527,13 @@ def _apply_gmx2026_hardening(args: argparse.Namespace, output_dir: Path) -> dict
 def _auto_extract_post_run_summary(
     args: argparse.Namespace,
     output_dir: Path,
+    *,
+    state: dict[str, Any] | None = None,
 ) -> Path | None:
     """Auto-extract ``prism_summary.json`` if raw MD trajectory or FEP ``dhdl.xvg`` outputs exist."""
     phys = _load_physics_readout()
     md_root = phys.md_production_dir(output_dir)
-    fep_root = (
-        (output_dir / "GMX_PROLIG_FEP") if (output_dir / "GMX_PROLIG_FEP").is_dir() else output_dir
-    )
+    fep_root = _fep_root(output_dir) if args.command == "fep" else output_dir
 
     has_md_traj = args.command == "md" and any(
         (md_root / name).is_file() for name in phys.MD_TRAJECTORIES
@@ -1299,6 +1549,7 @@ def _auto_extract_post_run_summary(
 
     md_readouts: list[dict[str, Any]] = []
     fep_edges: list[dict[str, Any]] = []
+    fep_network = None
 
     if has_md_traj:
         pid = getattr(args, "parent_id", None)
@@ -1315,24 +1566,33 @@ def _auto_extract_post_run_summary(
         )
 
     if has_fep_xvgs:
-        ref_lig, mut_lig = _resolve_fep_ligands(args)
-        from_id = getattr(args, "from_id", None) or (ref_lig.stem if ref_lig else "ref")
-        to_id = getattr(args, "to_id", None) or (mut_lig.stem if mut_lig else "mut")
+        from_id, to_id = _fep_ids(args)
+        temp_k = _fep_temperature(fep_root, required=True)
         fep_edges.append(
             phys.extract_fep_edge_readout(
                 fep_root,
-                from_id=str(from_id),
-                to_id=str(to_id),
+                from_id=from_id,
+                to_id=to_id,
+                temp_k=temp_k,
             )
         )
+        directed = getattr(args, "from_id", None) or _resolve_fep_ligands(args)[0]
+        fep_network = phys.analyze_fep_network(fep_edges, anchor_ligand=from_id if directed else None)
 
     if not md_readouts and not fep_edges:
         return None
 
-    summary = phys.compile_prism_bridge_summary(md_readouts=md_readouts, fep_edges=fep_edges)
-    if fep_edges and getattr(args, "fep_mode", None):
+    summary = phys.compile_prism_bridge_summary(md_readouts=md_readouts, fep_edges=fep_edges, fep_network=fep_network)
+    if fep_edges:
+        if state is not None:
+            _verify_fep_evidence(state)
+        if getattr(args, "run_id", None):
+            summary["run_id"] = args.run_id
         for row in summary["records"]:
-            row.setdefault("metadata", {})["fep_mode"] = args.fep_mode
+            meta = row.setdefault("metadata", {})
+            meta["temp_k"] = temp_k
+            if getattr(args, "fep_mode", None):
+                meta["fep_mode"] = args.fep_mode
     summary_path = output_dir / "prism_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return summary_path
@@ -1513,7 +1773,7 @@ def _saved_input_ids(directory: Path, method: str) -> dict[str, str]:
     root = directory.resolve()
     if method == "md" and root.name == "prod" and root.parent.name == "GMX_PROLIG_MD":
         root = root.parent
-    if root.name == f"GMX_PROLIG_{method.upper()}":
+    if root.name == f"GMX_PROLIG_{method.upper()}" and not (root / "preflight.json").is_file():
         root = root.parent
     path = root / "preflight.json"
     if not path.is_file():
@@ -1692,6 +1952,7 @@ def _run_readout(
             md_readouts.append(ro)
 
         single_fep = len(raw_fep_dirs) == 1
+        anchor = args.anchor_ligand
         for idx, fep_spec in enumerate(raw_fep_dirs):
             ex_from = raw_from_ids[idx] if idx < len(raw_from_ids) else None
             ex_to = raw_to_ids[idx] if idx < len(raw_to_ids) else None
@@ -1701,12 +1962,18 @@ def _run_readout(
                 ex_to,
                 single_edge=single_fep,
             )
+            fep_root = _fep_root(fep_path.resolve())
+            _check_fep_readout(fep_root, from_id, to_id)
+            if single_fep and not anchor and (
+                ex_from or fep_path != Path(fep_spec).expanduser() or _saved_input_ids(fep_path, "fep").get("from_id")
+            ):
+                anchor = from_id
             edge = phys.extract_fep_edge_readout(
                 fep_path,
                 from_id=from_id,
                 to_id=to_id,
                 discard_fraction=args.discard_fraction,
-                temp_k=args.temp_k,
+                temp_k=_fep_temperature(fep_root, args.temp_k),
             )
             if not edge["converged"]:
                 warnings.append(f"fep_nonconverged:{edge['edge_id']}")
@@ -1722,10 +1989,12 @@ def _run_readout(
             control_readouts.append(ctrl_ro)
 
         fep_network = (
-            phys.analyze_fep_network(fep_edges, anchor_ligand=args.anchor_ligand)
+            phys.analyze_fep_network(fep_edges, anchor_ligand=anchor)
             if fep_edges
             else None
         )
+        if fep_network and len(fep_edges) > 1 and fep_network.get("reference_declared") is False:
+            warnings.append("fep_reference_undeclared")
         control_gate = (
             phys.evaluate_md_control_gate(control_readouts) if control_readouts else None
         )
@@ -2075,6 +2344,27 @@ def _run_prism_inner(args: argparse.Namespace) -> dict[str, Any]:
 
     # Step 1: Mandatory H/3D + receptor preflight BEFORE leasing GPUs or spawning jobs.
     preflight = _run_preflight(args, validate_cat_to_prism, validate_pdb_file)
+    if args.command == "fep" and args.fep_analyze:
+        preflight_path = output_dir / "analysis_preflight.json"
+    elif args.command == "fep":
+        if _existing_fep_output(output_dir) or (output_dir / _FEP_JOB).exists():
+            # Do not relabel an earlier run via the readout's saved-ID fallback.
+            preflight_path = output_dir / "rejected_preflight.json"
+            preflight["ok"] = False
+            preflight.setdefault("errors", []).append({
+                "code": "STALE_FEP_OUTPUT", "message": "Use a new output directory for each FEP build."
+            })
+        elif preflight.get("ok"):
+            from_id, to_id = _fep_ids(args)
+            preflight["prism_method"] = "fep"
+            ids = preflight.setdefault("resolved_ids", {})
+            ids.setdefault("from_id", from_id)
+            ids.setdefault("to_id", to_id)
+            for name in ("config", "fep_config"):
+                source = getattr(args, name, None)
+                if source is not None and not Path(source).expanduser().is_file():
+                    preflight["ok"] = False
+                    preflight.setdefault("errors", []).append({"code": "MISSING_FEP_CONFIG", "message": str(source)})
     preflight_path.write_text(
         json.dumps(preflight, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -2138,7 +2428,7 @@ def _run_prism_inner(args: argparse.Namespace) -> dict[str, Any]:
         or (args.command == "fep" and not args.fep_analyze)
         or (args.command == "md" and (args.execute_driver or args.harden_gmx2026))
     ):
-        state_path = output_dir / f".prism-job-{uuid.uuid4().hex}.json"
+        state_path = output_dir / (_FEP_JOB if args.command == "fep" else f".prism-job-{uuid.uuid4().hex}.json")
         metadata["lifecycle"] = str(state_path)
         options = vars(args).copy()
         if args.command == "mmpbsa":
@@ -2147,6 +2437,8 @@ def _run_prism_inner(args: argparse.Namespace) -> dict[str, Any]:
                 if options.get(key):
                     options[key] = Path(options[key]).expanduser().resolve()
         spec = {"options": options, "state": str(state_path), "run_id": run_id, "command": cmd}
+        if args.command == "fep":
+            spec["fep_sources"] = _fep_source_hashes(args, cmd, output_dir)
         launch_cmd = [sys.executable, str(Path(__file__).resolve()), "_worker", json.dumps(spec, default=str)]
 
     # Step 2: Acquire GPU lease (supports zero-GPU dry-run mode).
@@ -2556,7 +2848,7 @@ def build_parser() -> argparse.ArgumentParser:
     readout_p.add_argument("--control-dir", type=Path, action="append", default=[])
     readout_p.add_argument("--anchor-ligand", default=None)
     readout_p.add_argument("--ligand-resname", default="LIG")
-    readout_p.add_argument("--temp-k", type=float, default=310.0)
+    readout_p.add_argument("--temp-k", type=float, help="FEP temperature (default: production metadata, else 310 K)")
     readout_p.add_argument("--discard-fraction", type=float, default=0.2)
     readout_p.add_argument("--gmx-bin", default="gmx")
     readout_p.add_argument("--output-dir", type=Path, required=True)

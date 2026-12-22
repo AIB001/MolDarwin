@@ -18,20 +18,21 @@ Example Usage:
     )
 
     results = analyzer.analyze()
-    print(f"ΔG = {results.delta_g:.2f} ± {results.delta_g_error:.2f} kcal/mol")
+    print(results.delta_g, results.delta_g_error)
 """
 
 import json
 import logging
-import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 
 from ..core.models import FEResults
 from ..core.convergence import compute_bootstrap, compute_time_convergence
+from ..core.diagnostics import build_convergence_summary
 from ..core.estimators import compute_free_energy_alchemlyb, compute_free_energy_gmx_bar, summarize_repeat_results
 from ..core.profiles import build_lambda_profiles
+from ..core.units import AnalysisDataError, format_error, validate_legs, validate_temperature
 from ..core.xvg_parser import parse_leg_data
 
 try:
@@ -81,7 +82,7 @@ class FEPAnalyzer:
     ...     estimator='MBAR'
     ... )
     >>> results = analyzer.analyze()
-    >>> print(f"ΔG = {results.delta_g:.2f} ± {results.delta_g_error:.2f} kcal/mol")
+    >>> print(results.delta_g, results.delta_g_error)
     """
 
     # Estimator mapping
@@ -132,7 +133,7 @@ class FEPAnalyzer:
         """
         self.bound_dirs = [Path(bound_dir)] if not isinstance(bound_dir, list) else [Path(d) for d in bound_dir]
         self.unbound_dirs = [Path(unbound_dir)] if not isinstance(unbound_dir, list) else [Path(d) for d in unbound_dir]
-        self.temperature = temperature
+        self.temperature = validate_temperature(temperature)
         self.estimator = estimator.upper()
         self.backend = backend.lower()
         self.energy_components = energy_components or ["elec", "vdw"]
@@ -200,6 +201,8 @@ class FEPAnalyzer:
                 udata = parse_leg_data(unbound_dir, "unbound", self.estimator, self.temperature, gmx, self.logger)
                 unbound_data_list.append(udata)
 
+            validate_legs(bound_data_list, unbound_data_list, self.temperature)
+
             # Compute free energies per repeat
             bound_results = []
             unbound_results = []
@@ -227,13 +230,13 @@ class FEPAnalyzer:
             summary = summarize_repeat_results(bound_results, unbound_results)
             delta_g_bound = summary["delta_g_bound"]
             delta_g_unbound = summary["delta_g_unbound"]
-            delta_g_error = math.sqrt(summary["error_bound"] ** 2 + summary["error_unbound"] ** 2)
+            delta_g_error = summary["delta_g_error"]
             delta_g = delta_g_bound - delta_g_unbound
 
             self.logger.info(f"FEP Analysis Results ({self.estimator}):")
             self.logger.info(f"  ΔG_bound   = {delta_g_bound:.3f} kcal/mol")
             self.logger.info(f"  ΔG_unbound = {delta_g_unbound:.3f} kcal/mol")
-            self.logger.info(f"  ΔΔG_bind   = {delta_g:.3f} ± {delta_g_error:.3f} kcal/mol")
+            self.logger.info(f"  ΔΔG_bind   = {delta_g:.3f} ± {format_error(delta_g_error, 3)} kcal/mol")
 
             # Build lambda profiles for plotting
             lambda_profiles = (
@@ -277,6 +280,7 @@ class FEPAnalyzer:
                 convergence=self._build_convergence_summary(),
                 metadata={
                     "temperature": self.temperature,
+                    "energy_unit": "kcal/mol",
                     "estimator": self.estimator,
                     "backend": self.backend,
                     "n_lambda_windows": self._count_lambda_windows(bound_data_list),
@@ -290,6 +294,8 @@ class FEPAnalyzer:
             )
 
             return self.results
+        except AnalysisDataError:
+            raise
         except Exception as exc:
             if self.allow_mock:
                 self.logger.warning(f"Analysis failed; falling back to mock results: {exc}")
@@ -325,26 +331,7 @@ class FEPAnalyzer:
         return self.results
 
     def _build_convergence_summary(self) -> Dict[str, Any]:
-        """Build convergence summary dictionary"""
-        summary = {
-            "time_convergence_performed": self.raw_data.get("time_convergence") is not None,
-            "bootstrap_performed": self.raw_data.get("bootstrap") is not None,
-        }
-
-        if self.raw_data.get("time_convergence"):
-            summary["time_convergence"] = {
-                "n_points": self.raw_data["time_convergence"].get("n_points", 0),
-                "converged": self.raw_data["time_convergence"].get("converged", False),
-            }
-
-        if self.raw_data.get("bootstrap"):
-            summary["bootstrap"] = {
-                "n_bootstrap": self.raw_data["bootstrap"].get("n_bootstrap", 0),
-                "mean_delta_g": self.raw_data["bootstrap"].get("mean_delta_g", 0.0),
-                "stderr_delta_g": self.raw_data["bootstrap"].get("stderr_delta_g", 0.0),
-            }
-
-        return summary
+        return build_convergence_summary(self.raw_data.get("time_convergence"), self.raw_data.get("bootstrap"))
 
     def _build_energy_decomposition(self) -> Dict[str, float]:
         """Build energy decomposition by component"""

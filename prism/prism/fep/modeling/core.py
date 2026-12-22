@@ -20,7 +20,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Optional
 
-from prism.fep.gromacs.mdp_templates import write_fep_mdps
+from prism.fep.gromacs.mdp_templates import (
+    merge_fep_config,
+    resolve_fep_protocol,
+    resolve_fep_schedule,
+    validate_fep_mdps,
+    write_resolved_fep_mdps,
+)
 from prism.forcefield.registry import discover_ligand_directory, resolve_ligand_artifact
 from prism.fep.modeling.hybrid_package import HybridPackageBuilder
 from prism.fep.modeling.leg_writer import LegWriter
@@ -56,16 +62,23 @@ class FEPScaffoldBuilder:
         self,
         output_dir: str,
         config: Optional[Dict] = None,
-        lambda_windows: int = 32,
-        lambda_strategy: str = "decoupled",
-        lambda_distribution: str = "nonlinear",
+        lambda_windows: Optional[int] = None,
+        lambda_strategy: Optional[str] = None,
+        lambda_distribution: Optional[str] = None,
         overwrite: bool = False,
     ) -> None:
         self.output_dir = self._normalize_output_dir(Path(output_dir))
-        self.config = config or {}
-        self.lambda_windows = lambda_windows
-        self.lambda_strategy = lambda_strategy
-        self.lambda_distribution = lambda_distribution
+        self.config = merge_fep_config(config)
+        self.schedule = resolve_fep_schedule(
+            self.config,
+            lambda_windows=lambda_windows,
+            lambda_strategy=lambda_strategy,
+            lambda_distribution=lambda_distribution,
+        )
+        self.lambda_windows = self.schedule["n_windows"]
+        self.lambda_strategy = self.schedule["strategy"]
+        self.lambda_distribution = self.schedule["distribution"]
+        self.protocol = None
         self.overwrite = overwrite
         self.replicas = max(
             1,
@@ -355,6 +368,7 @@ class FEPScaffoldBuilder:
             unbound_dir=unbound_dir,
         )
         self.layout = layout
+        self.protocol = None
         return layout
 
     def _replicate_repeat_layout(self, layout: FEPScaffoldLayout) -> None:
@@ -403,6 +417,9 @@ class FEPScaffoldBuilder:
             )
 
         for leg_dir in (layout.bound_dir, layout.unbound_dir):
+            for replica in range(1, self.replicas + 1):
+                mdps = leg_dir.parent / f"repeat{replica}" / "mdps"
+                validate_fep_mdps(mdps, self.protocol)
             conf_gro = leg_dir / "input" / "conf.gro"
             ligand_atoms = self._count_leading_residue_atoms(conf_gro)
             if ligand_atoms != hybrid_itp_atoms:
@@ -486,6 +503,12 @@ class FEPScaffoldBuilder:
             if path.exists():
                 yield path
 
+    def _write_leg_mdps(self, leg_dir: Path, name: str) -> None:
+        mdps = leg_dir / "mdps"
+        if self.protocol is None:
+            self.protocol = resolve_fep_protocol(mdps, self.config, self.schedule)
+        write_resolved_fep_mdps(mdps, self.config, self.protocol, name)
+
     def _write_bound_leg(self, layout: FEPScaffoldLayout, receptor_path: Path, ligand_seed_pdb: Path) -> None:
         """Write bound leg directory structure."""
         bound_input = layout.bound_dir / "input"
@@ -500,14 +523,7 @@ class FEPScaffoldBuilder:
         # Note: This creates a placeholder. Use build_from_components() with PRISM-built systems for complete setup.
         self._create_placeholder_system("bound", layout, receptor_path)
 
-        write_fep_mdps(
-            output_dir=str(layout.bound_dir / "mdps"),
-            lambda_strategy=self.lambda_strategy,
-            lambda_distribution=self.lambda_distribution,
-            lambda_windows=self.lambda_windows,
-            config=self.config,
-            leg_name="bound",
-        )
+        self._write_leg_mdps(layout.bound_dir, "bound")
 
     def _write_unbound_leg(self, layout: FEPScaffoldLayout, ligand_seed_pdb: Path) -> None:
         """Write unbound leg directory structure."""
@@ -517,40 +533,19 @@ class FEPScaffoldBuilder:
         # Note: This creates a placeholder. Use build_from_components() with PRISM-built systems for complete setup.
         self._create_placeholder_system("unbound", layout, protein_path=None)
 
-        write_fep_mdps(
-            output_dir=str(layout.unbound_dir / "mdps"),
-            lambda_strategy=self.lambda_strategy,
-            lambda_distribution=self.lambda_distribution,
-            lambda_windows=self.lambda_windows,
-            config=self.config,
-            leg_name="unbound",
-        )
+        self._write_leg_mdps(layout.unbound_dir, "unbound")
 
     def _write_bound_leg_from_prism(self, layout: FEPScaffoldLayout, prism_system_dir: Path) -> None:
         """Write bound leg from PRISM-built system."""
         self.leg_writer.copy_prism_system_to_leg(prism_system_dir, layout.bound_dir, "bound")
 
-        write_fep_mdps(
-            output_dir=str(layout.bound_dir / "mdps"),
-            lambda_strategy=self.lambda_strategy,
-            lambda_distribution=self.lambda_distribution,
-            lambda_windows=self.lambda_windows,
-            config=self.config,
-            leg_name="bound",
-        )
+        self._write_leg_mdps(layout.bound_dir, "bound")
 
     def _write_unbound_leg_from_prism(self, layout: FEPScaffoldLayout, prism_system_dir: Path) -> None:
         """Write unbound leg from PRISM-built system."""
         self.leg_writer.copy_prism_system_to_leg(prism_system_dir, layout.unbound_dir, "unbound")
 
-        write_fep_mdps(
-            output_dir=str(layout.unbound_dir / "mdps"),
-            lambda_strategy=self.lambda_strategy,
-            lambda_distribution=self.lambda_distribution,
-            lambda_windows=self.lambda_windows,
-            config=self.config,
-            leg_name="unbound",
-        )
+        self._write_leg_mdps(layout.unbound_dir, "unbound")
 
     def _create_placeholder_system(
         self, leg_name: str, layout: FEPScaffoldLayout, protein_path: Optional[Path] | None = None
@@ -604,6 +599,7 @@ class FEPScaffoldBuilder:
             "lambda_windows": self.lambda_windows,
             "lambda_strategy": self.lambda_strategy,
             "lambda_distribution": self.lambda_distribution,
+            "protocol": self.protocol,
             "hybrid_assets": {
                 "molecule_name": self.molecule_name,
                 "itp": self.hybrid_itp_filename,

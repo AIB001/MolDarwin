@@ -18,7 +18,9 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+from md_harness.guards.first_screen import SCREEN_ERRORS, FirstScreen
 
 from .gpu_lease import GpuLeaseError, GpuLeaseManager, utc_iso
 
@@ -321,6 +323,29 @@ class SubagentTask:
     # Assigned only by the sequence runner after independent verification.
     upstream_artifacts: tuple[str, ...] = ()
     reject_empty_delivery: bool = False
+    task_type: Literal["generic", "first_screen"] = "generic"
+    pool: str | Path | None = None
+    pool_sha256: str | None = None
+    top_percent: int | None = None
+    screen_dir: str | None = None
+    retry_of: str | None = None
+
+    def screen_contract(self) -> FirstScreen | None:
+        if self.task_type == "generic":
+            if any(v is not None for v in (
+                self.pool, self.pool_sha256, self.top_percent, self.screen_dir, self.retry_of,
+            )):
+                raise ValueError("Screen options require task_type=first_screen")
+            return None
+        if self.task_type != "first_screen" or self.role != "molcat":
+            raise ValueError("Expected a generic task or a MolCat first_screen task")
+        if not isinstance(self.pool, (str, Path)) or not str(self.pool).strip():
+            raise ValueError("first_screen requires a registered pool path")
+        return FirstScreen(
+            pool_sha256=self.pool_sha256 or "",
+            top_percent=FirstScreen.top_percent if self.top_percent is None else self.top_percent,
+            screen_dir=FirstScreen.screen_dir if self.screen_dir is None else self.screen_dir,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SubagentTask:
@@ -352,6 +377,12 @@ class SubagentTask:
             source_workspace=data.get("source_workspace"),
             metadata=dict(data.get("metadata") or {}),
             workflow=data.get("workflow"),
+            task_type=data.get("task_type", "generic"),
+            pool=data.get("pool"),
+            pool_sha256=data.get("pool_sha256"),
+            top_percent=data.get("top_percent"),
+            screen_dir=data.get("screen_dir"),
+            retry_of=data.get("retry_of"),
         )
 
 
@@ -509,11 +540,58 @@ class SubagentRunner:
     def __init__(self, runs_dir: str | Path | None = None) -> None:
         self.runs_dir = default_runs_dir(runs_dir)
 
-    def _write_status(self, run_dir: Path, payload: Mapping[str, Any]) -> None:
-        status_path = run_dir / "status.json"
-        tmp = run_dir / f".status.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
-        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, status_path)
+    def _run_dir(self, run_id: str) -> Path:
+        if (not isinstance(run_id, str) or not run_id.strip() or run_id in (".", "..")
+                or Path(run_id).name != run_id or (self.runs_dir / run_id).is_symlink()):
+            raise ValueError("Expected an isolated, single-component run ID")
+        return self.runs_dir / run_id
+
+    def _write_json(self, path: Path, payload: Mapping[str, Any]) -> None:
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _retry_link(self, previous: str, screen: FirstScreen) -> dict[str, str]:
+        prior = self._run_dir(previous)
+        result = self.collect([previous])
+        if not result["ok"]:
+            raise ValueError("retry_of must reference a valid completed attempt")
+        receipt = result["receipts"][0]
+        metrics = receipt["metrics"]
+        if (
+            receipt["role"] != "molcat" or receipt["run_id"] != previous
+            or receipt["status"] == "running" or metrics.get("task_type") != "first_screen"
+            or metrics.get("pool_sha256") != screen.pool_sha256
+            or metrics.get("top_percent") != screen.top_percent
+        ):
+            raise ValueError("retry_of must match the first-screen pool and cutoff")
+        return {"retry_of": previous, "retry_of_receipt_sha256": sha256_file(prior / "receipt.json")}
+
+    def _check_attempt(self, run_dir: Path, receipt: dict, raw: bytes) -> None:
+        """Check the dispatcher's pins before returning or linking a prior attempt."""
+        metrics = receipt["metrics"]
+        status = self.status(run_dir.name).get("run", {})
+        if status.get("task_type") != "first_screen" and metrics.get("task_type") != "first_screen":
+            return
+        process = run_dir / "trace.json"
+        if (
+            status.get("receipt_sha256") != hashlib.sha256(raw).hexdigest()
+            or receipt["run_id"] != run_dir.name or receipt["status"] != status.get("status")
+            or metrics.get("process_trace_path") != str(process) or process.is_symlink()
+            or metrics.get("process_trace_sha256") != sha256_file(process)
+        ):
+            raise ValueError("Changed first-screen dispatch evidence")
+        if "retry_of" in status:
+            prior = self._run_dir(status["retry_of"]) / "receipt.json"
+            if sha256_file(prior) != status["retry_of_receipt_sha256"]:
+                raise ValueError("Changed retry predecessor")
+        if receipt["status"] == "ok" or metrics.get("screen_verified"):
+            frozen = FirstScreen.from_dict(status).verify(run_dir / "workspace")
+            if (
+                frozen["sha256"]["trace"] != metrics.get("trace_sha256")
+                or frozen["receipt_sha256"] != metrics.get("freeze_receipt_sha256")
+            ):
+                raise ValueError("Changed scientific evidence")
 
     def run_one(self, task: SubagentTask) -> dict[str, Any]:
         """Execute a single isolated subagent task and return its bounded receipt."""
@@ -523,13 +601,19 @@ class SubagentRunner:
             raise ValueError("role must be non-empty")
 
         run_id = task.run_id or f"{task.role}-{uuid.uuid4().hex[:10]}"
-        run_dir = (self.runs_dir / run_id).resolve()
+        run_dir = self._run_dir(run_id)
         workspace_dir = run_dir / "workspace"
         codex_home = run_dir / "codex_home"
         claude_home = run_dir / "claude_home"
         profile_copy = run_dir / "profile"
         trace_path = run_dir / "trace.json"
         receipt_path = run_dir / "receipt.json"
+        screen = task.screen_contract()
+        attempt = {}
+        if screen is not None:
+            attempt = {**screen.contract(), "process_trace_path": str(trace_path)}
+            if task.retry_of is not None:
+                attempt.update(self._retry_link(task.retry_of, screen))
 
         execution = None
         table = None
@@ -549,10 +633,14 @@ class SubagentRunner:
                 task.env, task.timeout_s, task.gpu_count, task.gpu_pool, contract, table,
                 task.reject_empty_delivery,
             ])
+            if screen is not None:
+                execution["invocation"] = digest([execution["invocation"], screen.contract()])
 
-        workspace_dir.mkdir(parents=True, exist_ok=execution is None)
-        codex_home.mkdir(parents=True, exist_ok=True)
-        claude_home.mkdir(parents=True, exist_ok=True)
+        # Reserve the entire attempt atomically, including failed and concurrent runs.
+        run_dir.mkdir(parents=True, exist_ok=False)
+        workspace_dir.mkdir()
+        codex_home.mkdir()
+        claude_home.mkdir()
         if task.profile_dir is not None:
             src_profile = Path(task.profile_dir).expanduser().resolve()
             _copy_profile_dir(src_profile, profile_copy)
@@ -570,9 +658,10 @@ class SubagentRunner:
 
         start_utc = utc_iso()
         started_mono = time.monotonic()
-        self._write_status(
-            run_dir,
+        self._write_json(
+            run_dir / "status.json",
             {
+                **attempt,
                 "run_id": run_id,
                 "role": task.role,
                 "host": task.host,
@@ -596,6 +685,8 @@ class SubagentRunner:
         cmd: list[str] = []
 
         try:
+            if screen is not None:
+                screen.stage(Path(task.pool).expanduser(), workspace_dir)
             if _stage_installed_role(task, workspace_dir) and task.prompt:
                 task = replace(
                     task,
@@ -640,6 +731,9 @@ class SubagentRunner:
             child_env["MOLDARWIN_WORKSPACE"] = str(workspace_dir)
             child_env["MOLDARWIN_TRACE_PATH"] = str(trace_path)
             child_env["MOLDARWIN_RECEIPT_PATH"] = str(receipt_path)
+            if screen is not None:
+                child_env["MOLDARWIN_SCREEN_DIR"] = screen.screen_dir
+                child_env["MOLDARWIN_TOP_PERCENT"] = str(screen.top_percent)
             child_env["CODEX_HOME"] = str(codex_home)
             child_env["CLAUDE_CONFIG_DIR"] = str(claude_home)
             if profile_copy.is_dir():
@@ -734,6 +828,7 @@ class SubagentRunner:
 
         # Build full raw trace saved beside the bounded receipt.
         trace_record = {
+            **attempt,
             "schema": "md-subagent-trace/1",
             "run_id": run_id,
             "role": task.role,
@@ -766,7 +861,48 @@ class SubagentRunner:
             metrics["gpu_ids"] = leased_gpu_ids
 
         summary = ""
-        if parsed_json is not None:
+        handoff_trace = trace_path
+        if screen is not None:
+            # Keep the process result even when the scientific delivery fails. Never
+            # promote a detached launch, or copy child claims into a verified handoff.
+            trace_record["process_status"] = status
+            child = parsed_json or {}
+            if status == "ok":
+                declared = child.get("status", "ok")
+                if declared in ("running", "partial", "incomplete"):
+                    status = "partial"
+                elif declared == "timeout":
+                    status = "timeout"
+                elif declared != "ok" or child.get("ok", True) is not True:
+                    status = "error"
+            metrics.update(attempt, screen_verified=False)
+            try:
+                frozen = screen.verify(workspace_dir)
+            except SCREEN_ERRORS as exc:
+                trace_record["screen_error"] = str(exc)
+                warnings.append("first_screen_incomplete")
+                if status == "ok":
+                    status = "partial"
+                summary = f"First screen incomplete: {error_detail or exc}"[:240]
+            else:
+                handoff_trace = workspace_dir / frozen["trace_path"]
+                trace_record.update(frozen_screen=frozen, scientific_trace_path=str(handoff_trace))
+                metrics.update(
+                    screen_verified=True, parent_count=frozen["parent_count"],
+                    top_k=frozen["top_k"], counts=frozen["counts"], grading=frozen["grading"],
+                    trace_sha256=frozen["sha256"]["trace"],
+                    freeze_receipt_sha256=frozen["receipt_sha256"],
+                )
+                artifacts = [
+                    {"kind": name, "path": str(path), "sha256": digest_value}
+                    for name, path, digest_value in (
+                        ("frozen_receipt", handoff_trace.parent / "receipt.json", frozen["receipt_sha256"]),
+                        ("shortlist", workspace_dir / frozen["shortlist_path"], frozen["sha256"]["shortlist"]),
+                        ("scientific_trace", handoff_trace, frozen["sha256"]["trace"]),
+                    )
+                ]
+            trace_record["status"] = status
+        elif parsed_json is not None:
             if (isinstance(parsed_json.get("status"), str)
                     and parsed_json["status"] in VALID_STATUSES and status != "timeout"):
                 child_status = str(parsed_json["status"])
@@ -807,10 +943,11 @@ class SubagentRunner:
             metrics.update(execution_sha256=execution["sha256"], rule=execution["rule"],
                            steps=execution["steps"], exit_code=exit_code, duration_s=duration_s)
             trace_record["status"] = status
-        trace_path.write_text(
-            json.dumps(trace_record, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        self._write_json(trace_path, trace_record)
+        if screen is not None:
+            metrics["process_trace_sha256"] = sha256_file(trace_path)
+            if not summary:
+                summary = f"First screen {status}: freeze verified, independent grading pending"
 
         if not summary:
             if error_detail:
@@ -823,20 +960,34 @@ class SubagentRunner:
             else:
                 summary = f"{task.role} ({task.host}) finished with status={status}"
 
-        receipt = build_bounded_receipt(
+        handoff = dict(
             role=task.role,
             run_id=run_id,
             status=status,
             summary=summary,
             artifacts=artifacts,
             metrics=metrics,
-            trace_path=str(trace_path),
+            trace_path=str(handoff_trace),
             warnings=warnings,
         )
+        if screen is not None and _compact_size({"schema": RECEIPT_SCHEMA, **handoff}) > MAX_RECEIPT_BYTES:
+            # Avoid generic compaction dropping hashes or truncating process paths.
+            # The workspace is the same base used for workflow artifact paths.
+            handoff["artifacts"] = [
+                {**a, "path": str(Path(a["path"]).relative_to(workspace_dir))} for a in artifacts
+            ]
+            handoff["warnings"] = [*warnings[:2], "workspace_relative_artifacts"]
+        receipt = build_bounded_receipt(**handoff)
+        if screen is not None and (receipt["metrics"] != metrics or receipt["artifacts"] != handoff["artifacts"]):
+            raise ValueError("First-screen evidence exceeds the receipt limit; use shorter paths")
         written_bytes = write_receipt(receipt_path, receipt)
-        self._write_status(
-            run_dir,
+        if screen is not None:
+            attempt["receipt_sha256"] = hashlib.sha256(written_bytes).hexdigest()
+            attempt["scientific_trace_path"] = trace_record.get("scientific_trace_path")
+        self._write_json(
+            run_dir / "status.json",
             {
+                **attempt,
                 "run_id": run_id,
                 "role": task.role,
                 "host": task.host,
@@ -847,7 +998,7 @@ class SubagentRunner:
                 "duration_s": duration_s,
                 "receipt_bytes": len(written_bytes),
                 "workspace": str(workspace_dir),
-                "trace_path": str(trace_path),
+                "trace_path": str(handoff_trace),
                 "receipt_path": str(receipt_path),
             },
         )
@@ -879,7 +1030,7 @@ class SubagentRunner:
     def status(self, run_id: str | None = None) -> dict[str, Any]:
         """Inspect status for one run_id or all runs under ``self.runs_dir``."""
         if run_id is not None:
-            status_path = self.runs_dir / run_id / "status.json"
+            status_path = self._run_dir(run_id) / "status.json"
             if not status_path.is_file():
                 return {"ok": False, "error": f"Run '{run_id}' not found", "run_id": run_id}
             return {"ok": True, "run": json.loads(status_path.read_text(encoding="utf-8"))}
@@ -887,7 +1038,7 @@ class SubagentRunner:
         if self.runs_dir.is_dir():
             for entry in sorted(self.runs_dir.iterdir()):
                 st_path = entry / "status.json"
-                if entry.is_dir() and st_path.is_file():
+                if not entry.is_symlink() and entry.is_dir() and st_path.is_file():
                     try:
                         runs.append(json.loads(st_path.read_text(encoding="utf-8")))
                     except json.JSONDecodeError:
@@ -903,7 +1054,7 @@ class SubagentRunner:
             targets = [
                 entry.name
                 for entry in sorted(self.runs_dir.iterdir())
-                if entry.is_dir() and (entry / "receipt.json").is_file()
+                if not entry.is_symlink() and entry.is_dir() and (entry / "receipt.json").is_file()
             ]
         else:
             targets = []
@@ -912,7 +1063,7 @@ class SubagentRunner:
         missing: list[str] = []
         invalid: list[dict[str, Any]] = []
         for rid in targets:
-            rpath = self.runs_dir / rid / "receipt.json"
+            rpath = self._run_dir(rid) / "receipt.json"
             if not rpath.is_file():
                 missing.append(rid)
                 continue
@@ -922,9 +1073,14 @@ class SubagentRunner:
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 invalid.append({"run_id": rid, "errors": [f"invalid json: {exc}"]})
                 continue
-            errs = validate_receipt(parsed)
+            errs = validate_receipt(parsed) if isinstance(parsed, dict) else ["Invalid receipt"]
             if len(raw_bytes) > MAX_RECEIPT_BYTES:
                 errs.append(f"file exceeds {MAX_RECEIPT_BYTES} bytes ({len(raw_bytes)} bytes)")
+            if not errs:
+                try:
+                    self._check_attempt(rpath.parent, parsed, raw_bytes)
+                except SCREEN_ERRORS as exc:
+                    errs.append(str(exc))
             if errs:
                 invalid.append({"run_id": rid, "errors": errs})
             else:
@@ -961,6 +1117,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--host", choices=list(VALID_HOSTS), default="script")
     run_p.add_argument("--role", choices=list(VALID_ROLES), default="molcat")
     run_p.add_argument("--run-id", help="Explicit run_id (single-task mode)")
+    run_p.add_argument("--task-type", choices=("generic", "first_screen"), default="generic")
+    run_p.add_argument("--pool", type=Path, help="Registered blind pool to stage as pool.csv")
+    run_p.add_argument("--pool-sha256", help="Predeclared SHA-256 of the blind pool")
+    run_p.add_argument("--top-percent", type=int, help="Locked first-screen cutoff (default 20)")
+    run_p.add_argument("--screen-dir", help="Freeze directory under workspace (default artifacts/molcat/round1)")
+    run_p.add_argument("--retry-of", help="Prior first-screen run ID, with the same pool and cutoff")
     run_p.add_argument("--prompt", default="", help="Prompt text (for codex/claude hosts)")
     run_p.add_argument(
         "--command",
@@ -1067,12 +1229,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.subcommand == "run":
             env_map = _parse_env(args.env)
             tasks: list[SubagentTask] = []
+            screen_options = dict(
+                pool=args.pool, pool_sha256=args.pool_sha256, top_percent=args.top_percent,
+                screen_dir=args.screen_dir, retry_of=args.retry_of,
+            )
             if args.spec is not None:
+                if args.task_type != "generic" or any(v is not None for v in screen_options.values()):
+                    raise ValueError("Declare first-screen options on each task inside --spec")
                 tasks.extend(_load_batch_spec(args.spec))
             for cmd_str in args.commands:
                 tasks.append(
                     SubagentTask(
                         role=args.role,
+                        task_type=args.task_type,
+                        **screen_options,
                         host=args.host,
                         command=shlex.split(cmd_str),
                         prompt=args.prompt,
@@ -1098,6 +1268,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tasks.append(
                     SubagentTask(
                         role=args.role,
+                        task_type=args.task_type,
+                        **screen_options,
                         host=args.host,
                         command=trailing,
                         prompt=args.prompt,

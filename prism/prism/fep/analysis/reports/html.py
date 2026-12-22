@@ -15,6 +15,7 @@ from typing import Optional, Dict, Any, Tuple, Union, TYPE_CHECKING
 from datetime import datetime
 
 from .. import plots
+from ..core.units import format_error
 
 if TYPE_CHECKING:
     pass
@@ -74,7 +75,9 @@ class HTMLReportGenerator:
             Custom template path (future feature)
         """
         self.results = results
-        self.raw_data = raw_data or {}
+        self.raw_data = raw_data or {
+            key: getattr(results, key, None) for key in ("lambda_profiles", "time_convergence", "bootstrap")
+        }
         self.template_style = template_style
         self.template_path = template_path
 
@@ -114,7 +117,7 @@ class HTMLReportGenerator:
             "backend": getattr(self.results, "backend", "unknown"),
             "estimator": getattr(self.results, "estimator", "unknown"),
             "delta_g": getattr(self.results, "delta_g", 0.0),
-            "delta_g_error": getattr(self.results, "delta_g_error", float("nan")),
+            "delta_g_error": format_error(getattr(self.results, "delta_g_error", None)),
             "delta_g_bound": getattr(self.results, "delta_g_bound", 0.0),
             "delta_g_unbound": getattr(self.results, "delta_g_unbound", 0.0),
         }
@@ -193,7 +196,7 @@ class HTMLReportGenerator:
             <div class="summary-grid">
                 <div class="summary-item" style="grid-column: span 2; background: linear-gradient(135deg, #667eea15 0%, #764ba215 100%);">
                     <div class="label">ΔΔG Binding (kcal/mol)</div>
-                    <div class="value">{results_dict["delta_g"]:.2f} ± {results_dict["delta_g_error"]:.2f}</div>
+                    <div class="value">{results_dict["delta_g"]:.2f} ± {results_dict["delta_g_error"]}</div>
                     <div style="font-size: 0.8em; color: #666;">
                         ΔG_bound - ΔG_unbound = {results_dict["delta_g_bound"]:.2f} - {
             results_dict["delta_g_unbound"]:.2f}

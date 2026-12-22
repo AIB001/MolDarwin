@@ -25,9 +25,9 @@ For a 30-second collaborator orientation and verification commands, see [`START_
 
 The default `lead-e2e` [screening protocol](moldarwin/skills/orchestration/pillar-boundaries/SKILL.md) requires **Recall@20% >= 50%**. With 50,000 distinct registered parents and 100 real lab parents, at least 50 of those 100 must rank in the first 10,000. Rejected and failed lab parents count as misses. A generated semi-decoy is an unlabeled competitor, not an experimentally confirmed negative. This is a retrieval test, not evidence of binding.
 
-Lock both percentages before screening. `--top-percent` (integer 1-20) defines `K = floor(original_pool_size * top_percent / 100)` before any gates. Set it to 10 or 5 on both preparation and freeze for a tighter cutoff. `--min-lab-recall-percent` (integer 1-100) sets the minimum fraction of **all distinct registered lab parents** that must rank within K. The required hit count rounds up. Grading cannot override either threshold.
+Lock both percentages before screening. `--top-percent` (integer 1-20) defines `K = floor(original_pool_size * top_percent / 100)` before any gates. Set it to 10 or 5 on both preparation and freeze for a tighter cutoff. `--min-lab-recall-percent` (integer 50-100) sets the minimum fraction of **all distinct registered lab parents** that must rank within K. The required hit count rounds up. Grading cannot override either threshold.
 
-1. **Independent curator, outside the screening workspace.** Reserve the lab panel before generation. Use independent pocket inputs and verified PRISM checkpoints. Keep the generation manifests, hydrogenated files and QC records. Both CSVs need a `smiles` column. `--library` is optional; repeat `--generation-manifest` for additional batches. The curator rechecks `molecules_h/` and `PASS` status, applies MolCat parent registration across sources and requires contributions from at least two PRISM models after excluding lab overlaps.
+1. **Independent curator, outside the screening workspace.** Reserve the lab panel before generation. Use independent pocket inputs and verified PRISM checkpoints. Keep the generation manifests, hydrogenated files and QC records. Both CSVs need a `smiles` column. `--library` is optional; repeat `--generation-manifest` for additional batches. After QC and parent deduplication, require at least two PRISM models each contributing at least 1% of the entire pool exclusively (500 each at 50,000). Lab, library and cross-model overlaps do not count toward these quotas. This example is an exploratory screen:
 
 ```bash
 md-rsi prepare-screen --lab lab.csv --library library.csv \
@@ -38,7 +38,8 @@ md-rsi prepare-screen --lab lab.csv --library library.csv \
 2. **Blind ranker.** Pin `panel_sha256` offline. Release only `pool.csv` and approved target inputs to a fresh external screening workspace. Run the [MolCat cascade](moldarwin/skills/pillars/molcat/SKILL.md) with `--id-column parent_id`. Combine shards into a JSON array of actual score rows (`candidate_id` = pool `parent_id`). Each parent without a score needs one early-exit JSONL row with `entity_id`, `stage`, `tool_used`, `decision` (`rejected` or `failed`) and `reason`. Omit `--exits` if all parents were scored.
 
 ```bash
-molcat audit-scores rows.json --json > scores.json
+molcat audit-scores rows.json --require-engine unidock_score \
+    --require-engine gnina_cnn_affinity --json > scores.json
 md-bridge freeze-screen --pool pool.csv --scores scores.json --exits exits.jsonl \
     --top-percent 20 --output-dir round1 --ledger-dir .md_harness/ledger --json
 ```
@@ -51,9 +52,30 @@ md-rsi grade-screen --panel private/panel.json --panel-sha256 "$PANEL_SHA256" \
 md-rsi summarize-episodes review/ --json
 ```
 
-An incomplete freeze records `screen_freeze_failed` in the specified ledger, not a graded miss. Compare methods on the same development panel with identical thresholds using `md-verifier path-diff --baseline-trace baseline/graded_trace.jsonl --evolved-trace candidate/graded_trace.jsonl --json`. Only lab retrieval changes count as help or harm. Keep held-out reviews unavailable during RSI development.
+Pin the actual scoring columns with repeated `--require-engine` flags. A partial score vector is logged as `failed` with the missing engines, not as a chemical rejection. An incomplete freeze records `screen_freeze_failed` in the specified ledger, not a graded miss. Compare methods on the same development panel with identical thresholds using `md-verifier path-diff --baseline-trace baseline/graded_trace.jsonl --evolved-trace candidate/graded_trace.jsonl --json`. Only lab retrieval changes count as help or harm. Keep held-out reviews unavailable during RSI development.
+
+### Preregistering a paired screen
+
+Use separate lab CSVs for `dev` and `held_out`, and a single private `parent_id,series_id,split` CSV covering both. Never split a chemical series between the two. Before generation, pin the budget digest and the PRISM dry-run manifests. Retain the original plans privately. The actual run must start after registration and match the planned request. Repeat the plan and manifest flags for multiple batches.
+
+```bash
+md-rsi preregister-screen --lab lab-dev.csv --library library.csv --seed 42 \
+    --split dev --series-split series.csv --budget-sha256 "$BUDGET_SHA256" \
+    --generation-plan plans/manifest.json --output-dir lock-dev --json
+
+# After generation, use the preregistration_sha256 pinned by the curator.
+md-rsi prepare-screen --lab lab-dev.csv --library library.csv --seed 42 \
+    --preregistration lock-dev/preregistration.json --preregistration-sha256 "$LOCK_SHA256" \
+    --generation-manifest generation/manifest.json --output-dir private-dev --json
+```
+
+The grade reports a size-only descriptor baseline for preregistered panels, a parent-level interval, enrichment and the uniform-random pass probability. Unregistered panels, panels with fewer than 20 lab parents or five lab series, and unreachable thresholds are exploratory. For example, 50 hits among 100 lab parents at the default cutoff meets the retrieval gate, but without preregistration the result is still ineligible for promotion.
+
+An independent evaluator compares baseline and candidate on identical panels, thresholds and budgets; provide `--evidence baseline:<grade_receipt_sha256>` and `--evidence candidate:<grade_receipt_sha256>` per held-out pair. Production playbook updates require development evidence and a signed `--admission-receipt` for the exact proposed change. Keep `MD_RSI_SIGNING_KEY` out of ranker workspaces.
 
 ## Intermediate ranking and method choice
+
+For network FEP, declare `prism-runner readout --anchor-ligand ID` with the directed edge inputs. An implicit reference gives diagnostic contrasts only. Review each leg's time drift, uncertainty, repeat identity and overlap separately from reverse measurements and cycle closure. A tree has no closure test. Do not reuse stale protocol artifacts or rescale historical estimates globally: reanalyze identified raw data with verified temperature and units. Build completion does not validate an endpoint.
 
 For a medium-cost comparison after docking, request matched PRISM MM/PBSA estimates. Use a single equilibrated frame or a short trajectory. The following commands replay existing comparable calculations in one workspace.
 

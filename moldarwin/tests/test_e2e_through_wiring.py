@@ -1039,7 +1039,7 @@ def test_loop3_and_loop4_wiki_sop_vermem_casebook_gandalf_ruharness_sesa_circuit
     assert good_ev["ok"] is True
 
     # 4. Held-out RSI ratchet -> auto-writes causal decision to `SIM` `casebook.jsonl`
-    #    -> `md-evo promote-pool` promotes `exploration` bullet to `exploitation`!
+    #    An unrelated lineage verdict cannot promote an unsupported exploration bullet.
     base_ep_dir = tmp_path / "heldout_base"
     cand_ep_dir = tmp_path / "heldout_cand"
     base_ep_dir.mkdir()
@@ -1080,6 +1080,7 @@ def test_loop3_and_loop4_wiki_sop_vermem_casebook_gandalf_ruharness_sesa_circuit
                 "Metal coordination pre-check eliminated false-positive drift",
                 "--mutation-b",
                 "Added pr_metal_chelation_guard",
+                "--no-update-pack",
                 "--baseline",
                 str(base_ep_dir),
                 "--candidate",
@@ -1119,12 +1120,11 @@ def test_loop3_and_loop4_wiki_sop_vermem_casebook_gandalf_ruharness_sesa_circuit
                 "--json",
             ]
         )
-        == 0
+        == 1
     )
     prom_out = json.loads(capsys.readouterr().out)
-    assert prom_out["ok"] is True
-    assert prom_out["previous_pool"] == "exploration"
-    assert prom_out["new_pool"] == "exploitation"
+    assert "positive net credit and evidence" in prom_out["error"]
+    assert "pr_metal_chelation_guard" not in (fake_repo / "packs/pack-lead-optimization/SKILL.md").read_text()
 
     # 5. Co-Evolving Verifier (`Gandalf` two-sided anchor calibration + `RuHarness` escape fix)
     #    & `SESA` weak-boundary challenge generation + `EvoLink-Bench` stream audit!

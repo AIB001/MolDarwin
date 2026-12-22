@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import List
 
 from prism.fep.analysis import FEPAnalyzer, FEPMultiEstimatorAnalyzer, MultiEstimatorReportGenerator
+from prism.fep.analysis.core.units import format_error
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -343,7 +344,7 @@ def main(argv=None) -> int:
             logger.info("=" * 70)
             for name, results in multi_results.methods.items():
                 logger.info(
-                    f"{name}: ΔG = {results.delta_g:.2f} ± {results.delta_g_error:.2f} kcal/mol "
+                    f"{name}: ΔG = {results.delta_g:.2f} ± {format_error(results.delta_g_error)} kcal/mol "
                     f"(bound: {results.delta_g_bound:.2f}, unbound: {results.delta_g_unbound:.2f})"
                 )
             logger.info("-" * 70)
@@ -391,7 +392,9 @@ def main(argv=None) -> int:
             logger.info("=" * 70)
             logger.info("RESULTS SUMMARY")
             logger.info("=" * 70)
-            logger.info(f"Binding Free Energy (ΔG): {results.delta_g:.2f} ± {results.delta_g_error:.2f} kcal/mol")
+            logger.info(
+                f"Binding Free Energy (ΔG): {results.delta_g:.2f} ± {format_error(results.delta_g_error)} kcal/mol"
+            )
             logger.info(f"  Bound leg:   {results.delta_g_bound:.2f} kcal/mol")
             logger.info(f"  Unbound leg: {results.delta_g_unbound:.2f} kcal/mol")
             logger.info("=" * 70)

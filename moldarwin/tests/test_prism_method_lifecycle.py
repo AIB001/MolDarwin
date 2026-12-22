@@ -93,6 +93,18 @@ method, scripts = json.loads(Path(__file__).with_suffix(".json").read_text())
 assert "--" + method in args
 base = out / ("GMX_PROLIG_" + method.upper())
 base.mkdir(exist_ok=True)
+if method == "fep":
+    sys.path.insert(0, args_root)
+    from prism.fep.gromacs.mdp_templates import write_fep_mdps
+    hybrid = base / "common/hybrid/hybrid.itp"
+    hybrid.parent.mkdir(parents=True)
+    hybrid.write_text("[ atoms ]\\n1 C 1 HYB C1 1 0 12 C 0 12\\n")
+    for name in ("bound", "unbound"):
+        mdps = base / name / "repeat1/mdps"
+        mdps.mkdir(parents=True)
+        write_fep_mdps(mdps, lambda_windows=2, leg_name=name, config={"simulation": {"temperature": 300.0}})
+    protocol = json.loads((base / "bound/repeat1/mdps/lambda_schedule.json").read_bytes())
+    (base / "fep_scaffold.json").write_text(json.dumps({"lambda_windows": 2, "protocol": protocol}))
 for name, text in scripts.items():
     (base / name).write_text(text)
 """
@@ -139,7 +151,7 @@ def _launch(
 ) -> dict[str, Any]:
     protein, ligand = _write_prism_inputs(tmp)
     builder = tmp / "fake builder.py"
-    builder.write_text(FAKE_BUILDER, encoding="utf-8")
+    builder.write_text(f"args_root = {str(MOL_LAB_ROOT / 'prism')!r}\n" + FAKE_BUILDER, encoding="utf-8")
     if scripts is None:
         scripts = DRIVERS[method]
     contents = {name: PROLOGUE + text for name, text in scripts.items()}
@@ -372,8 +384,29 @@ def test_fep_build_only_preserves_requested_mode_for_inspection(tmp_path: Path) 
         assert result["status"] == "ok"
         assert result["metrics"]["fep_mode"] == "repex"
         assert result["metrics"]["stage"] == "built"
+        assert result["metrics"]["topology_l0_passed"] is True
+        assert result["metrics"]["scientific_validation"] == "not_run"
+        assert result["metrics"]["temp_k"] == 300
+        assert not result["metrics"].get("prism_summary_extracted")
         assert not result["metrics"].get("driver_executed")
     assert not (tmp_path / "out" / "executed").exists()
+
+
+def test_fep_second_launch_preserves_old_endpoint_identity(tmp_path: Path) -> None:
+    scripts = {"run_fep.sh": "exit 0\n"}
+    _launch(tmp_path, "fep", scripts=scripts, execute=False, extra=("--from-id", "Z", "--to-id", "A"))
+    original = (tmp_path / "out" / "preflight.json").read_bytes()
+    result = _cli(
+        tmp_path, "fep", "--protein", str(tmp_path / "protein.pdb"),
+        "--reference", str(tmp_path / "mutant.sdf"), "--mutant", str(tmp_path / "ligand_3d_h.sdf"),
+        "--from-id", "A", "--to-id", "Z", "--output-dir", str(tmp_path / "out"),
+        "--cli-bin", shlex.join([sys.executable, str(tmp_path / "fake builder.py")]), "--dry-run-gpu", rc=1,
+    )
+    assert "stale_fep_output" in result["warnings"]
+    assert "gpu_dry_run_mode" not in result["warnings"]
+    assert (tmp_path / "out" / "preflight.json").read_bytes() == original
+    assert not (tmp_path / "out" / "executed").exists()
+    assert _cli(tmp_path, "status", "trial")["metrics"]["stage"] == "built"
 
 
 @pytest.mark.parametrize("ligand_ff", ["mmff", "match", "hybrid"])

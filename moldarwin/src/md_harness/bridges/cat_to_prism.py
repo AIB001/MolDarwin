@@ -14,11 +14,25 @@ from pathlib import Path
 from statistics import NormalDist
 from typing import Any
 
-from md_harness.ledger.models import ARTIFACT_KINDS
+from md_harness.ledger.models import (
+    ARTIFACT_KINDS,
+    HypothesisRecord,
+    MeasurementRecord,
+    canonical_json_bytes,
+)
 from md_harness.ledger.store import WorkspaceLedger, resolve_ledger_dir
 
 BRIDGE_SCHEMA = "md-bridge-cat-to-prism/1"
 DEFAULT_MIN_Z_SPREAD = 1e-4
+
+POSE_SCOPE_FIELDS = (
+    "target_id", "structure_id", "receptor_id", "receptor_state_id", "receptor_sha256",
+    "ligand_state_id", "protonation_state_id", "pose_cluster", "pose_id", "pose_sha256",
+    "protocol_id", "protocol_sha256",
+)
+POSE_LABELS = ("pose_cluster", "protonation_state_id")
+PoseScope = tuple[tuple[str, str], ...]
+PoseKey = tuple[str, PoseScope]
 
 _HYDROGEN_SYMBOLS = frozenset({"H", "D", "T"})
 _SD_PROP_RE = re.compile(r"^>\s*<([^>]+)>")
@@ -54,10 +68,7 @@ _NON_MEASUREMENT_PROP_KEYS = frozenset(
         "inchi",
         "standard_inchi_key",
         "inchi_key",
-        "protonation_state_id",
-        "receptor_id",
-        "pose_cluster",
-        "structure_id",
+        *POSE_SCOPE_FIELDS,
         "coordinate_source",
         "hydrogens",
         "status",
@@ -182,6 +193,68 @@ def _lookup_prop_case_insensitive(props: Mapping[str, Any], key: str) -> Any:
         if str(k).strip().lower() == target:
             return v
     return None
+
+
+def pose_fields(row: Mapping[str, Any]) -> dict[str, str]:
+    """Normalize declared identity fields without inventing missing IDs."""
+    fields = {}
+    for source in (row.get("metadata"), row.get("premise_scope"), row):
+        if isinstance(source, Mapping):
+            for key in POSE_SCOPE_FIELDS:
+                value = _lookup_prop_case_insensitive(source, key)
+                if value is not None and str(value).strip():
+                    fields[key] = str(value).strip()
+    if fields.get("protonation_state_id", "").lower() == "unspecified_explicit_h":
+        del fields["protonation_state_id"]
+    return fields
+
+
+def pose_scope(fields: Mapping[str, Any]) -> PoseScope:
+    values = {"receptor_id": "default", **pose_fields(fields)}
+    return tuple(sorted(values.items()))
+
+
+def pose_scope_id(scope: PoseScope) -> str:
+    return sha256_bytes(canonical_json_bytes(dict(scope)))[:16]
+
+
+def measurement_scope(record: MeasurementRecord) -> PoseScope:
+    return pose_scope({"metadata": record.metadata, "premise_scope": record.premise_scope})
+
+
+def pose_retirement_keys(scope: PoseScope) -> dict[str, str]:
+    # The ledger matches a single premise key/value globally, including future rows.
+    return {f"{key}@{pose_scope_id(scope)}": value for key, value in scope if key in POSE_LABELS}
+
+
+def registered_poses(
+    ledger: WorkspaceLedger, measurements: Sequence[MeasurementRecord],
+) -> dict[PoseKey, HypothesisRecord]:
+    """Recover pose identities from ledger links, including pre-scope bridge records."""
+    by_id = {m.record_id: m for m in measurements}
+    unscored = {
+        e.payload["hypothesis_id"]: (e.payload["parent_id"], pose_scope(e.payload["premise_scope"]))
+        for e in ledger.list_events(kind="unscored_pose_registered")
+    }
+    poses = {}
+    for hyp in ledger.list_hypotheses():
+        if not hyp.hypothesis_id.startswith("hyp_pose_"):
+            continue
+        if hyp.relied_on_ids:
+            linked = [by_id.get(mid) for mid in hyp.relied_on_ids]
+            if any(m is None or m.is_retired or m.metadata.get("diagnostic_only") for m in linked):
+                continue
+            keys = {(m.parent_id, measurement_scope(m)) for m in linked}
+            if len(keys) != 1:
+                continue
+            key = keys.pop()
+        else:
+            parent = hyp.hypothesis_id.removeprefix("hyp_pose_")
+            key = unscored.get(hyp.hypothesis_id, (parent, pose_scope({})))
+        pid, scope = key
+        if hyp.hypothesis_id in {f"hyp_pose_{pid}", f"hyp_pose_{pid}@{pose_scope_id(scope)}"}:
+            poses[key] = hyp
+    return poses
 
 
 def _source_fields(props: Mapping[str, Any]) -> dict[str, str]:
@@ -696,8 +769,9 @@ def _evaluate_record(
             "errors": errors,
         }
 
-    prot_raw = declared_protonation_state_id or merged_props.get("protonation_state_id")
-    rec_raw = declared_receptor_id or merged_props.get("receptor_id")
+    scope = {**pose_fields(merged_props), **pose_fields(extra_properties or {})}
+    prot_raw = declared_protonation_state_id or scope.get("protonation_state_id")
+    rec_raw = declared_receptor_id or scope.get("receptor_id")
     return (
         {
             "record_index": record_index,
@@ -715,6 +789,7 @@ def _evaluate_record(
             "z_max": parsed.z_max,
             "z_spread": parsed.z_spread,
             "coordinate_source": declared_coordinate_source or "SDF_3D",
+            **scope,
             "protonation_state_id": str(prot_raw) if prot_raw else "UNSPECIFIED_EXPLICIT_H",
             "receptor_id": str(rec_raw) if rec_raw else None,
             "properties": merged_props,
@@ -837,6 +912,8 @@ def _commit_cat_to_prism_to_ledger_batched(
     recorded_measurement_ids: list[str] = []
     created_hypothesis_ids: list[str] = []
     existing_hypothesis_ids: list[str] = []
+    poses = registered_poses(ledger, ledger.list_measurements(view="all"))
+    retirements = ledger.list_retirements()
 
     err_keys_lower = {
         uncertainty_key.strip().lower(),
@@ -871,13 +948,20 @@ def _commit_cat_to_prism_to_ledger_batched(
             elif c_status == "conflict":
                 candidate_conflicts.append(parent_id)
 
-        premise_scope: dict[str, Any] = {
-            "protonation_state_id": str(rec.get("protonation_state_id") or "UNSPECIFIED_EXPLICIT_H"),
-            "receptor_id": str(rec.get("receptor_id") or "default"),
-        }
-        pose_cluster = _lookup_prop_case_insensitive(prop_map, "pose_cluster")
-        if isinstance(pose_cluster, str) and pose_cluster.strip():
-            premise_scope["pose_cluster"] = pose_cluster.strip()
+        fields = {**pose_fields(prop_map), **pose_fields(rec)}
+        if not fields.get("receptor_id") and receptor_info and receptor_info.get("sha256"):
+            fields.setdefault("receptor_sha256", str(receptor_info["sha256"]))
+        scope = pose_scope(fields)
+        premise_scope = dict(scope)
+        # A repeat of an already retired pose must materialize as retired too.
+        scoped_keys = pose_retirement_keys(scope)
+        for ret in retirements:
+            if ret.premise_key in scoped_keys and scoped_keys[ret.premise_key] == ret.premise_value:
+                premise_scope[ret.premise_key] = ret.premise_value
+        retired = any(
+            r.premise_key in premise_scope and premise_scope[r.premise_key] == r.premise_value
+            for r in retirements
+        )
 
         global_err = _parse_numeric_value(
             _lookup_prop_case_insensitive(prop_map, uncertainty_key)
@@ -933,22 +1017,28 @@ def _commit_cat_to_prism_to_ledger_batched(
             rec_meas_ids.append(meas_rec.record_id)
             recorded_measurement_ids.append(meas_rec.record_id)
 
-        hyp_id = f"hyp_pose_{parent_id}"
-        existing_hyp = ledger.get_hypothesis(hyp_id)
+        existing_hyp = poses.get((parent_id, scope))
+        hyp_id = existing_hyp.hypothesis_id if existing_hyp else f"hyp_pose_{parent_id}"
+        if existing_hyp is None and ledger.get_hypothesis(hyp_id) is not None:
+            hyp_id = f"{hyp_id}@{pose_scope_id(scope)}"
+            existing_hyp = ledger.get_hypothesis(hyp_id)
         if existing_hyp is None:
             used_ids = [source_art_id] if source_art_id else []
-            ledger.add_hypothesis(
+            poses[parent_id, scope] = ledger.add_hypothesis(
                 claim=(
                     f"3D explicit-H binding pose for {parent_id} "
-                    f"(protonation_state_id={premise_scope['protonation_state_id']}, "
-                    f"receptor_id={premise_scope['receptor_id']}) is physically stable."
+                    f"({', '.join(f'{k}={v}' for k, v in scope)}) is physically stable."
                 ),
                 hypothesis_id=hyp_id,
-                status="active",
+                status="gated" if retired else "active",
                 relied_on_ids=rec_meas_ids,
                 used_ids=used_ids,
                 notes="Auto-registered by cat-to-prism bridge preflight.",
             )
+            if not rec_meas_ids:
+                ledger.append_event("unscored_pose_registered", {
+                    "hypothesis_id": hyp_id, "parent_id": parent_id, "premise_scope": dict(scope),
+                })
             created_hypothesis_ids.append(hyp_id)
         else:
             existing_hypothesis_ids.append(hyp_id)
@@ -1052,7 +1142,7 @@ def validate_cat_to_prism(
     Rejects flat 2D SDFs (``z_spread < 1e-4``) and zero-explicit-H SDFs with
     structured fail-closed errors and SHA-256 provenance. Optionally routes
     accepted records across 3 uncertainty zones and commits artifacts,
-    ``predicted_model`` measurements, and ``hyp_pose_<parent_id>`` binding
+    ``predicted_model`` measurements, and scope-specific binding pose
     hypotheses directly into ``WorkspaceLedger``.
     """
     accepted: list[dict[str, Any]] = []

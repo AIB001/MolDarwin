@@ -23,14 +23,7 @@ from typing import Any
 
 #: Rows per shard when an adapter expresses no opinion.
 #:
-#: A *code* constant, not a setting.  Shard boundaries decide the artifact's
-#: file layout, so if this tracked worker count or GPU count the same
-#: deterministic computation would commit different bytes on a four-core laptop
-#: than on a sixty-four-core node, and every cache entry would be machine-local.
-#: An adapter whose per-molecule cost is orders of magnitude higher (docking,
-#: retrosynthesis) declares its own constant instead; that is still code, still
-#: machine-independent, and still covered by the plugin version already present
-#: in the pipeline revision.
+#: This is a ceiling. Adaptive plans may use smaller ranges to fill the lanes.
 DEFAULT_SHARD_ROWS = 50_000
 
 #: Cap on lanes, matching :class:`~molcat.environment.models.ExecutionPlan`.
@@ -75,6 +68,8 @@ class StageResources:
     #: that exists went unused.  Copied into the stage's response metadata so
     #: an eight-hour CPU run is never silent about having been one.
     notes: tuple[str, ...] = ()
+    #: The runner's verified invocation, including plugin version and external inputs.
+    invocation_key: str | None = None
 
     def __post_init__(self) -> None:
         if self.workers < 1 or self.workers > MAX_WORKERS:
@@ -118,6 +113,7 @@ class StageResources:
             "batch_size": self.batch_size,
             "shard_rows": self.shard_rows,
             "notes": self.notes,
+            "invocation_key": self.invocation_key,
         }
         unknown = set(changes) - set(fields)
         if unknown:
@@ -161,6 +157,8 @@ class ShardTask:
     device: str = "cpu"
     batch_size: int = 65_536
     progress_dir: Path | None = None
+    #: Shared input and policy digest; range coordinates are checked separately.
+    checkpoint_identity: str = ""
 
     def __post_init__(self) -> None:
         if self.index < 0:

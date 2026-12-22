@@ -21,6 +21,7 @@ from md_harness.evo.playbook import (
     compile_playbook_to_pack,
     crossover_playbooks,
     load_playbook,
+    playbook_proposal_id,
     verify_playbook_delta,
 )
 from md_harness.evo.reflector import reflect_on_runs, select_micro_batch
@@ -117,6 +118,15 @@ def _emit(payload: dict[str, Any], as_json: bool, lines: list[str]) -> None:
             print(ln)
 
 
+def _emit_proposal(candidate: DomainPlaybook, pack_dir: Path, as_json: bool) -> int:
+    proposal_id = playbook_proposal_id(candidate, pack_dir)
+    _emit(
+        {"ok": True, "proposal_id": proposal_id, "candidate": candidate.to_dict()},
+        as_json, [f"--proposal-id {proposal_id}"],
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="md-evo",
@@ -183,6 +193,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_prom.add_argument("--max-skill-lines", type=int, default=60, help="Max compiled SKILL.md line budget (default: 60)")
     p_prom.add_argument("--repo-root", type=Path, default=None)
     p_prom.add_argument("--json", action="store_true")
+    for command in (p_comp, p_ev, p_prom):
+        command.add_argument(
+            "--admission-receipt", type=Path,
+            help="Signed md-rsi record-decision log for the exact proposal (MD_RSI_SIGNING_KEY)",
+        )
+    for command in (p_ev, p_prom):
+        command.add_argument(
+            "--proposal-only", action="store_true",
+            help="Print the exact candidate and --proposal-id for independent evaluation without writing",
+        )
 
     p_cov = sub.add_parser(
         "coverage",
@@ -476,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
                 pdir = root / "packs" / pid
                 if (pdir / "playbook.json").is_file():
                     pb = load_playbook(pdir)
-                    compiled.append(compile_playbook_to_pack(pb, pdir))
+                    compiled.append(compile_playbook_to_pack(pb, pdir, admission_receipt=args.admission_receipt))
             lines = [
                 f"Compiled {c['pack_id']}@{c['variant_id']} -> SKILL.md ({c['skill_lines']} lines, {c['bullet_count']} bullets)"
                 for c in compiled
@@ -488,6 +508,20 @@ def main(argv: list[str] | None = None) -> int:
             pdir = root / "packs" / args.pack
             active_pb = load_playbook(pdir) if (pdir / "playbook.json").is_file() else None
             ref = reflect_on_runs(args.pack, args.run_dir, arm=args.arm, playbook=active_pb)
+            if not ref["ok"] or not ref["task_fitness"]:
+                raise ValueError("No matching development tasks; archive and wiki unchanged")
+            archive = load_archive(pdir, args.pack)
+            snap = active_pb.to_dict() if args.snapshot_playbook and active_pb is not None else None
+            entry = upsert_archive_variant(
+                archive,
+                variant_id=args.variant,
+                parent_ids=args.parent,
+                task_fitness=ref["task_fitness"],
+                notes=args.notes,
+                code_mutations=args.code_mutation,
+                playbook_snapshot=snap,
+                screen_reviews=ref.get("screen_reviews"),
+            )
             wiki_summary: dict[str, Any] | None = None
             if not args.no_update_wiki and pdir.is_dir():
                 wiki = load_physics_wiki(pdir)
@@ -500,17 +534,6 @@ def main(argv: list[str] | None = None) -> int:
                     "entries_after": after_count,
                     "added_count": max(0, after_count - before_count),
                 }
-            archive = load_archive(pdir, args.pack)
-            snap = active_pb.to_dict() if args.snapshot_playbook and active_pb is not None else None
-            entry = upsert_archive_variant(
-                archive,
-                variant_id=args.variant,
-                parent_ids=args.parent,
-                task_fitness=ref["task_fitness"],
-                notes=args.notes,
-                code_mutations=args.code_mutation,
-                playbook_snapshot=snap,
-            )
             save_archive(archive, pdir)
             payload = {
                 "ok": True,
@@ -678,7 +701,9 @@ def main(argv: list[str] | None = None) -> int:
                     _emit(payload, as_json, lines)
                     return 1
 
-                comp = compile_playbook_to_pack(child, pdir)
+                if args.proposal_only:
+                    return _emit_proposal(child, pdir, as_json)
+                comp = compile_playbook_to_pack(child, pdir, admission_receipt=args.admission_receipt)
                 payload = {
                     "ok": True,
                     "mode": "gepa_crossover",
@@ -730,7 +755,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
 
             child, applied = apply_delta_ops(pb, ops, new_variant_id=args.new_variant, max_edits=cap)
-            comp = compile_playbook_to_pack(child, pdir)
+            if args.proposal_only:
+                return _emit_proposal(child, pdir, as_json)
+            comp = compile_playbook_to_pack(child, pdir, admission_receipt=args.admission_receipt)
             payload = {
                 "ok": True,
                 "mode": "ace_delta",
@@ -775,13 +802,17 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
 
             prev_pool = pb.by_id()[args.bullet_id].pool
+            if prev_pool != "exploration":
+                raise ValueError("Only exploration bullets can be promoted")
             child, applied = apply_delta_ops(
                 pb,
                 ops,
                 new_variant_id=args.new_variant,
                 max_edits=1,
             )
-            comp = compile_playbook_to_pack(child, pdir)
+            if args.proposal_only:
+                return _emit_proposal(child, pdir, as_json)
+            comp = compile_playbook_to_pack(child, pdir, admission_receipt=args.admission_receipt)
             payload = {
                 "ok": True,
                 "mode": "promote_pool",
@@ -806,6 +837,8 @@ def main(argv: list[str] | None = None) -> int:
             pdir = root / "packs" / args.pack
             pb = load_playbook(pdir)
             ref = reflect_on_runs(args.pack, args.run_dir, arm=args.arm, playbook=pb)
+            if not ref["ok"]:
+                raise ValueError("No matching development tasks for coverage")
             coverage = ref["bullet_coverage"]
             rubric = ref["process_rubric"]
             payload = {

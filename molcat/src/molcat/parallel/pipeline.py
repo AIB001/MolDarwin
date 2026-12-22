@@ -7,26 +7,23 @@ while CPU consumers finish prior batches; backpressure caps unfinished batches.
 from __future__ import annotations
 
 import json
-import hashlib
 import multiprocessing as mp
 from collections import deque
-from dataclasses import replace
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from dataclasses import replace
 
+from molcat.config.canonical import canonical_sha256
 from molcat.io.atomic import atomic_write_bytes
 
 
-def _finish(worker, task, input_identity=None):
-    from dataclasses import replace
+def _finish(worker, task):
     from molcat.parallel.progress import report_activity
-    from molcat.parallel.shards import OUTCOME_FILENAME
+    from molcat.parallel.shards import OUTCOME_FILENAME, _validate_rows_in
     task = replace(task, device='cpu')
     directory = next(iter(task.output_paths.values())).parent
     try:
         outcome = worker(task)
-        if input_identity is not None:
-            outcome = replace(outcome, metadata={**outcome.metadata,
-                'postprocess_input_identity': input_identity})
+        _validate_rows_in(task, outcome)
         atomic_write_bytes(directory / OUTCOME_FILENAME,
                            json.dumps(dict(outcome.metadata), sort_keys=True).encode())
         report_activity(task, "idle", rows_completed=task.row_count)
@@ -36,13 +33,13 @@ def _finish(worker, task, input_identity=None):
         raise
 
 
-def run_pipeline(tasks, *, worker, postprocess, lanes, workers, on_complete,
+def run_pipeline(tasks, *, worker, postprocess, lanes, workers, on_complete, on_failure,
                  split=None, join=None, reuse_checkpoints=True):
     if split is not None:
         if join is None:
             raise ValueError('split postprocessing requires an ordered join')
         return _run_split_pipeline(tasks, worker=worker, postprocess=postprocess,
-            lanes=lanes, workers=workers, on_complete=on_complete,
+            lanes=lanes, workers=workers, on_complete=on_complete, on_failure=on_failure,
             split=split, join=join, reuse_checkpoints=reuse_checkpoints)
     from molcat.parallel.shards import _execute_shard, _pin_worker, _shard_failure
     gpu_count = min(workers, len(lanes), len(tasks))
@@ -84,6 +81,7 @@ def run_pipeline(tasks, *, worker, postprocess, lanes, workers, on_complete,
                     else:
                         on_complete(task)
                 except Exception as error:
+                    on_failure(task)
                     if failure is None:
                         failure = (task, error)
                     # Drain already-started useful work, but never launch more inputs.
@@ -93,14 +91,22 @@ def run_pipeline(tasks, *, worker, postprocess, lanes, workers, on_complete,
 
 
 def _run_split_pipeline(tasks, *, worker, postprocess, lanes, workers,
-                        on_complete, split, join, reuse_checkpoints):
+                        on_complete, on_failure, split, join, reuse_checkpoints):
     """Preserve engine calls; share finer CPU tasks and the existing digest checkpoints."""
-    from molcat.parallel.shards import (
-        _execute_shard, _pin_worker, _shard_failure, _read_checkpoint,
-        _write_checkpoint, _collect, OUTCOME_FILENAME,
-    )
-    from molcat.parallel.progress import write_progress, read_progress
     from molcat.artifacts.hashing import sha256_file
+    from molcat.parallel.progress import read_progress, write_progress
+    from molcat.parallel.shards import (
+        OUTCOME_FILENAME,
+        _collect,
+        _execute_shard,
+        _pin_worker,
+        _read_checkpoint,
+        _shard_failure,
+        _validate_ranges,
+        _validate_rows_in,
+        _write_checkpoint,
+    )
+
     context = mp.get_context('spawn')
     gpu_count = min(workers, len(lanes), len(tasks))
     queue = context.Queue()
@@ -129,6 +135,7 @@ def _run_split_pipeline(tasks, *, worker, postprocess, lanes, workers,
         if pending:
             return
         outcome = join(task, produced, chunks)
+        _validate_rows_in(task, outcome)
         directory = next(iter(task.output_paths.values())).parent
         atomic_write_bytes(directory / OUTCOME_FILENAME,
             json.dumps(dict(outcome.metadata), sort_keys=True).encode())
@@ -137,21 +144,30 @@ def _run_split_pipeline(tasks, *, worker, postprocess, lanes, workers,
 
     def accept_production(task, produced):
         metrics['producer_batches_completed'] += 1
-        chunks = tuple(split(task, produced))
+        chunks = tuple(
+            replace(chunk, checkpoint_identity=canonical_sha256({
+                'producer': produced.checkpoint_identity,
+                'parent_range': [task.index, task.row_offset, task.row_count],
+                'inputs': [sha256_file(path) for path in chunk.input_files],
+            }))
+            for chunk in split(task, produced)
+        )
+        # Chunk offsets are relative to this producer's parent range. The raw
+        # files may have zero or many records per parent.
+        _validate_ranges(chunks, task.row_count)
         pending = set()
         for chunk in chunks:
             chunk_root = next(iter(chunk.output_paths.values())).parent.parent
-            identity = hashlib.sha256(json.dumps(
-                [sha256_file(p) for p in chunk.input_files]).encode()).hexdigest()
-            old = _read_checkpoint(chunk_root, chunk.index, tuple(chunk.output_paths)) if reuse_checkpoints else None
-            if old is not None and old.metadata.get('postprocess_input_identity') == identity:
+            old = _read_checkpoint(chunk_root, chunk.index, tuple(chunk.output_paths),
+                                   expected=chunk) if reuse_checkpoints else None
+            if old is not None:
                 metrics['quality_chunks_completed'] += 1
                 metrics['quality_chunks_reused'] += 1
                 metrics['quality_rows_completed'] += old.rows_in
                 metrics['quality_rows_reused'] += old.rows_in
             else:
                 pending.add(chunk.index)
-                ready.append((task.index, chunk, identity))
+                ready.append((task.index, chunk))
         active[task.index] = (task, produced, chunks, pending)
         finish_parent(task.index)
 
@@ -160,8 +176,8 @@ def _run_split_pipeline(tasks, *, worker, postprocess, lanes, workers,
           ProcessPoolExecutor(max_workers=workers, mp_context=context) as cpu):
         while True:
             while ready and len(consumers) < workers:
-                index, chunk, identity = ready.popleft()
-                consumers[cpu.submit(_finish, postprocess, chunk, identity)] = (index, chunk)
+                index, chunk = ready.popleft()
+                consumers[cpu.submit(_finish, postprocess, chunk)] = (index, chunk)
             while (not exhausted and failure is None and len(producers) < gpu_count
                    and len(active) + len(producers) < capacity):
                 task = next(remaining, None)
@@ -170,13 +186,20 @@ def _run_split_pipeline(tasks, *, worker, postprocess, lanes, workers,
                     break
                 directory = next(iter(task.output_paths.values())).parent
                 prod_root = directory / 'production'
-                produced = replace(task, output_paths={
+                produced = replace(task, checkpoint_identity=canonical_sha256({
+                    'production': task.checkpoint_identity,
+                }), output_paths={
                     p: prod_root / f'shard-{task.index:05d}' / f'{p}.parquet'
                     for p in task.output_paths})
-                old = _read_checkpoint(prod_root, task.index, tuple(task.output_paths)) if reuse_checkpoints else None
+                old = _read_checkpoint(prod_root, task.index, tuple(task.output_paths),
+                                       expected=produced) if reuse_checkpoints else None
                 if old is not None:
                     metrics['producer_batches_reused'] += 1
-                    accept_production(task, produced)
+                    try:
+                        accept_production(task, produced)
+                    except Exception as error:
+                        on_failure(task)
+                        failure = (task, error)
                 else:
                     producers[gpu.submit(_execute_shard, worker, produced)] = (task, produced)
             report()
@@ -194,18 +217,20 @@ def _run_split_pipeline(tasks, *, worker, postprocess, lanes, workers,
                     if producing:
                         produced = item[1]
                         prod_root = next(iter(produced.output_paths.values())).parent.parent
-                        _write_checkpoint(prod_root, produced.index, _collect(produced, tuple(produced.output_paths)))
+                        _write_checkpoint(prod_root, produced,
+                                          _collect(produced, tuple(produced.output_paths)))
                         accept_production(task, produced)
                     else:
                         index, chunk = item
                         chunk_root = next(iter(chunk.output_paths.values())).parent.parent
                         outcome = _collect(chunk, tuple(chunk.output_paths))
-                        _write_checkpoint(chunk_root, chunk.index, outcome)
+                        _write_checkpoint(chunk_root, chunk, outcome)
                         metrics['quality_chunks_completed'] += 1
                         metrics['quality_rows_completed'] += outcome.rows_in
                         active[index][3].remove(chunk.index)
                         finish_parent(index)
                 except Exception as error:
+                    on_failure(task)
                     if failure is None:
                         failure = (task, error)
             report()

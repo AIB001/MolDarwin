@@ -49,10 +49,13 @@ Use the cascade skill's **Read the run** and **Build score rows** procedures. Jo
 
 ### Freeze once
 
+Lock the score columns with one `--require-engine` per engine on `molcat audit-scores` (for example `--require-engine unidock_score --require-engine gnina_cnn_affinity`). Partial vectors remain diagnostic. The freeze records them as `failed` with missing engine names, even if a fallback is favorable. Do not submit a duplicate exit.
+
 Require a disjoint, exact partition of pool IDs: one final score row or one early exit with exactly `entity_id` (pool ID), `decision` (`rejected` or `failed`), `stage`, `tool_used` and `reason` as nonempty blind strings. Keep scored vetoes in the audit, not in both files. Omit `--exits` only for complete score coverage. In a fresh attempt directory, coordinate one freeze with the Lead:
 
 ```bash
-molcat audit-scores rows.json --json > scores.json
+molcat audit-scores rows.json --require-engine unidock_score \
+  --require-engine gnina_cnn_affinity --json > scores.json
 md-bridge freeze-screen --pool pool.csv --scores scores.json --exits exits.jsonl --top-percent 20 \
   --output-dir artifacts/molcat/round1 --ledger-dir .md_harness/ledger --json
 ```

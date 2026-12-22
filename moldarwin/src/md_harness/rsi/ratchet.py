@@ -9,7 +9,7 @@ import math
 import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -17,6 +17,7 @@ from typing import Any
 
 from md_harness.rsi.casebook import VALID_CASE_VERDICTS, record_case
 from md_harness.rsi.episode import EpisodeBundle
+from md_harness.rsi.screen_protocol import compare_screen_pair
 
 DECISION_SCHEMA = "md-rsi-decision/1"
 VALID_TRACKS = frozenset({"code_instrument", "conditional_skill", "boundary_hardening"})
@@ -58,8 +59,34 @@ class PairedComparison:
     baseline_pass_rate: float
     candidate_pass_rate: float
     pass_rate_delta: float
-    mcnemar_p_value: float
+    mcnemar_p_value: float | None
     cost_deltas: dict[str, dict[str, float | None]]
+    pairing_errors: tuple[str, ...] = ()
+    screen_pairs: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def mean_lab_recall_delta(self) -> float | None:
+        if not self.screen_pairs:
+            return None
+        # Compare the sign before rounding, including cancellations across lab sizes.
+        deltas = (
+            Fraction(
+                pair["candidate"]["lab_hits"] - pair["baseline"]["lab_hits"],
+                pair["protocol"]["lab_count"],
+            )
+            for pair in self.screen_pairs.values()
+        )
+        return float(sum(deltas) / len(self.screen_pairs))
+
+    def screen_summary(self) -> dict[str, Any]:
+        if self.pairing_errors:
+            return {"pairing_errors": list(self.pairing_errors)}
+        if not self.screen_pairs:
+            return {}
+        return {
+            "screen_pairs": self.screen_pairs,
+            "mean_lab_recall_delta": self.mean_lab_recall_delta,
+        }
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +108,7 @@ class PairedComparison:
             "pass_rate_delta": round(self.pass_rate_delta, 6),
             "mcnemar_p_value": self.mcnemar_p_value,
             "cost_deltas": self.cost_deltas,
+            **self.screen_summary(),
         }
 
 
@@ -113,8 +141,11 @@ class RatchetDecision:
 def compare_paired_episodes(
     baseline: Sequence[EpisodeBundle],
     candidate: Sequence[EpisodeBundle],
+    *,
+    split: str | None = "held_out",
+    verification_evidence: Sequence[str] | None = None,
 ) -> PairedComparison:
-    """Compute paired contingency table, exact two-sided McNemar p-value, and cost deltas."""
+    """Compare identified pairs. Admission additionally requires role-pinned grade receipts."""
     base_counts = Counter(ep.task_id for ep in baseline)
     cand_counts = Counter(ep.task_id for ep in candidate)
     base_dups = tuple(sorted(tid for tid, count in base_counts.items() if count > 1))
@@ -126,6 +157,41 @@ def compare_paired_episodes(
     common = tuple(sorted(set(base_map) & set(cand_map)))
     base_only = tuple(sorted(set(base_map) - set(cand_map)))
     cand_only = tuple(sorted(set(cand_map) - set(base_map)))
+
+    # Inspect the original sequences: a duplicate generic record must not hide a screen.
+    screen_tasks = {ep.task_id for side in (baseline, candidate) for ep in side if ep.is_screen}
+    screen_pairs = {}
+    errors = []
+    seen_traces = set()
+    for tid in sorted(screen_tasks):
+        if base_counts[tid] != 1 or cand_counts[tid] != 1:
+            errors.append(f"UNPAIRED_SCREEN_TASK: {tid} requires exactly one episode per side")
+            continue
+        try:
+            pair = compare_screen_pair(base_map[tid], cand_map[tid], split=split)
+        except ValueError as exc:
+            errors.append(f"{exc} (task_id={tid})")
+            continue
+        traces = (pair["baseline"]["trace_sha256"], pair["candidate"]["trace_sha256"])
+        if traces in seen_traces:
+            errors.append(f"REPLAYED_SCREEN_PAIR: duplicate trace pair (task_id={tid})")
+        seen_traces.add(traces)
+        screen_pairs[tid] = pair
+
+    if screen_pairs and not errors and verification_evidence is not None:
+        for role in ("baseline", "candidate"):
+            expected = {f"{role}:{p[role]['grade_receipt_sha256']}" for p in screen_pairs.values()}
+            provided = {item for item in verification_evidence if item.startswith(f"{role}:")}
+            if expected != provided:
+                errors.append(
+                    f"SCREEN_EVIDENCE_MISMATCH: require --evidence {role}:<grade_receipt_sha256> "
+                    "for each held-out screen"
+                )
+
+    # Never silently test a surviving subset or turn an invalid pair into a tie.
+    if errors:
+        common = ()
+        screen_pairs = {}
 
     both_pass = 0
     gain = 0
@@ -150,7 +216,7 @@ def compare_paired_episodes(
     baseline_rate = baseline_pass / n_common if n_common else 0.0
     candidate_rate = candidate_pass / n_common if n_common else 0.0
     rate_delta = candidate_rate - baseline_rate
-    p_value = exact_mcnemar_pvalue(loss=loss, gain=gain)
+    p_value = None if errors else exact_mcnemar_pvalue(loss=loss, gain=gain)
 
     cost_keys: set[str] = set()
     for tid in common:
@@ -195,6 +261,8 @@ def compare_paired_episodes(
         pass_rate_delta=rate_delta,
         mcnemar_p_value=p_value,
         cost_deltas=cost_deltas,
+        pairing_errors=tuple(errors),
+        screen_pairs=screen_pairs,
     )
 
 
@@ -217,15 +285,19 @@ def evaluate_ratchet(
     dev_candidate: Sequence[EpisodeBundle] | None = None,
 ) -> RatchetDecision:
     """Enforce fail-closed admission gates (admit | reject | defer) on held-out episodes."""
-    comp = compare_paired_episodes(baseline, candidate)
+    clean_evidence = tuple(e.strip() for e in verification_evidence if e.strip())
+    comp = compare_paired_episodes(baseline, candidate, verification_evidence=clean_evidence)
     dev_comp = (
-        compare_paired_episodes(dev_baseline, dev_candidate)
+        compare_paired_episodes(dev_baseline, dev_candidate, split="dev")
         if dev_baseline is not None and dev_candidate is not None
         else None
     )
 
-    clean_evidence = tuple(e.strip() for e in verification_evidence if e.strip())
-    reject_reasons: list[str] = []
+    reject_reasons = list(comp.pairing_errors)
+    if dev_comp is not None:
+        reject_reasons.extend(f"DEV_{error}" for error in dev_comp.pairing_errors)
+    elif any(ep.is_screen for ep in (dev_baseline or dev_candidate or ())):
+        reject_reasons.append("UNPAIRED_SCREEN_TASK: provide both dev splits")
     defer_reasons: list[str] = []
 
     if not proposal_id.strip():
@@ -242,8 +314,11 @@ def evaluate_ratchet(
         reject_reasons.append(
             "AMBIGUOUS_DUPLICATE_TASKS: duplicate task_id entries detected in held-out bundle"
         )
-    if len(comp.common_task_ids) == 0:
+    if not comp.common_task_ids and not comp.pairing_errors:
         reject_reasons.append("NO_COMMON_HELD_OUT_TASKS: zero paired held-out tasks to compare")
+    recall_delta = comp.mean_lab_recall_delta
+    if recall_delta is not None and recall_delta < 0:
+        reject_reasons.append(f"HELD_OUT_RECALL_REGRESSION: mean_lab_recall_delta={recall_delta:.6g}")
     if comp.net_gain < 0:
         reject_reasons.append(
             f"HELD_OUT_NET_REGRESSION: net_gain={comp.net_gain} (gain={comp.gain}, loss={comp.loss})"
@@ -267,13 +342,14 @@ def evaluate_ratchet(
             track=track,
             decision="reject",
             reasons=tuple(reject_reasons),
-            claims_verified=bool(claims_verified and clean_evidence),
+            claims_verified=bool(claims_verified and clean_evidence and not comp.pairing_errors),
             verification_evidence=clean_evidence,
             comparison=comp,
             dev_comparison=dev_comp,
         )
 
     # Non-regression passed; evaluate admit vs defer
+    assert comp.mcnemar_p_value is not None
     if len(comp.common_task_ids) < min_common_tasks:
         defer_reasons.append(
             f"INSUFFICIENT_SAMPLE_SIZE: n_common={len(comp.common_task_ids)} < min_common_tasks={min_common_tasks}"
@@ -287,7 +363,8 @@ def evaluate_ratchet(
     else:
         # comp.net_gain == 0: allow admission only for a lossless verified cost reduction
         qualifies_cost_win = False
-        if allow_cost_win and comp.loss == 0 and comp.cost_deltas:
+        recall_loss = any(pair["lab_recall_delta"] < 0 for pair in comp.screen_pairs.values())
+        if allow_cost_win and comp.loss == 0 and not recall_loss and comp.cost_deltas:
             ratios = [
                 stats["ratio"]
                 for stats in comp.cost_deltas.values()
@@ -474,6 +551,7 @@ def comparison_to_observed_delta(comparison: PairedComparison) -> dict[str, Any]
         "mcnemar_p_value": comparison.mcnemar_p_value,
         "wall_ratio": wall_stats.get("ratio"),
         "cost_ratios": cost_ratios,
+        **comparison.screen_summary(),
     }
 
 

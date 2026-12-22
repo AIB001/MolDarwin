@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from md_harness.bridges.screen import rank_cutoff
 from md_harness.evo.pareto import extract_physics_campaign_fitness, extract_task_fitness
 from md_harness.evo.physics_rsi import (
     collect_physics_feedback_bundle,
@@ -16,7 +20,10 @@ from md_harness.evo.physics_rsi import (
 )
 from md_harness.evo.playbook import DomainPlaybook, load_playbook
 from md_harness.host.profiles import find_repo_root
-from md_harness.rsi.lineage import _EMBEDDED_PACK_RE, _TASK_PREFIX_TO_PACK
+from md_harness.ledger.models import SCREEN_TRACE_SCHEMA, sha256_bytes, valid_screen_sources
+from md_harness.rsi.episode import EpisodeBundle, parse_episode_dict
+from md_harness.rsi.lineage import _EMBEDDED_PACK_RE, _TASK_PREFIX_TO_PACK, infer_episode_pack_id
+from md_harness.rsi.screen_protocol import _checked_grade, lab_membership_sha256
 
 COVERAGE_SCHEMA = "md-evo-bullet-coverage/1"
 RUBRIC_SCHEMA = "md-evo-skillcoach-rubric/1"
@@ -117,6 +124,145 @@ def _infer_pack_from_tid(task_id: str) -> str:
     return "unclassified"
 
 
+def _check_learning_input(row: Mapping[str, Any]) -> None:
+    """Do not let a generic results or campaign reader bypass the screen review gate."""
+    if not isinstance(row, Mapping) or row.get("split", "dev") != "dev":
+        raise ValueError("Reflection accepts development data only")
+    if (
+        str(row.get("schema", "")).startswith("md-screen-")
+        or "screen_grade" in row or "grade_receipt_sha256" in row
+        or str(row.get("episode_id", "")).startswith("screen_")
+        or Path(str(row.get("trace_path", ""))).name == "graded_trace.jsonl"
+        or "lab_recall" in row
+    ):
+        raise ValueError("Use a registered development review directory for graded screens")
+
+
+def _screen_trace_summary(trace: Path, grade: dict[str, Any]) -> dict[str, Any]:
+    """Stream the local development trace. Keep aggregates, not identities or source tags."""
+    digest = hashlib.sha256()
+    seen: set[str] = set()
+    lab: dict[str, list[str]] = {}
+    ranks: list[int] = []
+    decisions: Counter[str] = Counter()
+    lab_decisions: Counter[str] = Counter()
+    exits: Counter[str] = Counter()
+    engines: Counter[str] = Counter()
+    ranked = 0
+    with trace.open("rb") as stream:
+        for line in stream:
+            digest.update(line)
+            row = json.loads(line)
+            if (
+                not isinstance(row, dict) or row.get("schema") != SCREEN_TRACE_SCHEMA
+                or row.get("split", "dev") != "dev"
+                or row.get("top_percent") != grade["top_percent"]
+                or row.get("min_lab_recall_percent") != grade["min_lab_recall_percent"]
+                or not valid_screen_sources(row.get("sources")) or "rank" not in row
+                or any(not isinstance(row.get(k), str) or not row[k].strip()
+                       for k in ("entity_id", "decision", "reason", "tool_used", "stage"))
+            ):
+                raise ValueError("Invalid graded development trace row")
+            pid, decision, rank = row["entity_id"], row["decision"], row["rank"]
+            if pid in seen:
+                raise ValueError("Repeated development trace parent")
+            seen.add(pid)
+            decisions[decision] += 1
+            if decision in ("selected", "outside_top_k"):
+                ranked += 1
+                if type(rank) is not int or rank != ranked or (
+                    (decision == "selected") != (rank <= grade["top_k"])
+                ):
+                    raise ValueError("Invalid graded development rank or cutoff")
+            elif decision in ("failed", "rejected") and rank is None:
+                reason = row["reason"]
+                exits[reason if re.fullmatch(r"[\w.:-]{1,96}", reason) else "other"] += 1
+            else:
+                raise ValueError("Invalid graded development exit")
+
+            scores = row.get("scores", {})
+            if not isinstance(scores, dict) or any(
+                not re.fullmatch(r"[A-Za-z0-9_.:-]+", name)
+                or type(value) not in (int, float) or not math.isfinite(value)
+                for name, value in scores.items()
+            ):
+                raise ValueError("Invalid graded development engine scores")
+            # A generic fallback score and an attempted tool on a failed exit are not engine hits.
+            engines.update(name for name in scores if name != "score")
+            if "lab" in row["sources"]:
+                if row.get("correct") is not (decision == "selected"):
+                    raise ValueError("Invalid graded retrieval outcome")
+                lab[pid] = row["sources"]
+                lab_decisions[decision] += 1
+                if rank is not None:
+                    ranks.append(rank)
+            elif "correct" in row:
+                raise ValueError("Unexpected label on an untested parent")
+
+    parents = grade["parent_count"]
+    if (
+        digest.hexdigest() != grade["graded_trace_sha256"]
+        or len(seen) != parents or len(lab) != grade["lab_count"]
+        or lab_membership_sha256(lab) != grade["lab_membership_sha256"]
+        or dict(lab_decisions) != grade.get("lab_decisions")
+        or grade.get("best_lab_rank") != (ranks[0] if ranks else None)
+        or any(bisect_right(ranks, rank_cutoff(parents, int(p))) / len(lab) != recall
+               for p, recall in grade["recall_by_top_percent"].items())
+    ):
+        raise ValueError("Development trace does not match its grade receipt")
+    return {
+        "lab_ranks": ranks,
+        "best_lab_rank": ranks[0] if ranks else None,
+        "lab_decisions": dict(lab_decisions),
+        "decisions": dict(decisions),
+        "exit_reasons": dict(exits),
+        "engine_coverage": {name: count / parents for name, count in sorted(engines.items())},
+    }
+
+
+def _read_development_screen(directory: Path) -> tuple[EpisodeBundle, dict[str, Any]]:
+    episode, receipt, trace = (directory / name for name in (
+        "episode.json", "grade_receipt.json", "graded_trace.jsonl"
+    ))
+    if any(path.is_symlink() or not path.is_file() for path in (episode, receipt, trace)):
+        raise ValueError("Expected a complete local screen review")
+    raw = json.loads(episode.read_bytes())
+    if (
+        not isinstance(raw, dict) or raw.get("split", "dev") != "dev"
+        or not isinstance(raw.get("screen_grade"), dict) or raw["screen_grade"].get("split") != "dev"
+    ):
+        raise ValueError("Reflection requires a registered development screen (split=dev)")
+    ep = parse_episode_dict(raw)
+    grade = _checked_grade(ep, split="dev")
+    if (
+        sha256_bytes(receipt.read_bytes()) != ep.grade_receipt_sha256
+        or (directory / ep.trace_path).resolve() != trace
+        or not isinstance(raw.get("cost", {}), dict)
+        or any(type(value) not in (int, float) or value < 0 or not math.isfinite(value)
+               for value in raw.get("cost", {}).values())
+    ):
+        raise ValueError("Development episode does not match its local review")
+    summary = _screen_trace_summary(trace, grade)
+    failures = []
+    if not ep.passed:
+        failures = ["LAB_RECALL_BELOW_THRESHOLD"]
+        failures.extend(f"LAB_{k.upper()}" for k in sorted(summary["lab_decisions"]) if k != "selected")
+    if sorted(ep.failures) != sorted(failures):
+        raise ValueError("Development failure modes do not match the graded exits")
+    return ep, {
+        **summary,
+        **{key: grade[key] for key in (
+            "split", "protocol_sha256", "parent_count", "top_percent", "top_k",
+            "min_lab_recall_percent", "lab_count", "lab_hits", "required_lab_hits",
+            "lab_recall", "recall_by_top_percent",
+        )},
+        "grade_receipt_sha256": ep.grade_receipt_sha256,
+        "passed": ep.passed,
+        "failures": failures,
+        "cost": ep.cost,
+    }
+
+
 _DMTA_REPORT_FILENAMES: tuple[str, ...] = (
     "dmta_campaign_report.json",
     "campaign_report.json",
@@ -135,6 +281,7 @@ def _discover_dmta_target_artifacts(base_path: Path) -> dict[str, Any] | None:
             return None
         if not isinstance(payload, Mapping):
             return None
+        _check_learning_input(payload)
         schema = str(payload.get("schema") or "")
         if (
             schema in {"md-dmta-campaign/1", "md-bridge-prism-to-cat/1", "md-dmta-feedback/1"}
@@ -165,6 +312,7 @@ def _discover_dmta_target_artifacts(base_path: Path) -> dict[str, Any] | None:
             except Exception:
                 continue
             if isinstance(payload, Mapping):
+                _check_learning_input(payload)
                 is_handoff = fname in {"prism_to_cat.json", "stage3_prism_to_cat.json"} or (
                     str(payload.get("schema") or "") == "md-bridge-prism-to-cat/1"
                 )
@@ -206,6 +354,7 @@ def _load_grade_steps_payload(grade_dir: Path) -> dict[str, Any] | None:
         except Exception:
             continue
         if isinstance(data, dict) and "steps" in data:
+            _check_learning_input(data)
             return data
     return None
 
@@ -978,6 +1127,7 @@ def reflect_on_runs(
     )
 
     task_fitness: dict[str, dict[str, float]] = {}
+    screen_reviews: dict[str, dict[str, Any]] = {}
     findings: list[dict[str, Any]] = []
     tool_counts: Counter[str] = Counter()
     all_cli_errors: list[dict[str, Any]] = []
@@ -990,9 +1140,57 @@ def reflect_on_runs(
 
     for rdir_raw in run_dirs:
         rdir = Path(rdir_raw).expanduser().resolve()
+        if rdir.is_file() and rdir.name in ("episode.json", "grade_receipt.json", "graded_trace.jsonl"):
+            rdir = rdir.parent
         res_file = (rdir / "results.jsonl") if rdir.is_dir() else None
-        if res_file is None or not res_file.is_file():
+        dmta_info = None
+        if (rdir / "grade_receipt.json").exists() or (rdir / "graded_trace.jsonl").exists():
+            review_dirs = [rdir]
+        else:
             dmta_info = _discover_dmta_target_artifacts(rdir)
+            review_dirs = (
+                sorted(p.parent for p in rdir.rglob("grade_receipt.json"))
+                if not dmta_info and res_file is not None and not res_file.is_file() else []
+            )
+        for directory in review_dirs:
+            ep, review = _read_development_screen(directory)
+            if infer_episode_pack_id(ep) not in ("unclassified", pack_id) or arm not in (
+                "md_vnext_lead_smdd", ep.profile
+            ):
+                continue
+            tid = ep.task_id
+            if tid in task_fitness:
+                raise ValueError("Duplicate development screen task ID")
+            screen_reviews[tid] = review
+            tf = {
+                "primary": review["lab_recall"], "lab_recall": review["lab_recall"],
+                "passed": float(ep.passed),
+                **{k: ep.cost[k] for k in ("wall_s", "admet_calls", "boltz_calls") if k in ep.cost},
+            }
+            task_fitness[tid] = tf
+            task_usage.append(tf)
+            task_traces.append({"task_id": tid, "passed": ep.passed, "commands": []})
+            if not ep.passed:
+                failed_tids.append(tid)
+            hits = _evaluate_custom_detectors(
+                custom_detectors, task_id=tid, passed=ep.passed, row={"status": ep.status},
+                grade=None, task_fitness_row=tf, ev_scan={}, severity_weights=severity_weights,
+            )
+            for failure in ep.failures:
+                if failure not in disabled_defaults:
+                    hits.append({
+                        "task_id": tid, "type": failure, "severity": severity_weights.get(failure, 0.75),
+                        "detail": f"retrieved={review['lab_hits']}/{review['lab_count']}, "
+                                  f"required={review['required_lab_hits']}, exits={review['lab_decisions']}",
+                    })
+            for hit in hits:
+                finding_types[hit["type"]] += 1
+                findings.append(hit)
+                if not ep.passed:
+                    explained_failed_tids.add(tid)
+        if review_dirs:
+            continue
+        if res_file is None or not res_file.is_file():
             if dmta_info is None:
                 continue
             payload = dmta_info["payload"]
@@ -1011,6 +1209,8 @@ def reflect_on_runs(
                 cid = rdir.stem if rdir.is_file() else rdir.name
 
             fit_src: Mapping[str, Any] = payload if isinstance(payload, Mapping) else bundle
+            if cid in screen_reviews:
+                raise ValueError("Duplicate development screen task ID")
             tf = extract_physics_campaign_fitness(fit_src)
             task_fitness[cid] = tf
             passed = bool(tf.get("passed", 0.0) >= 1.0)
@@ -1086,11 +1286,12 @@ def reflect_on_runs(
                     explained_failed_tids.add(cid)
             continue
 
-        rdir_has_dmta = _discover_dmta_target_artifacts(rdir) is not None
+        rdir_has_dmta = dmta_info is not None
         for ln in res_file.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
                 continue
             row = json.loads(ln)
+            _check_learning_input(row)
             row_arm = str(row.get("arm") or "")
             row_profile = str(row.get("profile") or "")
             is_lead_e2e_row = (
@@ -1140,6 +1341,8 @@ def reflect_on_runs(
                         continue
 
             grade = _load_grade_steps_payload(rdir / "grades" / effective_arm_dir / tid)
+            if tid in screen_reviews:
+                raise ValueError("Duplicate development screen task ID")
             wall_s = float(row.get("wall_s") or row.get("wall_time_s") or 0.0)
             admet = int(row.get("admet_calls") or 0)
             boltz = int(row.get("boltz_calls") or 0)
@@ -1380,7 +1583,7 @@ def reflect_on_runs(
         rec_track = "playbook_delta"
 
     return {
-        "ok": True,
+        "ok": bool(task_fitness),
         "schema": "md-evo-reflection/1",
         "pack_id": pack_id,
         "arm": arm,
@@ -1396,6 +1599,7 @@ def reflect_on_runs(
         "cli_errors": all_cli_errors[:10],
         "findings": findings[:25],
         "task_fitness": task_fitness,
+        "screen_reviews": screen_reviews,
         "bullet_coverage": coverage,
         "process_rubric": rubric,
         "tool_selection_score": rubric["tool_selection_score"],

@@ -113,7 +113,8 @@ def _add_ratchet_args(subparser: argparse.ArgumentParser) -> None:
         "--evidence",
         action="append",
         default=[],
-        help="Independent verification evidence item (repeatable)",
+        help="Independent evidence (repeatable); for each held-out screen supply both "
+             "baseline:<grade_receipt_sha256> and candidate:<grade_receipt_sha256>",
     )
     subparser.add_argument("--alpha", type=float, default=0.05, help="McNemar alpha threshold")
     subparser.add_argument(
@@ -193,18 +194,31 @@ def build_parser() -> argparse.ArgumentParser:
                 cmd.add_argument("--id", required=True, help="Installed tool name")
             cmd.add_argument("--json", action="store_true")
 
+    prereg = subparsers.add_parser("preregister-screen", help="Pin the private design before generation")
     prepare = subparsers.add_parser("prepare-screen", help="Curate a blinded pool offline")
-    prepare.add_argument("--lab", type=Path, required=True, help="Private lab CSV with smiles column")
-    prepare.add_argument("--library", type=Path, help="Background CSV with smiles column")
+    for cmd in (prereg, prepare):
+        cmd.add_argument("--lab", type=Path, required=True, help="Private lab CSV with smiles column")
+        cmd.add_argument("--library", type=Path, help="Background CSV with smiles column")
+        cmd.add_argument("--seed", type=int, default=0)
+        cmd.add_argument("--top-percent", type=int, default=DEFAULT_TOP_PERCENT,
+                         help="Predeclare the global pool percentage (1-20, default: %(default)s)")
+        cmd.add_argument("--min-lab-recall-percent", type=int, default=DEFAULT_MIN_LAB_RECALL_PERCENT,
+                         help="Required recall of all registered lab parents (50-100, default: %(default)s)")
+        cmd.add_argument("--split", choices=("dev", "held_out"), required=cmd is prereg,
+                         help="Register a paired screen with both split and budget digests")
+        cmd.add_argument("--budget-sha256", required=cmd is prereg, help="Digest of the budget manifest")
+        cmd.add_argument("--output-dir", type=Path, required=True, help="New private curator directory")
+        cmd.add_argument("--json", action="store_true")
+    prereg.add_argument("--series-split", type=Path, required=True,
+                        help="Private CSV: parent_id,series_id,split (dev and held_out lab parents)")
+    prereg.add_argument("--generation-plan", type=Path, action="append", required=True,
+                        help="PRISM dry-run manifest or directory (repeat for each planned run)")
     prepare.add_argument("--generation-manifest", type=Path, action="append", required=True,
                          help="PRISM generation run or manifest.json (repeat for distinct runs)")
-    prepare.add_argument("--seed", type=int, default=0)
-    prepare.add_argument("--top-percent", type=int, default=DEFAULT_TOP_PERCENT,
-                         help="Predeclare the global pool percentage (1-20, default: %(default)s)")
-    prepare.add_argument("--min-lab-recall-percent", type=int, default=DEFAULT_MIN_LAB_RECALL_PERCENT,
-                         help="Required percentage of all registered lab parents (1-100, default: %(default)s)")
-    prepare.add_argument("--output-dir", type=Path, required=True, help="New private curator directory")
-    prepare.add_argument("--json", action="store_true")
+    prepare.add_argument("--split-sha256", help="Digest of the predeclared split manifest")
+    prepare.add_argument("--preregistration", type=Path,
+                         help="Private preregistration.json (required for non-exploratory screens)")
+    prepare.add_argument("--preregistration-sha256", help="Digest pinned before PRISM generation")
 
     grade = subparsers.add_parser("grade-screen", help="Grade a frozen blind screen offline")
     grade.add_argument("--panel", type=Path, required=True, help="Private panel.json")
@@ -396,6 +410,18 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": accepted, **result}, indent=2 if as_json else None, sort_keys=True))
             return 0 if accepted else 1
 
+        if args.command == "preregister-screen":
+            from md_harness.rsi.screen import preregister_screen
+
+            result = preregister_screen(
+                lab=args.lab, library=args.library, plans=args.generation_plan,
+                seed=args.seed, output_dir=args.output_dir, series_split=args.series_split,
+                top_percent=args.top_percent, min_lab_recall_percent=args.min_lab_recall_percent,
+                split=args.split, budget_sha256=args.budget_sha256,
+            )
+            _emit(result, as_json, [f"preregistration_sha256={result['preregistration_sha256']}"])
+            return 0
+
         if args.command == "prepare-screen":
             seen = set()
             for manifest in args.generation_manifest:
@@ -415,8 +441,11 @@ def main(argv: list[str] | None = None) -> int:
                 lab=args.lab, library=args.library, manifests=args.generation_manifest,
                 seed=args.seed, output_dir=args.output_dir,
                 top_percent=args.top_percent, min_lab_recall_percent=args.min_lab_recall_percent,
+                split=args.split, split_sha256=args.split_sha256, budget_sha256=args.budget_sha256,
+                preregistration=args.preregistration, preregistration_sha256=args.preregistration_sha256,
             )
-            _emit(result, as_json, [f"parents={result['parent_count']} panel_sha256={result['panel_sha256']}"])
+            _emit(result, as_json, [f"parents={result['parent_count']} panel_sha256={result['panel_sha256']} "
+                                    f"exploratory={result.get('exploratory', True)}"])
             return 0
 
         if args.command == "grade-screen":
@@ -438,7 +467,8 @@ def main(argv: list[str] | None = None) -> int:
             _emit(result, as_json, [
                 f"Recall@{result['top_percent']}%={result['lab_recall']:.2%} "
                 f"lab_hits={result['lab_hits']}/{result['lab_count']} "
-                f"required={result['min_lab_recall_percent']}% passed={result['passed']}"
+                f"required={result['min_lab_recall_percent']}% passed={result['passed']} "
+                f"exploratory={result['exploratory']}"
             ])
             return 0
 
@@ -462,12 +492,15 @@ def main(argv: list[str] | None = None) -> int:
             decision = _run_ratchet_from_args(args)
             payload = {"ok": True, **decision.to_dict()}
             comp = decision.comparison
+            p_value = "not_run" if comp.mcnemar_p_value is None else f"{comp.mcnemar_p_value:.6g}"
             lines = [
                 f"proposal={decision.proposal_id} track={decision.track} decision={decision.decision.upper()}",
                 f"  common={len(comp.common_task_ids)} both_pass={comp.both_pass} "
                 f"gain={comp.gain} loss={comp.loss} both_fail={comp.both_fail} "
-                f"mcnemar_p={comp.mcnemar_p_value:.6g}",
+                f"mcnemar_p={p_value}",
             ]
+            if comp.mean_lab_recall_delta is not None:
+                lines.append(f"  mean_lab_recall_delta={comp.mean_lab_recall_delta:+.2%}")
             for reason in decision.reasons:
                 lines.append(f"  reason: {reason}")
             _emit(payload, as_json, lines)
@@ -661,7 +694,8 @@ def main(argv: list[str] | None = None) -> int:
             verdict_up = str(rec.get("verdict") or "").strip().upper()
             if target_cb is not None and verdict_up in ("ADMIT", "REJECT", "DEFER"):
                 obs_delta: dict[str, Any] = dict(rec.get("metrics") or {})
-                if base_eps is not None and cand_eps is not None:
+                # Screen metrics already include the exact pack-scoped, evidence-checked comparison.
+                if base_eps is not None and cand_eps is not None and "mcnemar_p_value" not in obs_delta:
                     base_scoped = [
                         e for e in base_eps if infer_episode_pack_id(e) == args.pack
                     ]

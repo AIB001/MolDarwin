@@ -593,6 +593,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     audit = commands.add_parser("audit-scores", help="Summarize existing local score rows offline")
     audit.add_argument("rows", type=Path, help="JSON array of candidate scores")
+    audit.add_argument(
+        "--require-engine", action="append", dest="required_engines",
+        help="Require this scoring column even if it is missing from every row (repeatable)",
+    )
     audit.add_argument("--json", action="store_true", dest="json_output")
 
     plugins = commands.add_parser("plugins", help="List reviewed built-in stage plugins")
@@ -3158,7 +3162,7 @@ def _dispatch_canonical(arguments: argparse.Namespace) -> int:
                 isinstance(row, dict) and row.get("candidate_id") for row in rows
             ):
                 raise ValueError("Expected a JSON array of rows with candidate_id")
-            report = score_and_route_library(rows)
+            report = score_and_route_library(rows, required_engines=arguments.required_engines)
             inspect_report(report)
             if arguments.json_output:
                 _json_dump(report, sys.stdout)

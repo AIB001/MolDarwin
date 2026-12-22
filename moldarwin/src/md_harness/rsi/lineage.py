@@ -16,7 +16,11 @@ from md_harness.host.packs import (
     verify_lineage_chain,
 )
 from md_harness.rsi.episode import EpisodeBundle, summarize_episodes
-from md_harness.rsi.ratchet import evaluate_ratchet
+from md_harness.rsi.ratchet import (
+    compare_paired_episodes,
+    comparison_to_observed_delta,
+    evaluate_ratchet,
+)
 
 _TASK_PREFIX_TO_PACK: tuple[tuple[str, str], ...] = (
     ("_001_", "pack-ligand-sar"),
@@ -96,29 +100,27 @@ def diagnose_pack_episodes(
         if c_eps and b_eps:
             c_map = {e.task_id: e for e in c_eps}
             b_map = {e.task_id: e for e in b_eps}
-            common = sorted(set(c_map) & set(b_map))
+            comp = compare_paired_episodes(b_eps, c_eps, split=None)
+            common = comp.common_task_ids
             wins = [t for t in common if c_map[t].passed and not b_map[t].passed]
             losses = [t for t in common if b_map[t].passed and not c_map[t].passed]
-            both_pass = [t for t in common if c_map[t].passed and b_map[t].passed]
-            both_fail = [t for t in common if not c_map[t].passed and not b_map[t].passed]
-            c_pass = len(wins) + len(both_pass)
-            b_pass = len(losses) + len(both_pass)
             c_wall = [float(c_map[t].cost.get("wall_s", 0.0)) for t in common]
             b_wall = [float(b_map[t].cost.get("wall_s", 0.0)) for t in common]
             mean_c_wall = sum(c_wall) / len(c_wall) if c_wall else 0.0
             mean_b_wall = sum(b_wall) / len(b_wall) if b_wall else 0.0
             paired = {
                 "common_tasks": len(common),
-                "baseline_passed": b_pass,
-                "candidate_passed": c_pass,
-                "net_gain": c_pass - b_pass,
+                "baseline_passed": comp.baseline_pass,
+                "candidate_passed": comp.candidate_pass,
+                "net_gain": comp.net_gain,
                 "wins": wins,
                 "losses": losses,
-                "both_pass": len(both_pass),
-                "both_fail": len(both_fail),
+                "both_pass": comp.both_pass,
+                "both_fail": comp.both_fail,
                 "mean_wall_s_baseline": round(mean_b_wall, 1),
                 "mean_wall_s_candidate": round(mean_c_wall, 1),
                 "wall_ratio": round(mean_c_wall / mean_b_wall, 3) if mean_b_wall > 0 else None,
+                **comp.screen_summary(),
             }
 
         failure_counts: Counter[str] = Counter()
@@ -184,10 +186,11 @@ def record_pack_generation(
     metrics: dict[str, Any] = dict(metrics_override or {})
     verdict = explicit_verdict
 
-    if baseline_episodes is not None and candidate_episodes is not None:
-        base_scoped = [e for e in baseline_episodes if _episode_matches_pack_ratchet(e, pack_id)]
-        cand_scoped = [e for e in candidate_episodes if _episode_matches_pack_ratchet(e, pack_id)]
-        if base_scoped and cand_scoped:
+    if baseline_episodes is not None or candidate_episodes is not None:
+        base_scoped = [e for e in baseline_episodes or () if _episode_matches_pack_ratchet(e, pack_id)]
+        cand_scoped = [e for e in candidate_episodes or () if _episode_matches_pack_ratchet(e, pack_id)]
+        has_screen = any(e.is_screen for side in (base_scoped, cand_scoped) for e in side)
+        if (base_scoped and cand_scoped) or has_screen:
             ratchet = evaluate_ratchet(
                 base_scoped,
                 cand_scoped,
@@ -198,6 +201,10 @@ def record_pack_generation(
             )
             comp = ratchet.comparison
             verdict = explicit_verdict or ratchet.decision.upper()
+            if has_screen:
+                if comp.pairing_errors or verdict.strip().upper() == "ADMIT":
+                    verdict = ratchet.decision.upper()
+                metrics.update(comparison_to_observed_delta(comp))
             base_pass = comp.both_pass + comp.loss
             cand_pass = comp.both_pass + comp.gain
             metrics.update(
@@ -208,7 +215,7 @@ def record_pack_generation(
                     "wins": comp.gain,
                     "losses": comp.loss,
                     "net_gain": cand_pass - base_pass,
-                    "mcnemar_p": round(comp.mcnemar_p_value, 6),
+                    "mcnemar_p": None if comp.mcnemar_p_value is None else round(comp.mcnemar_p_value, 6),
                     "ratchet_reasons": list(ratchet.reasons),
                 }
             )

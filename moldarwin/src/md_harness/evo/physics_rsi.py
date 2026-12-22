@@ -30,6 +30,7 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from statistics import NormalDist, median
 from typing import Any
@@ -1817,6 +1818,17 @@ def _conformal_quantile(values: Sequence[float], q: float) -> float:
     return ordered[idx]
 
 
+def _router_candidates(bundle: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [
+        c
+        for c in bundle.get("admitted_candidates", bundle.get("candidates")) or []
+        if isinstance(c, Mapping)
+        and isinstance(c.get("physically_viable"), bool)
+        and c.get("protocol_converged") is True
+        and c.get("l0_passed", True) is True
+    ]
+
+
 def calibrate_uncertainty_router_from_physics(
     bundle: Mapping[str, Any],
     *,
@@ -1825,21 +1837,17 @@ def calibrate_uncertainty_router_from_physics(
     target_false_accept_rate: float = 0.10,
     min_pairs: int = 3,
     alpha: float = 0.10,
+    validation_bundle: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """L2 conformal calibration of MolCat's 3-Zone uncertainty router from converged PRISM pairs."""
+    """Fit a router proposal; only a separate, disjoint validation set can activate it."""
     if not (0.0 <= float(target_false_accept_rate) < 1.0):
         raise ValueError("target_false_accept_rate must be in [0.0, 1.0)")
     if not (0.0 < float(alpha) < 1.0):
         raise ValueError("alpha must be in (0.0, 1.0)")
 
-    admitted = [
-        c
-        for c in (bundle.get("admitted_candidates") or bundle.get("candidates") or [])
-        if isinstance(c, Mapping)
-        and c.get("physically_viable") is not None
-        and bool(c.get("protocol_converged"))
-        and bool(c.get("l0_passed", True))
-    ]
+    if min_pairs < 1:
+        raise ValueError("min_pairs must be positive")
+    admitted = _router_candidates(bundle)
 
     # Select ONE homogeneous physical unit axis for rank concordance & residual standardization
     # so kcal/mol binding free energies and Angstrom MD RMSDs are NEVER mixed in one vector.
@@ -1947,35 +1955,46 @@ def calibrate_uncertainty_router_from_physics(
             u_w = round(1.0 / len(engine_rhos), 4)
             engine_weights = {k: u_w for k in engine_rhos}
 
+    # Select one score axis before fitting. Never renormalize a partial vector or
+    # substitute an unrelated fallback for a missing member of a weighted panel.
+    weights = {k: engine_weights[k] for k in sorted(engine_weights) if engine_weights[k] > 0}
+    predictions = [
+        c["upstream_predicted"] if isinstance(c.get("upstream_predicted"), Mapping) else {}
+        for c in admitted
+    ]
+    weighted = not higher_is_better and any(k in p for k in weights for p in predictions)
+    raw_key = next(
+        (
+            k for k in (score_key, "docking_score", "score", "affinity")
+            if any(_to_finite_float(p.get(k)) is not None for p in predictions)
+        ),
+        score_key,
+    )
+
+    def _prediction(pred: Mapping[str, Any]) -> tuple[float, float] | None:
+        if weighted:
+            total = 0.0
+            for key, weight in weights.items():
+                val = _to_finite_float(pred.get(key))
+                if val is None:
+                    return None
+                total += weight * (val * engine_kcal_scales[key])
+            score = total / sum(weights.values())
+        else:
+            score = _to_finite_float(pred.get(raw_key))
+            if score is None:
+                return None
+        err = _to_finite_float(pred.get(f"{score_key}_uncertainty", pred.get("uncertainty")))
+        return score, max(0.0, err or 0.0)
+
     pairs: list[dict[str, Any]] = []
-    score_fallbacks = (score_key, "docking_score", "score", "affinity")
-    for cand in admitted:
-        u_pred = cand.get("upstream_predicted") if isinstance(cand.get("upstream_predicted"), Mapping) else {}
-        p_meas = cand.get("prism_measured") if isinstance(cand.get("prism_measured"), Mapping) else {}
-
-        raw_score: float | None = None
-        for sk in score_fallbacks:
-            raw_score = _to_finite_float(u_pred.get(sk))
-            if raw_score is not None:
-                break
-
-        weighted_score: float | None = None
-        if engine_weights and not higher_is_better:
-            w_sum = 0.0
-            w_used = 0.0
-            for ek, ew in engine_weights.items():
-                if ew <= 0.0:
-                    continue
-                ev = _to_finite_float(u_pred.get(ek))
-                if ev is not None:
-                    w_sum += ew * (ev * engine_kcal_scales.get(ek, 1.0))
-                    w_used += ew
-            if w_used > 0.0:
-                weighted_score = w_sum / w_used
-
-        up_score = weighted_score if weighted_score is not None else raw_score
-        if up_score is None:
+    for cand, u_pred in zip(admitted, predictions, strict=True):
+        prediction = _prediction(u_pred)
+        if prediction is None:
             continue
+        up_score, up_err = prediction
+        raw_score = _to_finite_float(u_pred.get(raw_key))
+        p_meas = cand.get("prism_measured") or {}
 
         phys_val = _to_finite_float(p_meas.get(chosen_phys_metric))
         phys_same_unit = phys_val is not None
@@ -1987,19 +2006,13 @@ def calibrate_uncertainty_router_from_physics(
         if phys_val is None:
             continue
 
-        up_err = _to_finite_float(
-            u_pred.get(f"{score_key}_uncertainty", u_pred.get("uncertainty"))
-        )
-        if up_err is None or up_err < 0.0:
-            up_err = 0.0
-
         pairs.append(
             {
                 "candidate_id": str(cand.get("candidate_id") or ""),
                 "campaign_id": str(cand.get("campaign_id") or ""),
                 "upstream_score": up_score,
                 "raw_upstream_score": raw_score if raw_score is not None else up_score,
-                "score_reweighted": weighted_score is not None,
+                "score_reweighted": weighted,
                 "upstream_err": up_err,
                 "physically_viable": bool(cand.get("physically_viable")),
                 "physical_metric": phys_val,
@@ -2069,14 +2082,17 @@ def calibrate_uncertainty_router_from_physics(
 
     up_fav = [p["upstream_score"] if higher_is_better else -p["upstream_score"] for p in pairs]
 
-    ranked_by_up = sorted(zip(up_fav, pairs, strict=True), key=lambda item: -item[0])
+    ranked_by_up = sorted(
+        zip(up_fav, pairs, strict=True),
+        key=lambda item: (-item[0], item[1]["candidate_id"], item[1]["campaign_id"]),
+    )
     top_half = [p for _, p in ranked_by_up[: max(1, math.ceil(len(pairs) / 2))]]
     top_half_fpr = sum(1 for p in top_half if not p["physically_viable"]) / len(top_half)
 
-    mean_u = sum(up_fav_rank) / len(up_fav_rank)
-    mean_p = sum(phys_fav_rank) / len(phys_fav_rank)
-    std_u = math.sqrt(sum((x - mean_u) ** 2 for x in up_fav_rank) / len(up_fav_rank))
-    std_p = math.sqrt(sum((y - mean_p) ** 2 for y in phys_fav_rank) / len(phys_fav_rank))
+    mean_u = math.fsum(up_fav_rank) / len(up_fav_rank)
+    mean_p = math.fsum(phys_fav_rank) / len(phys_fav_rank)
+    std_u = math.sqrt(math.fsum((x - mean_u) ** 2 for x in up_fav_rank) / len(up_fav_rank))
+    std_p = math.sqrt(math.fsum((y - mean_p) ** 2 for y in phys_fav_rank) / len(phys_fav_rank))
 
     viable_favs = [
         (p["upstream_score"] if higher_is_better else -p["upstream_score"])
@@ -2102,9 +2118,9 @@ def calibrate_uncertainty_router_from_physics(
 
     q_level = 1.0 - float(target_false_accept_rate)
     conformal_err_radius = _conformal_quantile(score_residuals, q_level)
-    empirical_sigma_floor = max(1e-4, conformal_err_radius / z_val)
+    empirical_sigma_floor = round(max(1e-4, conformal_err_radius / z_val), 4)
     raw_inflation = _conformal_quantile(std_residuals, q_level) / z_val
-    inflation_factor = max(1.0, raw_inflation)
+    inflation_factor = round(max(1.0, raw_inflation), 4)
 
     low_corr_widening = rho < 0.25
     all_scores = [p["upstream_score"] for p in pairs]
@@ -2116,89 +2132,98 @@ def calibrate_uncertainty_router_from_physics(
     falsified = [p for p in pairs if not p["physically_viable"]]
     viable = [p for p in pairs if p["physically_viable"]]
 
-    def _eff_err(p: Mapping[str, Any]) -> float:
-        return max(float(p["upstream_err"]) * inflation_factor, empirical_sigma_floor)
+    # Orient both directions to lower-is-better. MolCat uses the published four-place
+    # center/error and six-place z; the analytic bridge retains full center/error/z.
+    sign = -1 if higher_is_better else 1
+    z = round(z_val, 6)
+    rate = Decimal(str(float(target_false_accept_rate)))
 
-    if higher_is_better:
-        # Candidate accepted high-conf iff score - z * err_eff >= pass_threshold
-        if falsified:
-            falsified_lows = sorted(
-                (p["upstream_score"] - z_val * _eff_err(p) for p in falsified),
-                reverse=True,
-            )
-            k_allow = int(math.floor(float(target_false_accept_rate) * len(falsified)))
-            if k_allow == 0:
-                cal_pass = falsified_lows[0] + max(0.05, 0.15 * empirical_sigma_floor)
-            else:
-                cal_pass = falsified_lows[min(len(falsified_lows) - 1, k_allow - 1)]
-        else:
-            viable_lows = sorted(p["upstream_score"] - z_val * _eff_err(p) for p in viable)
-            cal_pass = float(median(viable_lows)) if viable_lows else max(all_scores)
+    def _pass_bounds(score: float, err: float) -> tuple[float, float]:
+        effective = max(err * inflation_factor, empirical_sigma_floor)
+        native = round(sign * score, 4) + z * round(effective, 4)
+        analytic = sign * score + z_val * effective
+        return native, analytic
 
-        cal_pass += widen_buffer
-        if viable:
-            viable_highs_list = [p["upstream_score"] + z_val * _eff_err(p) for p in viable]
-            if len(viable_highs_list) >= 5:
-                bound_viable_high = _conformal_quantile(
-                    viable_highs_list, float(target_false_accept_rate)
-                )
-            else:
-                bound_viable_high = min(viable_highs_list)
-            cal_fail = min(
-                cal_pass - 0.1 * max(score_span, 0.1), bound_viable_high - 0.5 * widen_buffer
-            )
-        else:
-            cal_fail = min(cal_pass, min(all_scores))
-        cal_fail = min(cal_fail, cal_pass)
-
-        hist_false_accepts = sum(
-            1 for p in falsified if (p["upstream_score"] - z_val * _eff_err(p)) >= cal_pass
+    false_bounds = [_pass_bounds(p["upstream_score"], p["upstream_err"]) for p in falsified]
+    viable_bounds = [_pass_bounds(p["upstream_score"], p["upstream_err"]) for p in viable]
+    k_allow = int(rate * len(false_bounds))
+    if false_bounds:
+        ordered = sorted(min(bounds) for bounds in false_bounds)
+        # Acceptance is inclusive. The first *disallowed* observation, not the
+        # last allowed one, limits the entire tie group on the serialized grid.
+        first_excluded = ordered[k_allow]
+        ceiling = round(first_excluded, 4)
+        if ceiling >= first_excluded:
+            ceiling = round(ceiling - 0.0001, 4)
+        nominal = (
+            ordered[k_allow - 1] if k_allow else ordered[0] - max(0.05, 0.15 * empirical_sigma_floor)
         )
+        pass_cut = min(ceiling, round(nominal - widen_buffer, 4))
     else:
-        # Candidate accepted high-conf iff score + z * err_eff <= pass_threshold
-        if falsified:
-            falsified_highs = sorted(
-                p["upstream_score"] + z_val * _eff_err(p) for p in falsified
-            )
-            k_allow = int(math.floor(float(target_false_accept_rate) * len(falsified)))
-            if k_allow == 0:
-                cal_pass = falsified_highs[0] - max(0.05, 0.15 * empirical_sigma_floor)
-            else:
-                cal_pass = falsified_highs[min(len(falsified_highs) - 1, k_allow - 1)]
-        else:
-            viable_highs = sorted(p["upstream_score"] + z_val * _eff_err(p) for p in viable)
-            cal_pass = float(median(viable_highs)) if viable_highs else min(all_scores)
+        pass_cut = round(median(b[0] for b in viable_bounds) - widen_buffer, 4)
 
-        cal_pass -= widen_buffer
-        if viable:
-            viable_lows_list = [p["upstream_score"] - z_val * _eff_err(p) for p in viable]
-            if len(viable_lows_list) >= 5:
-                bound_viable_low = _conformal_quantile(
-                    viable_lows_list, 1.0 - float(target_false_accept_rate)
-                )
-            else:
-                bound_viable_low = max(viable_lows_list)
-            cal_fail = max(
-                cal_pass + 0.1 * max(score_span, 0.1), bound_viable_low + 0.5 * widen_buffer
-            )
-        else:
-            cal_fail = max(cal_pass, max(all_scores))
-        cal_fail = max(cal_fail, cal_pass)
+    if viable:
+        lows = [
+            2 * round(sign * p["upstream_score"], 4) - b[0]
+            for p, b in zip(viable, viable_bounds, strict=True)
+        ]
+        limit = _conformal_quantile(lows, q_level) if len(lows) >= 5 else max(lows)
+        fail_cut = max(pass_cut + 0.1 * max(score_span, 0.1), limit + 0.5 * widen_buffer)
+    else:
+        fail_cut = max(pass_cut, max(sign * s for s in all_scores))
 
-        hist_false_accepts = sum(
-            1 for p in falsified if (p["upstream_score"] + z_val * _eff_err(p)) <= cal_pass
-        )
+    def _replay(bounds: list[tuple[float, float]]) -> dict[str, Any]:
+        n = len(bounds)
+        allowed = int(rate * n)
+        native = sum(bound <= pass_cut for bound, _ in bounds)
+        bridge = sum(bound <= pass_cut for _, bound in bounds)
+        return {
+            "falsified_count": n,
+            "allowed_false_accepts": allowed,
+            "false_accepts": native,
+            "analytic_false_accepts": bridge,
+            "false_accept_rate": native / n if n else None,
+            "within_budget": n > 0 and max(native, bridge) <= allowed,
+        }
 
-    hist_far = (hist_false_accepts / len(falsified)) if falsified else 0.0
+    historical = _replay(false_bounds)
 
+    def _validate() -> dict[str, Any]:
+        if false_bounds and not historical["within_budget"]:
+            return {"passed": False, "reason": "HISTORICAL_FALSE_ACCEPT_BUDGET_EXCEEDED"}
+        if validation_bundle is None:
+            return {"passed": False, "reason": "INDEPENDENT_VALIDATION_REQUIRED"}
+        held_out = _router_candidates(validation_bundle)
+        fit_ids = {str(c.get("candidate_id") or "").strip() for c in admitted}
+        ids = [str(c.get("candidate_id") or "").strip() for c in held_out]
+        if not all(ids) or "" in fit_ids or fit_ids.intersection(ids) or len(set(ids)) != len(ids):
+            return {"passed": False, "reason": "INVALID_OR_OVERLAPPING_VALIDATION_IDS"}
+        held_bounds = []
+        for c in held_out:
+            prediction = _prediction(c.get("upstream_predicted") or {})
+            measured = _to_finite_float((c.get("prism_measured") or {}).get(chosen_phys_metric))
+            if prediction is None or measured is None:
+                return {"passed": False, "reason": "INCOMPLETE_VALIDATION_PAIR"}
+            if not c["physically_viable"]:
+                held_bounds.append(_pass_bounds(*prediction))
+        if len(held_out) < min_pairs or not held_bounds:
+            return {"passed": False, "reason": "INSUFFICIENT_VALIDATION_PAIRS"}
+        replay = _replay(held_bounds)
+        if not replay["within_budget"]:
+            replay["reason"] = "VALIDATION_FALSE_ACCEPT_BUDGET_EXCEEDED"
+        return {**replay, "pair_count": len(held_out), "passed": replay["within_budget"]}
+
+    validation = _validate()
     return {
         "schema": ROUTER_CALIBRATION_SCHEMA,
         "ok": True,
-        "calibrated": True,
+        "calibrated": validation["passed"],
+        "validation": validation,
         "score_key": score_key,
+        "raw_score_key": raw_key,
         "higher_is_better": bool(higher_is_better),
         "alpha": float(alpha),
-        "z": round(z_val, 6),
+        "z": z,
         "target_false_accept_rate": float(target_false_accept_rate),
         "pair_count": len(pairs),
         "viable_count": len(viable),
@@ -2208,11 +2233,14 @@ def calibrate_uncertainty_router_from_physics(
         "spearman_rho": round(rho, 4),
         "score_reweighted_for_calibration": bool(reweighted_applied),
         "top_half_false_positive_rate": round(top_half_fpr, 4),
-        "empirical_sigma_floor": round(empirical_sigma_floor, 4),
-        "uncertainty_inflation_factor": round(inflation_factor, 4),
-        "pass_threshold": round(cal_pass, 4),
-        "fail_threshold": round(cal_fail, 4),
-        "historical_false_accept_rate": round(hist_far, 4),
+        "empirical_sigma_floor": empirical_sigma_floor,
+        "uncertainty_inflation_factor": inflation_factor,
+        "pass_threshold": sign * pass_cut,
+        "fail_threshold": round(sign * fail_cut, 4),
+        "historical_false_accept_rate": historical["false_accept_rate"],
+        "historical_false_accepts": historical["false_accepts"],
+        "historical_analytic_false_accepts": historical["analytic_false_accepts"],
+        "allowed_false_accepts": k_allow,
         "low_correlation_widening_applied": bool(low_corr_widening),
         "engine_calibration_metric": engine_cal_metric,
         "engine_calibration_pair_count": engine_cal_pairs,

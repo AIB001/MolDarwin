@@ -1039,22 +1039,30 @@ def upsert_archive_variant(
     notes: str = "",
     code_mutations: list[str] | None = None,
     playbook_snapshot: dict[str, Any] | None = None,
+    screen_reviews: dict[str, dict[str, Any]] | None = None,
     process_metrics: dict[str, float] | None = None,
     cli_errors: int | None = None,
 ) -> dict[str, Any]:
     """Insert or update a variant in the continuous Pareto archive and recompute frontier."""
+    if not task_fitness:
+        raise ValueError("Cannot update variant fitness without evaluated tasks")
+    if screen_reviews and any(
+        tid not in task_fitness or review.get("split") != "dev"
+        for tid, review in screen_reviews.items()
+    ):
+        raise ValueError("Only evaluated development reviews may enter the archive")
+    for tid, metrics in task_fitness.items():
+        if not isinstance(tid, str) or not tid.strip() or not isinstance(metrics, Mapping) or not (
+            isinstance(metrics.get("primary"), (int, float))
+            and not isinstance(metrics["primary"], bool)
+            and math.isfinite(metrics["primary"])
+            and metrics.get("passed") in (0, 1)
+        ):
+            raise ValueError("Expected a task ID, finite primary fitness and binary outcome")
     n = len(task_fitness)
     passed_tasks = sorted(t for t, tf in task_fitness.items() if tf.get("passed", 0.0) >= 1.0)
-    mean_primary = (
-        round(sum(float(tf.get("primary", 0.0)) for tf in task_fitness.values()) / n, 4)
-        if n
-        else 0.0
-    )
-    mean_wall = (
-        round(sum(float(tf.get("wall_s", 0.0)) for tf in task_fitness.values()) / n, 1)
-        if n
-        else 0.0
-    )
+    mean_primary = round(sum(tf["primary"] for tf in task_fitness.values()) / n, 4)
+    mean_wall = round(sum(float(tf.get("wall_s", 0.0)) for tf in task_fitness.values()) / n, 1)
 
     entry: dict[str, Any] = {
         "variant_id": variant_id,
@@ -1071,6 +1079,8 @@ def upsert_archive_variant(
     }
     if playbook_snapshot is not None:
         entry["playbook_snapshot"] = playbook_snapshot
+    if screen_reviews:
+        entry["screen_reviews"] = screen_reviews
     if process_metrics is not None:
         entry["process_metrics"] = {k: round(float(val), 4) for k, val in process_metrics.items()}
     if cli_errors is not None:

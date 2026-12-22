@@ -10,8 +10,34 @@ Parses dhdl.xvg files output by GROMACS FEP calculations.
 from typing import Dict, List, Tuple, Union, Any
 from pathlib import Path
 import logging
+import re
 import numpy as np
 import pandas as pd
+
+from .units import AnalysisDataError, energy_metadata, validate_temperature
+
+
+def _check_xvg_header(path: Path, temperature: float) -> None:
+    # The extractor assumes kJ/mol and stamps the caller's T on the reduced
+    # frame. Check explicit source declarations before that information is lost.
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if not line.startswith("@"):
+                break
+            if re.match(r"@\s*subtitle\b", line):
+                match = re.search(r"\bT\s*=\s*([^\s(\"]+)", line)
+                if match:
+                    try:
+                        recorded = float(match[1])
+                    except ValueError as exc:
+                        raise AnalysisDataError(f"Invalid XVG temperature in {path}") from exc
+                    if recorded != temperature:
+                        raise AnalysisDataError(f"XVG temperature {recorded} K differs from {temperature} K in {path}")
+            if re.match(r"@\s*yaxis\s+label\b", line) and re.search(r"\b(?:kcal|kT|J|cal|eV)\b", line, re.I):
+                raise AnalysisDataError(f"Expected XVG energies in kJ/mol in {path}")
 
 
 def find_xvg_file(window_dir: Path) -> Path:
@@ -32,6 +58,7 @@ def parse_leg_data(
     logger: logging.Logger,
 ) -> List[pd.DataFrame]:
     """Parse all lambda-window XVG files for one leg."""
+    temperature = validate_temperature(temperature)
     window_dirs = sorted(leg_dir.glob("window_*"))
     if not window_dirs:
         raise FileNotFoundError(
@@ -49,6 +76,7 @@ def parse_leg_data(
             continue
 
         try:
+            _check_xvg_header(xvg_file, temperature)
             if estimator_name == "TI":
                 df = gmx_module.extract_dHdl(xvg_file, T=temperature)
             else:
@@ -62,6 +90,7 @@ def parse_leg_data(
     if not datasets:
         raise FileNotFoundError(f"No valid dhdl.xvg files found in {leg_dir}")
 
+    energy_metadata(datasets, temperature)
     return datasets
 
 

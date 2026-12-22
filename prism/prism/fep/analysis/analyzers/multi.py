@@ -28,6 +28,8 @@ import numpy as np
 
 from ..core.models import FEResults, MultiEstimatorResults
 from ..core.convergence import compute_bootstrap, compute_time_convergence
+from ..core.diagnostics import build_convergence_summary
+from ..core.units import AnalysisDataError, validate_legs, validate_temperature
 from ..core.xvg_parser import parse_leg_data
 
 try:
@@ -150,7 +152,7 @@ class FEPMultiEstimatorAnalyzer:
 
         # Set defaults
         self.estimators = estimators or ["TI", "BAR", "MBAR"]
-        self.temperature = temperature
+        self.temperature = validate_temperature(temperature)
         self.backend = backend
         self.show_progress = show_progress
         self.skip_bootstrap = skip_bootstrap
@@ -210,7 +212,19 @@ class FEPMultiEstimatorAnalyzer:
                 cache_estimators = cache_metadata.get("estimators_used", [])
                 cache_temp = cache_metadata.get("temperature")
 
-                if set(cache_estimators) == set(self.estimators) and cache_temp == self.temperature:
+                # Unlabelled caches predate the metadata-aware energy conversion.
+                if (
+                    set(cache_estimators) == set(self.estimators) == set(cache_data["methods"])
+                    and cache_temp == self.temperature
+                    and cache_metadata.get("energy_unit") == "kcal/mol"
+                    and cache_metadata.get("skip_bootstrap") == self.skip_bootstrap
+                    and cache_metadata.get("skip_time_convergence") == self.skip_time_convergence
+                    and all(
+                        method["metadata"].get("energy_unit") == "kcal/mol"
+                        and method["metadata"].get("temperature") == self.temperature
+                        for method in cache_data["methods"].values()
+                    )
+                ):
                     self.logger.info("Cache matches current configuration - loading results")
                     self.results = MultiEstimatorResults.from_dict(cache_data)
                     return self.results
@@ -282,6 +296,8 @@ class FEPMultiEstimatorAnalyzer:
 
                 if self.show_progress:
                     self.logger.info(f"✓ {estimator_name} completed: ΔG = {estimator_result.delta_g:.3f} kcal/mol")
+            except AnalysisDataError:
+                raise
             except Exception as exc:
                 self.logger.error(f"✗ {estimator_name} failed: {exc}")
                 # Don't re-raise - continue with other estimators
@@ -313,6 +329,8 @@ class FEPMultiEstimatorAnalyzer:
                         estimator_class,
                         n_points=10,
                     )
+                except AnalysisDataError:
+                    raise
                 except Exception as exc:
                     self.logger.warning(f"Time convergence analysis failed for {estimator_name}: {exc}")
                     estimator_result.time_convergence = None
@@ -334,9 +352,15 @@ class FEPMultiEstimatorAnalyzer:
                         fraction=0.8,
                         n_jobs=self.bootstrap_n_jobs,
                     )
+                except AnalysisDataError:
+                    raise
                 except Exception as exc:
                     self.logger.warning(f"Bootstrap analysis failed for {estimator_name}: {exc}")
                     estimator_result.bootstrap = None
+
+            estimator_result.convergence = build_convergence_summary(
+                estimator_result.time_convergence, estimator_result.bootstrap
+            )
 
         # Step 4: Build comparison metrics
         comparison = self._build_comparison_metrics(results)
@@ -344,6 +368,9 @@ class FEPMultiEstimatorAnalyzer:
         # Step 5: Build metadata
         metadata = {
             "temperature": self.temperature,
+            "energy_unit": "kcal/mol",
+            "skip_bootstrap": self.skip_bootstrap,
+            "skip_time_convergence": self.skip_time_convergence,
             "estimators_used": list(results.keys()),
             "n_estimators": len(results),
             "backend": self.backend,
@@ -394,6 +421,7 @@ class FEPMultiEstimatorAnalyzer:
         from ..core.profiles import build_lambda_profiles
 
         estimator_cls = self.ESTIMATORS[estimator_name]
+        validate_legs(bound_data_list, unbound_data_list, self.temperature)
 
         # Process all repeats for bound leg
         bound_results = []
@@ -421,7 +449,7 @@ class FEPMultiEstimatorAnalyzer:
 
         # Calculate binding free energy
         delta_g = summary["delta_g_bound"] - summary["delta_g_unbound"]
-        delta_g_error = np.sqrt(summary["error_bound"] ** 2 + summary["error_unbound"] ** 2)
+        delta_g_error = summary["delta_g_error"]
 
         # Count lambda windows
         n_windows = len(bound_data_list[0]) if bound_data_list else 0
@@ -436,6 +464,7 @@ class FEPMultiEstimatorAnalyzer:
             convergence={},
             metadata={
                 "temperature": self.temperature,
+                "energy_unit": "kcal/mol",
                 "estimator": estimator_name,
                 "backend": self.backend,
                 "n_lambda_windows": n_windows,

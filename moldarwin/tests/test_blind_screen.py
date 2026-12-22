@@ -101,9 +101,12 @@ def _fixtures(root, n, *, lab_indices=(20, 22, 23, 24), n_ranked=21, top_percent
     )
     pool.write_text("parent_id,smiles\n" + "".join(f"{pid},s{pid}\n" for pid in ids))
     sources = dict.fromkeys(ids, ["library"])
-    sources.update({ids[0]: ["prism:targetdiff"], ids[1]: ["prism:pocket2mol"]})
     for i in lab_indices:
         sources[ids[i - 1]] = ["lab"]
+    non_lab = (pid for pid in ids if "lab" not in sources[pid])
+    for model in ("targetdiff", "pocket2mol"):
+        for _ in range((n + 99) // 100):
+            sources[next(non_lab)] = [f"prism:{model}"]
     panel.write_text(
         json.dumps(
             {

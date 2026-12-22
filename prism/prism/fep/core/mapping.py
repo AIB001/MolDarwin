@@ -198,8 +198,13 @@ class DistanceAtomMapper:
         2. Hydrogen or heavy-atom bond teleportation where a mapped atom's covalent
            bond graph differs between State A and State B.
         """
-        if not common or not bonds_a or not bonds_b:
-            return common
+        # This set includes every real pair, before charge/type differences
+        # move some of them into the two parallel surrounding lists.
+        heavy_pairs = [(a, b) for a, b in common if a.element.upper() != "H" and b.element.upper() != "H"]
+        if not heavy_pairs:
+            raise ValueError("No shared heavy atom pair: cannot build a connected FEP core")
+        if len(heavy_pairs) > 1 and (not bonds_a or not bonds_b):
+            raise ValueError("Both bond graphs are required to verify a connected shared heavy core")
 
         adj_a: Dict[int, Set[int]] = {}
         for u, v in bonds_a:
@@ -210,12 +215,6 @@ class DistanceAtomMapper:
         for u, v in bonds_b:
             adj_b.setdefault(int(u), set()).add(int(v))
             adj_b.setdefault(int(v), set()).add(int(u))
-
-        heavy_pairs = [(a, b) for a, b in common if a.element.upper() != "H" and b.element.upper() != "H"]
-        hydro_pairs = [(a, b) for a, b in common if a.element.upper() == "H" or b.element.upper() == "H"]
-
-        if not heavy_pairs:
-            return common
 
         retained: Dict[int, Tuple[Atom, Atom]] = {a.index: (a, b) for a, b in heavy_pairs}
 
@@ -291,12 +290,25 @@ class DistanceAtomMapper:
         heavy_a_to_b = {a.index: b.index for a, b in retained.values()}
         kept_common: List[Tuple[Atom, Atom]] = list(retained.values())
 
-        # Keep mapped hydrogens ONLY if their bonded heavy parent is identically mapped.
-        for ha, hb in hydro_pairs:
-            parents_a = [n for n in adj_a.get(ha.index, set()) if n in heavy_a_to_b]
+        # Reserve a hydrogen only after both *full* neighborhoods prove the
+        # same unique mapped parent. A closer wrong-parent candidate must not
+        # consume either hydrogen before a valid candidate is considered.
+        used_a: Set[int] = set()
+        used_b: Set[int] = set()
+        for ha, hb in common:
+            if ha.element.upper() != "H" or hb.element.upper() != "H":
+                continue
+            if ha.index in used_a or hb.index in used_b:
+                continue
+            parents_a = adj_a.get(ha.index, set())
             parents_b = adj_b.get(hb.index, set())
-            if len(parents_a) == 1 and heavy_a_to_b[parents_a[0]] in parents_b:
-                kept_common.append((ha, hb))
+            if len(parents_a) != 1 or len(parents_b) != 1:
+                continue
+            if heavy_a_to_b.get(next(iter(parents_a))) != next(iter(parents_b)):
+                continue
+            kept_common.append((ha, hb))
+            used_a.add(ha.index)
+            used_b.add(hb.index)
 
         kept_common.sort(key=lambda pair: pair[0].index)
         return kept_common
@@ -329,14 +341,29 @@ class DistanceAtomMapper:
             Reference ligand atoms
         ligand_b : List[Atom]
             Mutant ligand atoms
+        bonds_a, bonds_b : sequences of atom index pairs, optional
+            Both graphs are needed for a multi-atom heavy core. Hydrogens
+            without a verified shared parent are treated as transformed.
 
         Returns
         -------
         AtomMapping
             Classification of atoms into common/transformed/surrounding
         """
-        # Note: We modify the input atom objects in-place to apply charge_common strategy
-        # This ensures HTML visualization shows the correct charges
+        bonds_a = () if bonds_a is None else bonds_a
+        bonds_b = () if bonds_b is None else bonds_b
+        for state, ligand, bonds in (("A", ligand_a, bonds_a), ("B", ligand_b, bonds_b)):
+            indices = {atom.index for atom in ligand}
+            if len(indices) != len(ligand):
+                raise ValueError(f"Duplicate atom index in ligand {state}")
+            for atom in ligand:
+                if not atom.element or atom.atom_type.upper().startswith("DUM"):
+                    raise ValueError(f"Expected a real atom in ligand {state} at index {atom.index}")
+                if np.shape(atom.coord) != (3,) or not np.isfinite(atom.coord).all():
+                    raise ValueError(f"Invalid coordinates in ligand {state} at index {atom.index}")
+            for u, v in bonds:
+                if u == v or u not in indices or v not in indices:
+                    raise ValueError(f"Invalid bond {u}-{v} in ligand {state}")
 
         # Detect if the force field uses generic/sequential atom types.
         # OpenFF types are like: output_0, output_1, ...
@@ -382,15 +409,16 @@ class DistanceAtomMapper:
         candidates.sort(key=lambda item: item[:6])
 
         for _, _, _, _, _, _, atom_a, atom_b in candidates:
+            if atom_a.element.upper() == "H":
+                common.append((atom_a, atom_b))
+                continue
             if atom_a.index in matched_a_indices or atom_b.index in matched_b_indices:
                 continue
             common.append((atom_a, atom_b))
             matched_a_indices.add(atom_a.index)
             matched_b_indices.add(atom_b.index)
 
-        # Enforce connected common-core & parent-consistent hydrogen mapping when bond graphs exist.
-        if bonds_a and bonds_b:
-            common = self._enforce_topology_consistency(common, bonds_a, bonds_b)
+        common = self._enforce_topology_consistency(common, bonds_a, bonds_b)
 
         # Step 2: Identify transformed atoms
         matched_a_indices = set(atom_a.index for atom_a, _ in common)

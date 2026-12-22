@@ -6,6 +6,7 @@ import json
 import math
 from collections import Counter
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
@@ -35,6 +36,20 @@ class EpisodeBundle:
     trace_path: str
     source_path: str | None = None
     pack_id: str | None = None
+    screen_grade: dict[str, Any] | None = None
+    grade_receipt_sha256: str | None = None
+
+    @property
+    def is_screen(self) -> bool:
+        # Older graded screens have no embedded receipt. Do not treat them as generic
+        # tasks, or classify every lead-e2e campaign as a screen.
+        return (
+            self.screen_grade is not None
+            or self.grade_receipt_sha256 is not None
+            or self.episode_id.startswith("screen_")
+            or Path(self.trace_path).name == "graded_trace.jsonl"
+            or "LAB_RECALL_BELOW_THRESHOLD" in self.failures
+        )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -52,6 +67,10 @@ class EpisodeBundle:
         }
         if self.pack_id is not None:
             out["pack_id"] = self.pack_id
+        if self.screen_grade is not None:
+            out["screen_grade"] = deepcopy(self.screen_grade)
+        if self.grade_receipt_sha256 is not None:
+            out["grade_receipt_sha256"] = self.grade_receipt_sha256
         return out
 
 
@@ -112,6 +131,11 @@ def parse_episode_dict(data: Any, *, source_path: str | None = None) -> EpisodeB
         raw_pack_id.strip() if isinstance(raw_pack_id, str) and raw_pack_id.strip() else None
     )
 
+    if "screen_grade" in data and not isinstance(data["screen_grade"], dict):
+        raise ValueError("Episode field 'screen_grade' must be an object")
+    if "grade_receipt_sha256" in data and not isinstance(data["grade_receipt_sha256"], str):
+        raise ValueError("Episode field 'grade_receipt_sha256' must be a string")
+
     return EpisodeBundle(
         schema=schema,
         episode_id=data["episode_id"].strip(),
@@ -126,6 +150,8 @@ def parse_episode_dict(data: Any, *, source_path: str | None = None) -> EpisodeB
         trace_path=trace_path,
         source_path=source_path,
         pack_id=pack_id,
+        screen_grade=deepcopy(data.get("screen_grade")),
+        grade_receipt_sha256=data.get("grade_receipt_sha256"),
     )
 
 

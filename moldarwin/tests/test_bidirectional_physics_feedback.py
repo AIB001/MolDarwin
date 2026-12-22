@@ -20,7 +20,7 @@ def _write(path, payload):
 def _observations():
     rows = [
         {"parent_id": "p", "ddg_kcal_mol": -1.6, "ddg_err_kcal_mol": 0.2},
-        {"parent_id": "n", "ddg_kcal_mol": 2.5},
+        {"parent_id": "n", "ddg_kcal_mol": 2.5, "ddg_err_kcal_mol": 0.1},
         {"parent_id": "quiet", "simulation_ns": 5},
         {"parent_id": "stable", "rmsd_nm": 0.18, "contact_occupancy": 0.91},
         {
@@ -30,16 +30,16 @@ def _observations():
             "metrics": {"mmpbsa_kcal_mol": -60},
         },
         {"parent_id": "failed", "ddg_kcal_mol": 2.5, "converged": False},
-        {"parent_id": "mixed", "ddg_kcal_mol": -1.8},
+        {"parent_id": "mixed", "ddg_kcal_mol": -1.8, "ddg_err_kcal_mol": 0.1},
         {"parent_id": "mixed", "ddg_kcal_mol": 2.5, "converged": False},
-        {"parent_id": "conflict", "ddg_kcal_mol": -1.8},
-        {"parent_id": "conflict", "ddg_kcal_mol": 2.5},
+        {"parent_id": "conflict", "ddg_kcal_mol": -1.8, "ddg_err_kcal_mol": 0.1},
+        {"parent_id": "conflict", "ddg_kcal_mol": 2.5, "ddg_err_kcal_mol": 0.1},
         {"parent_id": "split", "ligand_rmsd_angstrom": 0.1},
         {"parent_id": "split", "contact_occupancy": 0.1},
         {"parent_id": "uncertain", "fep_ddg_kcal_mol": -1, "ddg_err_kcal_mol": 3},
         {"parent_id": "wide", "ddg_kcal_mol": -1, "uncertainty": 3},
-        {"parent_id": "adverse", "dg_kcal_mol": 1.0},
-        {"parent_id": "adverse", "dg_kcal_mol": -1.0},
+        {"parent_id": "adverse", "dg_kcal_mol": 1.0, "dg_err": 0.1},
+        {"parent_id": "adverse", "dg_kcal_mol": -1.0, "dg_err": 0.1},
         {"parent_id": "ctrl", "ddg_kcal_mol": -2, "control_gate": {"passed_gate": False}},
     ]
     return {
@@ -125,7 +125,7 @@ def test_reused_parent_and_file_names_are_separate_campaigns(tmp_path):
     paths = [
         _write(
             tmp_path / folder / "summary.json",
-            {"records": [{"parent_id": "same", "ddg": ddg, "converged": True}]},
+            {"records": [{"parent_id": "same", "ddg": ddg, "ddg_err": 0.1, "converged": True}]},
         )
         for folder, ddg in (("a", -2.0), ("b", 3.0))
     ]
@@ -226,8 +226,8 @@ def test_rejected_campaign_priority_reaches_both_specialists(tmp_path):
         tmp_path / "input.json",
         {
             "records": [
-                {"parent_id": "p", "ddg": -2, "converged": True},
-                {"parent_id": "n", "ddg": 3, "converged": True},
+                {"parent_id": "p", "ddg": -2, "ddg_err": 0.1, "converged": True},
+                {"parent_id": "n", "ddg": 3, "ddg_err": 0.1, "converged": True},
             ]
         },
     )
@@ -260,6 +260,9 @@ def test_rejected_campaign_priority_reaches_both_specialists(tmp_path):
     "metrics",
     [
         {"ddg": 3.5, "uncertainty": 3, "converged": True},
+        {"ddg": -2, "converged": True},
+        {"ddg": 3, "converged": True},
+        {"ddg": -2, "uncertainty": 0, "converged": True},
         {"ddg": -2, "uncertainty": "unknown", "converged": True},
         {"ddg": 5},
         {"ligand_rmsd_angstrom": 6},

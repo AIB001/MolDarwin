@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Union, TYPE_CHECKING
 from datetime import datetime
 
+from ..core.units import format_error
+
 if TYPE_CHECKING:
     pass
 
@@ -92,9 +94,9 @@ class MultiBackendReportGenerator:
         # Build comparison table
         comparison_rows = ""
         for result in self.all_results:
-            error_display = (
-                f"± {result['delta_g_error']:.2f}" if result["delta_g_error"] == result["delta_g_error"] else "N/A"
-            )
+            error_display = format_error(result.get("delta_g_error"))
+            if error_display != "N/A":
+                error_display = f"± {error_display}"
             comparison_rows += f"""
                     <tr>
                         <td>{result["name"]}</td>

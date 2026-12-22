@@ -384,11 +384,17 @@ def test_generated_fep_run_prod_standard_passes_bash_syntax_check(tmp_path: Path
     assert '-ntomp "${OMP_THREADS}"' in repex_txt
 
 
-def test_alchemical_coion_neutralizes_positive_and_negative_delta_q(tmp_path: Path) -> None:
-    import json
+def test_alchemical_coion_rejects_positive_and_negative_delta_q(tmp_path: Path) -> None:
+    import pytest
     from prism.fep.modeling.leg_writer import LegWriter
 
-    # Case 1: delta_q = +1 (0 -> +1) -> perturbs farthest bulk NA (+1 -> 0)
+    def assert_rejected(root: Path, leg: Path, name: str) -> None:
+        before = {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()}
+        with pytest.raises(ValueError, match=f"UNSUPPORTED_FEP_COION: {name}"):
+            LegWriter(root).apply_alchemical_coion(leg, name)
+        assert {p: p.read_bytes() for p in leg.rglob("*") if p.is_file()} == before
+
+    # Available Na+ is not proof that both endpoints of both legs are neutral.
     case_pos = tmp_path / "pos"
     hyb_dir = case_pos / "common" / "hybrid"
     hyb_dir.mkdir(parents=True)
@@ -421,23 +427,9 @@ def test_alchemical_coion_neutralizes_positive_and_negative_delta_q(tmp_path: Pa
         "NA 1\n",
         encoding="utf-8",
     )
-    writer = LegWriter(output_dir=case_pos, molecule_name="HYB")
-    meta = writer.apply_alchemical_coion(leg, "bound")
-    assert meta is not None
-    assert meta["coion_name"] == "ALCH_NA"
-    assert meta["count"] == 1
-    assert meta["net_system_delta_q"] == 0.0
-    assert (leg / "alchemical_coion_atomtypes.itp").is_file()
-    assert (leg / "alchemical_coion.itp").is_file()
-    top_txt = (leg / "topol.top").read_text(encoding="utf-8")
-    assert '#include "alchemical_coion_atomtypes.itp"' in top_txt
-    assert '#include "alchemical_coion.itp"' in top_txt
-    assert "ALCH_NA" in top_txt
-    assert not any(ln.strip().startswith("NA ") for ln in top_txt.splitlines())
-    saved_meta = json.loads((leg / "coion_metadata.json").read_text(encoding="utf-8"))
-    assert saved_meta["coion_name"] == "ALCH_NA"
+    assert_rejected(case_pos, leg, "bound")
 
-    # Case 2: delta_q = -1 with zero free CL ions -> converts farthest bulk SOL into ALCH_CL (-1 -> 0)
+    # Replacing neutral water with Cl- would charge the starting box.
     case_neg = tmp_path / "neg"
     (case_neg / "common" / "hybrid").mkdir(parents=True)
     (case_neg / "common" / "hybrid" / "hybrid.itp").write_text(
@@ -465,14 +457,7 @@ def test_alchemical_coion_neutralizes_positive_and_negative_delta_q(tmp_path: Pa
         "SOL 1\n",
         encoding="utf-8",
     )
-    writer_n = LegWriter(output_dir=case_neg, molecule_name="HYB")
-    meta_n = writer_n.apply_alchemical_coion(leg_n, "unbound")
-    assert meta_n is not None
-    assert meta_n["coion_name"] == "ALCH_CL"
-    assert meta_n["net_system_delta_q"] == 0.0
-    assert meta_n["sources"] == ["replaced_SOL"]
-    gro_lines = (leg_n / "input" / "conf.gro").read_text(encoding="utf-8").splitlines()
-    assert int(gro_lines[1].strip()) == 2  # 1 HYB + 1 ALCH_CL (3 SOL atoms removed)
+    assert_rejected(case_neg, leg_n, "unbound")
 
 
 def test_dimorphite_protonation_audit_and_md_chem_protonate() -> None:

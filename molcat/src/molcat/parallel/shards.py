@@ -6,12 +6,8 @@ is both a unit of work that can go to another process or another GPU *and* a
 unit of progress that survives the run being killed.  Solving either one
 separately would have produced most of this code twice.
 
-The rule that makes it safe: **shard boundaries are a function of the input, not
-of the machine.**  A 2M-row input is forty 50k shards on a four-core laptop and
-forty 50k shards on a sixty-four-core node; only how many run at once differs.
-If the boundaries tracked worker count instead, the same ``DETERMINISTIC``
-computation would commit a different file layout per machine, and every cache
-entry would become machine-local.
+Adaptive plans can change with the machine. A shard number locates a candidate
+checkpoint; only the same inputs, policy and exact range permit reuse.
 
 Ranges are contiguous, never round-robin, and shard *i* always writes the *i*-th
 output file.  Concatenation order is therefore fixed by shard index and never by
@@ -35,6 +31,8 @@ import re
 import shutil
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -43,12 +41,13 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from pydantic import JsonValue
 
-from molcat.artifacts.hashing import sha256_file
+from molcat.artifacts.hashing import canonical_content_hash, sha256_file
+from molcat.config.canonical import canonical_sha256
 from molcat.errors import MolCatError, PluginError
 from molcat.io.atomic import atomic_write_bytes
 from molcat.parallel.devices import pinned_device
-from molcat.parallel.progress import write_progress, read_progress
 from molcat.parallel.models import ShardedResult, ShardOutcome, ShardTask, StageResources
+from molcat.parallel.progress import read_progress, write_progress
 
 #: Marker suffix for a shard whose outputs are complete and digest-verified.
 DONE_SUFFIX = ".done"
@@ -96,6 +95,15 @@ def plan_shards(
 
     if shard_rows < 1:
         raise ValueError("shard_rows must be positive")
+    total = _input_row_count(input_files)
+    if total == 0:
+        return ((0, 0),)
+    return tuple(
+        (offset, min(shard_rows, total - offset)) for offset in range(0, total, shard_rows)
+    )
+
+
+def _input_row_count(input_files: Sequence[Path]) -> int:
     total = 0
     for path in input_files:
         try:
@@ -106,11 +114,7 @@ def plan_shards(
                 code="SHARD_INPUT_UNREADABLE",
                 context={"path": str(path)},
             ) from error
-    if total == 0:
-        return ((0, 0),)
-    return tuple(
-        (offset, min(shard_rows, total - offset)) for offset in range(0, total, shard_rows)
-    )
+    return total
 
 
 def plan_batch_shards(
@@ -210,6 +214,11 @@ def iter_shard_batches(
             want -= take
             remaining -= take
             yield trimmed
+    if remaining:
+        raise ShardError(
+            f"shard {task.index} ended {remaining} rows short",
+            code="SHARD_INPUT_INCOMPLETE",
+        )
 
 
 def read_side_input(
@@ -253,7 +262,66 @@ def _done_marker(work_dir: Path, index: int) -> Path:
     return work_dir / f"shard-{index:05d}{DONE_SUFFIX}"
 
 
-def _read_checkpoint(work_dir: Path, index: int, ports: Sequence[str]) -> ShardOutcome | None:
+def _checkpoint_identity(
+    input_files: Sequence[Path],
+    side_inputs: Mapping[str, Sequence[Path]],
+    stage_id: str,
+    config: Mapping[str, Any],
+    invocation_key: str | None,
+    functions: Sequence[Callable[..., Any] | None],
+) -> str:
+    """Hash ordered inputs once per invocation, never once per shard."""
+    policy = dict(config)
+    runtime = policy.get("molcat.runtime")
+    if isinstance(runtime, Mapping):
+        # Temporary copies and rebuilt indices move on retry. Keep their verified IDs.
+        stable = dict(runtime)
+        if stable.get("model_id"):
+            stable.pop("snapshot_root", None)
+        if stable.get("reference_set_id"):
+            stable.pop("index_path", None)
+        policy["molcat.runtime"] = stable
+    return canonical_sha256({
+        "invocation": invocation_key,
+        "stage": stage_id,
+        "config": policy,
+        "functions": [f"{fn.__module__}.{fn.__qualname__}" if fn else None for fn in functions],
+        "inputs": [sha256_file(path) for path in input_files],
+        "side_inputs": {
+            name: [sha256_file(path) for path in paths] for name, paths in side_inputs.items()
+        },
+    })
+
+
+def _validate_ranges(tasks: Sequence[ShardTask], expected_rows: int) -> None:
+    """Require a contiguous partition, including the single empty-shard convention."""
+    cursor = 0
+    for index, task in enumerate(tasks):
+        if (
+            task.index != index
+            or task.row_offset != cursor
+            or (task.row_count == 0 and (expected_rows != 0 or len(tasks) != 1))
+        ):
+            raise ShardError("invalid shard range partition", code="SHARD_RANGE_MISMATCH")
+        cursor += task.row_count
+    if not tasks or cursor != expected_rows:
+        raise ShardError(
+            "shard ranges do not cover the input", code="SHARD_RANGE_MISMATCH",
+            context={"expected_rows": expected_rows, "planned_rows": cursor},
+        )
+
+
+def _validate_rows_in(task: ShardTask, outcome: ShardOutcome) -> None:
+    if type(outcome.rows_in) is not int or outcome.rows_in != task.row_count:
+        raise ShardError(
+            f"shard {task.index} processed {outcome.rows_in!r} of {task.row_count} rows",
+            code="SHARD_INPUT_COUNT_MISMATCH",
+        )
+
+
+def _read_checkpoint(
+    work_dir: Path, index: int, ports: Sequence[str], *, expected: ShardTask | None = None,
+) -> ShardOutcome | None:
     """Return a shard's recorded outcome, or ``None`` if it cannot be trusted.
 
     A marker alone is not evidence.  Every declared output must still exist and
@@ -263,40 +331,57 @@ def _read_checkpoint(work_dir: Path, index: int, ports: Sequence[str]) -> ShardO
     nothing here repairs or complains, since recomputing is always correct.
     """
 
+    # A split stage's ordered join also reads already-validated results by index.
+    # Every resume lookup supplies the current task, including nested checkpoints.
     marker = _done_marker(work_dir, index)
-    if not marker.is_file():
+    if marker.is_symlink() or not marker.is_file():
         return None
     try:
         record = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(record, dict) or record.get("schema") != "molcat.shard/v2":
+            return None
+        checksum = record.pop("checksum", None)
+        if checksum != canonical_content_hash(record):
+            return None
     except (OSError, ValueError):
         return None
-    if not isinstance(record, dict):
+    if not isinstance(record.get("identity"), str) or not record["identity"]:
+        return None
+    for field in ("index", "row_offset", "row_count", "rows_in"):
+        if type(record.get(field)) is not int or record[field] < 0:
+            return None
+    if record["index"] != index or record["rows_in"] != record["row_count"]:
+        return None
+    if expected is not None and (
+        record.get("identity") != expected.checkpoint_identity
+        or record["row_offset"] != expected.row_offset
+        or record["row_count"] != expected.row_count
+    ):
         return None
     digests = record.get("digests")
     rows_out = record.get("rows_out")
+    metadata = record.get("metadata")
     if not isinstance(digests, dict) or not isinstance(rows_out, dict):
         return None
-    if set(digests) != set(ports):
+    if not isinstance(metadata, dict) or set(digests) != set(ports) or set(rows_out) != set(ports):
         # The stage's output ports changed since this checkpoint was written.
         return None
     directory = _shard_directory(work_dir, index)
-    for port, expected in digests.items():
+    for port, digest in digests.items():
         path = directory / f"{port}.parquet"
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink() or not path.is_file() or type(rows_out[port]) is not int:
             return None
         try:
-            if sha256_file(path) != expected:
+            if sha256_file(path) != digest:
                 return None
-        except (OSError, ValueError):
+            if pq.ParquetFile(path).metadata.num_rows != rows_out[port]:
+                return None
+        except (OSError, ValueError, pa.ArrowException):
             return None
-    return ShardOutcome(
-        rows_in=int(record.get("rows_in") or 0),
-        rows_out={port: int(count) for port, count in rows_out.items()},
-        metadata=dict(record.get("metadata") or {}),
-    )
+    return ShardOutcome(rows_in=record["rows_in"], rows_out=rows_out, metadata=metadata)
 
 
-def _write_checkpoint(work_dir: Path, index: int, outcome: ShardOutcome) -> None:
+def _write_checkpoint(work_dir: Path, task: ShardTask, outcome: ShardOutcome) -> None:
     """Record a shard as complete, after its bytes are on disk.
 
     Written by the parent rather than the worker, so the marker cannot outlive
@@ -304,20 +389,24 @@ def _write_checkpoint(work_dir: Path, index: int, outcome: ShardOutcome) -> None
     never half a file.
     """
 
-    directory = _shard_directory(work_dir, index)
+    directory = _shard_directory(work_dir, task.index)
     digests = {
         port: sha256_file(directory / f"{port}.parquet") for port in sorted(outcome.rows_out)
     }
-    payload = json.dumps(
-        {
-            "rows_in": outcome.rows_in,
-            "rows_out": dict(sorted(outcome.rows_out.items())),
-            "digests": digests,
-            "metadata": dict(outcome.metadata),
-        },
-        sort_keys=True,
-    ).encode("utf-8")
-    atomic_write_bytes(_done_marker(work_dir, index), payload)
+    record = {
+        "schema": "molcat.shard/v2",
+        "identity": task.checkpoint_identity,
+        "index": task.index,
+        "row_offset": task.row_offset,
+        "row_count": task.row_count,
+        "rows_in": outcome.rows_in,
+        "rows_out": dict(outcome.rows_out),
+        "digests": digests,
+        "metadata": dict(outcome.metadata),
+    }
+    record["checksum"] = canonical_content_hash(record)
+    payload = json.dumps(record, sort_keys=True).encode("utf-8")
+    atomic_write_bytes(_done_marker(work_dir, task.index), payload)
 
 
 def _pin_worker(queue: Any) -> None:
@@ -357,9 +446,10 @@ def _execute_shard(
     sidecar = directory / OUTCOME_FILENAME
     for path in (*task.output_paths.values(), sidecar):
         path.unlink(missing_ok=True)
-    pinned = task if task.device == _WORKER_DEVICE else _replace_device(task, _WORKER_DEVICE)
+    pinned = task if task.device == _WORKER_DEVICE else replace(task, device=_WORKER_DEVICE)
     try:
         outcome = worker(pinned)
+        _validate_rows_in(task, outcome)
         if outcome.metadata:
             # After the outputs, never before: a sidecar without its parquet
             # would make a failed shard look like it had something to say.
@@ -377,22 +467,6 @@ def _execute_shard(
         for path in (*task.output_paths.values(), sidecar):
             path.unlink(missing_ok=True)
         raise
-
-
-def _replace_device(task: ShardTask, device: str) -> ShardTask:
-    return ShardTask(
-        index=task.index,
-        input_files=task.input_files,
-        row_offset=task.row_offset,
-        row_count=task.row_count,
-        output_paths=task.output_paths,
-        side_inputs=task.side_inputs,
-        stage_id=task.stage_id,
-        config=task.config,
-        device=device,
-        batch_size=task.batch_size,
-        progress_dir=task.progress_dir,
-    )
 
 
 def _staged_name(relative: str, index: int, total: int) -> str:
@@ -474,20 +548,20 @@ def run_sharded(
     # Adaptive sharding for medium populations (>=256 rows) when multiple lanes/workers
     # are active: prevents realistic post-triage sets (e.g., 500-20,000 ligands) from
     # collapsing onto 1 core / 1 GPU due to high static shard ceilings.
-    if not batch_shards and target_parallel > 1:
-        total_input_rows = 0
-        for path in input_files:
-            try:
-                total_input_rows += pq.ParquetFile(path).metadata.num_rows
-            except (OSError, pa.ArrowInvalid):
-                total_input_rows = 0
-                break
-        if total_input_rows >= 256 and total_input_rows <= rows_per_shard:
-            rows_per_shard = max(64, (total_input_rows + target_parallel - 1) // target_parallel)
+    total_input_rows = _input_row_count(input_files)
+    if not batch_shards and target_parallel > 1 and 256 <= total_input_rows <= rows_per_shard:
+        rows_per_shard = max(64, (total_input_rows + target_parallel - 1) // target_parallel)
     ranges = (plan_batch_shards(input_files, rows_per_shard, batch_shards)
               if batch_shards else plan_shards(input_files, rows_per_shard))
     total = len(ranges)
 
+    durable = resources.checkpoint_dir is not None
+    identity = ""
+    if durable:
+        identity = _checkpoint_identity(
+            input_files, side_inputs or {}, stage_id, config or {}, resources.invocation_key,
+            (worker, postprocess, postprocess_split, postprocess_join),
+        )
     staging_root.mkdir(parents=True, exist_ok=True)
     scratch: Path | None = None
     if resources.checkpoint_dir is not None:
@@ -517,50 +591,67 @@ def run_sharded(
             device=lanes[index % len(lanes)],
             batch_size=resources.batch_size,
             progress_dir=activity_dir,
+            checkpoint_identity=identity,
         )
         for index, (offset, count) in enumerate(ranges)
     )
 
     try:
+        _validate_ranges(tasks, total_input_rows)
         outcomes: dict[int, ShardOutcome] = {}
         pending: list[ShardTask] = []
         for task in tasks:
             reused = (
-                _read_checkpoint(work_dir, task.index, ports)
-                if resources.reuse_checkpoints
+                _read_checkpoint(work_dir, task.index, ports, expected=task)
+                if durable and resources.reuse_checkpoints
                 else None
             )
             if reused is None:
+                if durable:
+                    _done_marker(work_dir, task.index).unlink(missing_ok=True)
                 pending.append(task)
             else:
                 outcomes[task.index] = reused
         reused_count = total - len(pending)
-        from datetime import datetime, timezone
-        map_started_at = datetime.now(timezone.utc).isoformat()
+        map_started_at = datetime.now(UTC).isoformat()
         reused_rows = sum(o.rows_in for o in outcomes.values())
+        completed_rows = reused_rows
+        failed: set[int] = set()
+        parallel = min(resources.workers, len(lanes), len(pending))
+        cpu_workers = (
+            resources.workers if postprocess_split else min(resources.workers, len(pending))
+        )
         if postprocess_split:
             write_progress(resources.checkpoint_dir, producer_batches_completed=0,
                 producer_batches_reused=0, quality_chunks_completed=0,
                 quality_chunks_reused=0, quality_rows_completed=reused_rows,
                 quality_rows_reused=reused_rows, cpu_active_chunks=0,
                 cpu_queued_chunks=0, producer_active_batches=0)
+
         def report(phase: str) -> None:
+            failed_rows = sum(tasks[index].row_count for index in failed)
             write_progress(resources.checkpoint_dir, phase=phase, stage_id=stage_id,
                 map_started_at=map_started_at, rows_reused=reused_rows,
                 requested_workers=resources.workers,
-                effective_workers=min(resources.workers, len(lanes), len(pending)) if phase == "map" else 0,
+                effective_workers=parallel if phase == "map" else 0,
                 shards_complete=len(outcomes), shards_total=total, shards_reused=reused_count,
-                rows_completed=sum(o.rows_in for o in outcomes.values()),
-                rows_total=sum(count for _, count in ranges), execution_lanes=list(lanes),
+                rows_completed=completed_rows, rows_failed=failed_rows,
+                rows_unprocessed=total_input_rows - completed_rows - failed_rows,
+                rows_total=total_input_rows, execution_lanes=list(lanes),
                 activity_dir=str(activity_dir) if activity_dir else None,
-                cpu_postprocess_workers=(resources.workers if postprocess_split else min(resources.workers, len(pending))) if postprocess else 0,
-                pipeline_capacity=(min(resources.workers, len(lanes), len(pending))
-                                   + 2 * (resources.workers if postprocess_split else min(resources.workers, len(pending)))) if postprocess else None)
+                cpu_postprocess_workers=cpu_workers if postprocess else 0,
+                pipeline_capacity=parallel + 2 * cpu_workers if postprocess else None)
+
+        def record_failure(task: ShardTask) -> None:
+            # A failed range has no publishable result. Count it once even if
+            # several of its postprocessing chunks failed.
+            if task.index not in outcomes:
+                failed.add(task.index)
+                report("map_failed")
+
         report("map")
 
         if pending:
-            durable = resources.checkpoint_dir is not None
-
             def record(task: ShardTask) -> None:
                 """Bank one shard the moment it lands, not when the batch ends.
 
@@ -571,18 +662,27 @@ def run_sharded(
                 again and resume has bought nothing.
                 """
 
-                outcome = _collect(task, ports)
+                nonlocal completed_rows
+                if task.index in outcomes or task.index >= total or tasks[task.index] != task:
+                    raise ShardError("unexpected shard completion", code="SHARD_RANGE_MISMATCH")
+                try:
+                    outcome = _collect(task, ports)
+                except ShardError:
+                    record_failure(task)
+                    raise
                 if durable:
-                    _write_checkpoint(work_dir, task.index, outcome)
+                    _write_checkpoint(work_dir, task, outcome)
                 outcomes[task.index] = outcome
-                report("map")
+                completed_rows += outcome.rows_in
+                report("map_failed" if failed else "map")
 
             if postprocess:
                 from molcat.parallel.pipeline import run_pipeline
                 run_pipeline(pending, worker=worker, postprocess=postprocess,
                     lanes=lanes, workers=resources.workers, on_complete=record,
+                    on_failure=record_failure,
                     split=postprocess_split, join=postprocess_join,
-                    reuse_checkpoints=resources.reuse_checkpoints)
+                    reuse_checkpoints=durable and resources.reuse_checkpoints)
             else:
                 _run_tasks(
                     pending,
@@ -590,8 +690,11 @@ def run_sharded(
                     lanes=lanes,
                     workers=resources.workers,
                     on_complete=record,
+                    on_failure=record_failure,
                 )
 
+        if failed or len(outcomes) != total or completed_rows != total_input_rows:
+            raise ShardError("incomplete shard coverage", code="SHARD_INPUT_INCOMPLETE")
         report("map_complete")
         return _stage_outputs(
             tasks,
@@ -616,6 +719,7 @@ def _run_tasks(
     lanes: Sequence[str],
     workers: int,
     on_complete: Callable[[ShardTask], None],
+    on_failure: Callable[[ShardTask], None],
 ) -> None:
     """Execute the pending shards, inline or across a spawned pool.
 
@@ -637,6 +741,7 @@ def _run_tasks(
                     try:
                         _execute_shard(worker, task)
                     except Exception as error:
+                        on_failure(task)
                         raise _shard_failure(task, error, len(tasks)) from error
                     on_complete(task)
             finally:
@@ -665,6 +770,7 @@ def _run_tasks(
                 continue
             error = future.exception()
             if error is not None:
+                on_failure(task)
                 if failure is None:
                     failure = (task, error)
                     # Shards not yet started are pointless once the stage is
@@ -697,7 +803,10 @@ def _shard_failure(task: ShardTask, error: BaseException, total: int) -> MolCatE
     everything except throughput.
     """
 
-    location: dict[str, JsonValue] = {"shard_index": task.index, "device": task.device}
+    location: dict[str, JsonValue] = {
+        "shard_index": task.index, "device": task.device,
+        "row_offset": task.row_offset, "row_count": task.row_count,
+    }
     if isinstance(error, MolCatError) and not isinstance(error, ShardError):
         return type(error)(
             error.message,

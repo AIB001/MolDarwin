@@ -22,7 +22,7 @@ State the question, selected method, inputs, available resources, expected evide
 | `lambda-exchange` | `fep --fep-mode repex` | Exchange between compatible lambda windows of the same transformation. Confirm MPI support, exchange logs and mixing. |
 | `path-profile` | `pmf` | Justify the coordinate and inspect the pulling stage, umbrella coverage, histogram overlap and profile uncertainty. |
 | `enhanced-sampling` | `rest2` | Explore conformations of a tempered region. Inspect the ladder, all replica logs, exchanges and mixing. |
-| `fep-network` | `readout` with repeated `--fep-dir A:B=DIR` | Preserve edge direction, anchor, uncertainty and cycle closure where cycles exist. |
+| `fep-network` | `readout --anchor-ligand ID` with repeated `--fep-dir A:B=DIR` | Without a declared anchor, contrasts are diagnostic only. Check fitted uncertainties, leg drift, independent repeats, reverse pairs and cycles separately. Missing checks are not passes. |
 | `generate`, `export-ligands` | `generate`; `prepare-md RUN --output-dir EXPORT` for MD only | Verify model requirements, quality flags, hydrogenation and export counts. |
 
 ## Intermediate ranking and alternatives to FEP
@@ -46,7 +46,7 @@ Set each condition from evidence. Use `--question path-profile` for a path quest
 ## Check prerequisites
 
 - Validate ligand inputs with `md-bridge cat-to-prism` before parameterization. Require explicit hydrogens, 3D geometry and valid receptor coordinates. Preserve candidate IDs and endpoint order. Reject invalid inputs, including a missing FEP mutant. Check sanitized SDF titles and the generated GRO integrity report.
-- Review protonation, net charge, cofactors, structural waters and coordinated metals. Verify the selected force fields and executables locally. Use `--local-only` for confidential inputs and avoid external parameter services without approval.
+- Review protonation, net charge, cofactors, structural waters and coordinated metals. Do not run charge-changing FEP or reuse legacy co-ion artifacts: the required two-leg compensation protocol is unsupported. Verify the selected force fields and executables locally. Use `--local-only` for confidential inputs and avoid external parameter services without approval.
 - For charge changes inspect `coion_metadata.json` and topologies in both FEP legs. The `protonation` and `edge-preflight` tasks point to optional Python audits. Check the actual protonation backend. The RDKit fallback alone cannot confirm pH-dependent variants. Review any suggested intermediate before considering new edges.
 - Check `gmx_MMPBSA` or ParmEd and AmberTools with `--gmx2amber`. The generated driver reads `PRISM_MMPBSA_PROCS` and caps MPI ranks at eight. The generator's `max_frames` target and `keep_files` setting are Python options. Check the generated input for actual frame ranges.
 - For replica exchange verify the MPI launcher and MPI-enabled GROMACS. Respect the runner's GPU lease. For MD and FEP inspect any requested `--harden-gmx2026` patch report. Hardware-specific Python helpers are separate operations. Verify the settings actually applied.

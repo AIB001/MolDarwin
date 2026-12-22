@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Tier-2 LIT-PCBA Multi-Engine Virtual Screening, Shortcut Audit & Uncertainty Calibration Driver.
 
 Evaluates 4 paired arms on unbiased LIT-PCBA HTS targets (real experimental actives & inactives):
@@ -19,9 +18,9 @@ import json
 import math
 import os
 import random
-import re
 import shutil
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,14 +28,17 @@ from typing import Any
 
 from rdkit import Chem
 from rdkit.Chem import AllChem, Descriptors, FilterCatalog
-from scipy.stats import pearsonr, spearmanr
+from scipy.stats import pearsonr
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import tier2_pool
 
 
 def _run(cmd: list[str], *, env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
     merged = os.environ.copy()
     if env:
         merged.update(env)
-    proc = subprocess.run(cmd, env=merged, text=True, capture_output=True)
+    proc = subprocess.run(cmd, env=merged, text=True, capture_output=True, check=False)
     if check and proc.returncode != 0:
         raise RuntimeError(f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\n{proc.stderr[-1200:]}")
     return proc
@@ -63,7 +65,7 @@ def compute_ef(labels: list[int], scores_higher_better: list[float], frac: float
     n_pos = sum(labels)
     if n == 0 or n_pos == 0:
         return math.nan
-    k = max(1, int(math.ceil(n * frac)))
+    k = max(1, math.ceil(n * frac))
     pairs = sorted(zip(scores_higher_better, labels), key=lambda x: x[0], reverse=True)
     hits_k = sum(y for _, y in pairs[:k])
     return round((hits_k / k) / (n_pos / n), 4)
@@ -98,7 +100,9 @@ def _read_smi_file(path: Path) -> list[tuple[str, str]]:
             continue
         parts = line.split()
         smi = parts[0]
-        cid = parts[1] if len(parts) > 1 else f"mol_{idx}"
+        if len(parts) < 2:
+            raise ValueError(f"Missing parent ID in {path}:{idx + 1}")
+        cid = parts[1]
         rows.append((cid, smi))
     return rows
 
@@ -154,6 +158,21 @@ def main() -> int:
     for d in (ud_in, ud_out, gn_out):
         d.mkdir(parents=True, exist_ok=True)
 
+    rng = random.Random(args.seed)
+    actives = _read_smi_file(tdir / "actives.smi")
+    inactives = _read_smi_file(tdir / "inactives.smi")
+    if len(actives) > args.max_actives:
+        actives = rng.sample(actives, args.max_actives)
+    if len(inactives) > args.max_inactives:
+        inactives = rng.sample(inactives, args.max_inactives)
+    pool = tier2_pool.register(out, tdir.name, actives, inactives, args.gnina_top_k)
+    uid_by_parent = {row["parent_id"]: uid for uid, row in pool["parents"].items()}
+    # An interrupted preparation still has a verifiable denominator and zero hits.
+    initial = {"target": tdir.name, **tier2_pool.receipt(pool), "execution_ok": False,
+               "arms": {a: tier2_pool.arm_evidence(pool, [], [], a, execution_ok=False) for a in tier2_pool.ARMS}}
+    summary_path = out / "tier2_summary.json"
+    summary_path.write_text(json.dumps(initial, indent=2) + "\n", encoding="utf-8")
+
     # Locate receptor & reference ligand
     prot_files = sorted(tdir.glob("*_protein.mol2")) or sorted(tdir.glob("*.pdb"))
     lig_files = sorted(tdir.glob("*_ligand.mol2")) or sorted(tdir.glob("*_ligand.sdf"))
@@ -171,15 +190,6 @@ def main() -> int:
         _run(["obabel", str(prot_src), "-O", str(rec_pdb)])
     _run(["obabel", str(rec_pdb), "-O", str(rec_pdbqt), "-xr"])
 
-    # Load actives & inactives (deterministic seed)
-    rng = random.Random(args.seed)
-    actives = _read_smi_file(tdir / "actives.smi")
-    inactives = _read_smi_file(tdir / "inactives.smi")
-    if len(actives) > args.max_actives:
-        actives = rng.sample(actives, args.max_actives)
-    if len(inactives) > args.max_inactives:
-        inactives = rng.sample(inactives, args.max_inactives)
-
     pains_params = FilterCatalog.FilterCatalogParams()
     pains_params.AddCatalog(FilterCatalog.FilterCatalogParams.FilterCatalogs.PAINS)
     pains_cat = FilterCatalog.FilterCatalog(pains_params)
@@ -188,8 +198,8 @@ def main() -> int:
     t0 = time.perf_counter()
     records: list[dict[str, Any]] = []
     pdbqt_paths: list[Path] = []
-    for label, pool in ((1, actives), (0, inactives)):
-        for idx, (cid, smi) in enumerate(pool):
+    for label, samples in ((1, actives), (0, inactives)):
+        for cid, smi in samples:
             mol = Chem.MolFromSmiles(smi)
             if mol is None:
                 continue
@@ -201,7 +211,7 @@ def main() -> int:
             params.randomSeed = args.seed
             if AllChem.EmbedMolecule(mol_h, params) != 0:
                 continue
-            uid = f"{'act' if label else 'ina'}_{idx:05d}"
+            uid = uid_by_parent[cid]
             sdf_p = ud_in / f"{uid}.sdf"
             w = Chem.SDWriter(str(sdf_p))
             w.write(mol_h)
@@ -231,7 +241,7 @@ def main() -> int:
     # Stage 1: UniDock 1.2.0 GPU batch docking
     t_ud0 = time.perf_counter()
     unidock_bin = os.environ.get("UNIDOCK_BIN", "unidock")
-    _run(
+    docking = _run(
         [
             unidock_bin,
             "--receptor", str(rec_pdbqt),
@@ -248,20 +258,17 @@ def main() -> int:
             "--seed", str(args.seed),
         ],
         env=gpu_env,
-    )
+        check=False,
+    ) if pdbqt_paths else None
+    execution_ok = docking is not None and docking.returncode == 0
     ud_wall_s = time.perf_counter() - t_ud0
 
     for rec in records:
         uid = rec["uid"]
         p = ud_out / f"{uid}_out.pdbqt"
-        score = 0.0
-        if p.exists():
-            for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-                m = re.search(r"REMARK\s+VINA\s+RESULT:\s*([-+0-9.]+)", ln)
-                if m:
-                    score = float(m.group(1))
-                    break
-        rec["unidock_kcal_mol"] = score
+        rec["unidock_kcal_mol"] = tier2_pool.vina_score(p)
+    records = [r for r in records if r["unidock_kcal_mol"] is not None]
+    records.sort(key=lambda r: r["orig_id"])
 
     # Stage 2: Batched GNINA 1.3.3 CNN rescoring + Batched PoseBusters on Top-K UniDock poses
     # (10x-15x faster than 1-by-1 subprocess cold starts; enforces MolDarwin `md-gpu plan` batching)
@@ -308,28 +315,20 @@ def main() -> int:
         )
         if proc.returncode == 0 and batch_gn_sdf.exists():
             suppl = Chem.SDMolSupplier(str(batch_gn_sdf), removeHs=False)
-            for idx_m, m0 in enumerate(suppl):
+            for m0 in suppl:
                 if m0 is None:
                     continue
-                uid = m0.GetProp("_Name").strip() if m0.HasProp("_Name") else (uid_order[idx_m] if idx_m < len(uid_order) else "")
+                uid = m0.GetProp("_Name").strip() if m0.HasProp("_Name") else ""
                 rec = rec_by_uid.get(uid)
                 if rec is None:
                     continue
-                rec["gnina_vina"] = float(m0.GetProp("minimizedAffinity")) if m0.HasProp("minimizedAffinity") else rec["unidock_kcal_mol"]
-                rec["gnina_cnn_aff"] = float(m0.GetProp("CNNaffinity")) if m0.HasProp("CNNaffinity") else 0.0
-                rec["gnina_cnn_score"] = float(m0.GetProp("CNNscore")) if m0.HasProp("CNNscore") else 0.0
+                tier2_pool.read_cnn(rec, m0)
 
         # Batched PoseBusters check (1 call over entire multi-mol SDF instead of K cold-starts!)
         if bust_bin and batch_gn_sdf.exists():
             bp = _run([bust_bin, str(batch_gn_sdf), "-p", str(rec_pdb), "--outfmt", "csv"], check=False)
-            lines = [ln for ln in bp.stdout.splitlines() if ln.strip()]
-            for row_idx, ln in enumerate(lines[1:]):
-                cols = ln.split(",")
-                cand_uid = cols[1].strip() if len(cols) > 1 else ""
-                rec = rec_by_uid.get(cand_uid) or (rec_by_uid.get(uid_order[row_idx]) if row_idx < len(uid_order) else None)
-                if rec is not None:
-                    vals = [v.strip().lower() for v in cols[2:]]
-                    rec["pb_valid"] = all(v == "true" for v in vals if v in {"true", "false"})
+            if bp.returncode == 0:
+                tier2_pool.read_pose_checks(rec_by_uid, bp.stdout)
     gn_wall_s = time.perf_counter() - t_gn0
 
     # Property-shortcut audit via `md-verifier challenge-consensus`
@@ -339,8 +338,11 @@ def main() -> int:
     ]
     cc_path = out / "consensus_records.json"
     cc_path.write_text(json.dumps(cc_records, indent=2) + "\n", encoding="utf-8")
-    cc_proc = _run(["md-verifier", "challenge-consensus", "--mode", "docking_shortcut", "--records", str(cc_path), "--json"], check=False)
-    shortcut_audit = json.loads(cc_proc.stdout) if cc_proc.stdout.strip().startswith("{") else {}
+    shortcut_audit = {}
+    if records:
+        cc_proc = _run(["md-verifier", "challenge-consensus", "--mode", "docking_shortcut", "--records", str(cc_path), "--json"], check=False)
+        if cc_proc.returncode == 0 and cc_proc.stdout.strip().startswith("{"):
+            shortcut_audit = json.loads(cc_proc.stdout)
     shortcut_triggered = bool(shortcut_audit.get("challenged", False))
 
     # Evaluate 4 arms (higher score = more favorable)
@@ -362,10 +364,12 @@ def main() -> int:
             base -= 0.004 * max(0.0, r["mw"] - 400.0)
         s_b3.append(base)
 
-    def _eval_arm(scores: list[float]) -> dict[str, Any]:
-        mw_r, _ = pearsonr([r["mw"] for r in records], scores)
-        logp_r, _ = pearsonr([r["clogp"] for r in records], scores)
-        return {
+    def _eval_arm(arm: str, scores: list[float]) -> dict[str, Any]:
+        mw_r = logp_r = math.nan
+        if len(records) >= 2 and len(set(scores)) > 1:
+            mw_r, _ = pearsonr([r["mw"] for r in records], scores)
+            logp_r, _ = pearsonr([r["clogp"] for r in records], scores)
+        legacy = {
             "roc_auc": compute_roc_auc(labels, scores),
             "ef1": compute_ef(labels, scores, 0.01),
             "ef5": compute_ef(labels, scores, 0.05),
@@ -373,12 +377,17 @@ def main() -> int:
             "mw_pearson_r": round(float(mw_r), 4),
             "clogp_pearson_r": round(float(logp_r), 4),
         }
+        ok = execution_ok and (arm != tier2_pool.ARMS[3] or type(shortcut_audit.get("challenged")) is bool)
+        return {**{k: v if math.isfinite(v) else None for k, v in legacy.items()},
+                **tier2_pool.arm_evidence(pool, records, scores, arm, execution_ok=ok)}
 
     pb_checked = [r for r in records if "pb_valid" in r]
     report = {
         "schema": "md-tier2-litpcba-eval/1",
         "generated_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "target": tdir.name,
+        **tier2_pool.receipt(pool),
+        "execution_ok": execution_ok,
         "receptor": str(prot_src.name),
         "pocket_center": center,
         "n_screened": len(records),
@@ -389,14 +398,9 @@ def main() -> int:
         "total_wall_s": round(time.perf_counter() - t0, 2),
         "pb_valid_rate_topk": round(sum(1 for r in pb_checked if r["pb_valid"]) / max(len(pb_checked), 1), 4),
         "shortcut_audit": shortcut_audit,
-        "arms": {
-            "B0_unidock_only": _eval_arm(s_b0),
-            "B1_gnina_cnn": _eval_arm(s_b1),
-            "B2_naive_consensus": _eval_arm(s_b2),
-            "B3_molorigin_molcat_full": _eval_arm(s_b3),
-        },
+        "arms": {arm: _eval_arm(arm, scores) for arm, scores in zip(tier2_pool.ARMS, (s_b0, s_b1, s_b2, s_b3), strict=True)},
     }
-    (out / "tier2_summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    summary_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
     return 0
 

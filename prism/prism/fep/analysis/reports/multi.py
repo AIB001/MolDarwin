@@ -13,6 +13,7 @@ from typing import Union, TYPE_CHECKING
 from datetime import datetime
 
 from .. import plots
+from ..core.units import format_error
 from .multi_quality import build_quality_warnings_section
 
 if TYPE_CHECKING:
@@ -215,7 +216,7 @@ class MultiEstimatorReportGenerator:
             # Use repeat-to-repeat stderr if available (more reliable), otherwise use method error
             if results.n_repeats > 1:
                 repeat_stats = results.metadata.get("repeat_statistics", {})
-                error_value = repeat_stats.get("ddG_stderr", 0.0)
+                error_value = repeat_stats.get("ddG_stderr")
             else:
                 error_value = results.delta_g_error
 
@@ -223,7 +224,7 @@ class MultiEstimatorReportGenerator:
                     <tr>
                         <td><strong>{name}</strong></td>
                         <td class="value">{results.delta_g:.2f}</td>
-                        <td class="value">± {error_value:.2f}</td>
+                        <td class="value">± {format_error(error_value)}</td>
                         <td class="value">{results.delta_g_bound:.2f}</td>
                         <td class="value">{results.delta_g_unbound:.2f}</td>
                     </tr>
@@ -660,9 +661,9 @@ class MultiEstimatorReportGenerator:
                         </tr>
                         <tr style="font-weight: bold; background: #e8f5e9;">
                             <td>stderr</td>
-                            <td class="value">{stats.get("bound_stderr", 0):.2f}</td>
-                            <td class="value">{stats.get("unbound_stderr", 0):.2f}</td>
-                            <td class="value">{stats.get("ddG_stderr", 0):.2f}</td>
+                            <td class="value">{format_error(stats.get("bound_stderr"))}</td>
+                            <td class="value">{format_error(stats.get("unbound_stderr"))}</td>
+                            <td class="value">{format_error(stats.get("ddG_stderr"))}</td>
                         </tr>
             """
 

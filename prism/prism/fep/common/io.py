@@ -7,12 +7,27 @@ File I/O module for PRISM-FEP
 This module handles reading PRISM-generated files (ITP and GRO) for FEP processing.
 """
 
-from typing import List, Optional, Tuple, Dict, Any, Set
-import numpy as np
 import re
+from typing import List, NamedTuple, Optional, Tuple, Dict, Any, Set
+
+import numpy as np
+
 from prism.gaussian.utils import normalize_element_symbol
 from prism.fep.common.coordinates import angstrom_xyz_to_nm, nm_xyz_to_angstrom
+from prism.fep.core.atomic import _ATOMIC_MASSES
 from prism.fep.core.mapping import Atom
+
+
+class _Coordinate(NamedTuple):
+    name: str
+    element: str
+    coord: np.ndarray
+
+
+class _Structure(NamedTuple):
+    format: str
+    atoms: Dict[int, _Coordinate]
+    bonds: Optional[Set[Tuple[int, int]]]
 
 
 def read_ligand_from_prism(itp_file: str, gro_file: str, state: Optional[str] = None) -> List[Atom]:
@@ -58,54 +73,18 @@ def read_ligand_from_prism(itp_file: str, gro_file: str, state: Optional[str] = 
     atoms_data = _parse_itp_atoms(itp_file, capture_state_b_names=normalized_state == "b")
     selected_atoms = _select_state_atoms(atoms_data, normalized_state)
 
-    coords_by_id, coords_by_name, elements_by_id = _load_structure_coordinates(gro_file)
-
-    # Create ordered coordinate list for index-based fallback lookup. Some generic force-field
-    # generators rename and reorder atoms, so we try a graph-based remap for MOL2 sources first.
-    coords_list = list(coords_by_id.values())
-    generic_to_mol2 = None
-    mol2_atoms_by_id: Dict[int, Atom] = {}
-    if (
-        gro_file.lower().endswith(".mol2")
-        and selected_atoms
-        and selected_atoms[0]["type"].startswith(("opls_", "output_"))
-    ):
-        generic_to_mol2 = _map_generic_itp_atoms_to_mol2(itp_file, gro_file)
-        if generic_to_mol2:
-            mol2_atoms_by_id = {atom.index: atom for atom in read_mol2_atoms(gro_file)}
+    structure = _load_structure_coordinates(gro_file)
+    permutation = _input_permutation(itp_file, atoms_data, selected_atoms, structure)
 
     atoms = []
     for atom_data in selected_atoms:
         atom_id = atom_data["id"]
-        atom_name = atom_data["name"]
-
-        mapped_mol2_atom = None
-        if generic_to_mol2:
-            mapped_mol2_atom = mol2_atoms_by_id.get(generic_to_mol2.get(atom_id))
-
-        if mapped_mol2_atom is not None:
-            name = mapped_mol2_atom.name
-            element = mapped_mol2_atom.element
-            coord = mapped_mol2_atom.coord
-        else:
-            name = atom_name
-            if atom_data["type"].startswith(("opls_", "output_")) and atom_id in elements_by_id:
-                element = elements_by_id[atom_id]
-            else:
-                element = _extract_element(atom_name)
-
-            # Try atom name/ID lookup first, fallback to index-based lookup
-            coord = coords_by_id.get(atom_id, coords_by_name.get(atom_name))
-            if coord is None and atom_id - 1 < len(coords_list):
-                coord = coords_list[atom_id - 1]
-            if coord is None:
-                coord = np.array([0.0, 0.0, 0.0])
-
+        source_atom = structure.atoms[permutation[atom_id]]
         atoms.append(
             Atom(
-                name=name,
-                element=element,
-                coord=coord,
+                name=source_atom.name if structure.format == "MOL2" else atom_data["name"],
+                element=source_atom.element,
+                coord=source_atom.coord,
                 charge=atom_data["charge"],
                 atom_type=atom_data["type"],
                 index=atom_id,
@@ -115,142 +94,75 @@ def read_ligand_from_prism(itp_file: str, gro_file: str, state: Optional[str] = 
     return atoms
 
 
-def _load_structure_coordinates(
-    structure_file: str,
-) -> Tuple[Dict[int, np.ndarray], Dict[str, np.ndarray], Dict[int, str]]:
-    """Load PDB/MOL2/GRO coordinates into shared lookup tables in nm."""
-    coords_by_id: Dict[int, np.ndarray] = {}
-    coords_by_name: Dict[str, np.ndarray] = {}
-    elements_by_id: Dict[int, str] = {}
+def _load_structure_coordinates(structure_file: str) -> _Structure:
+    """Read coordinates in nm without discarding duplicate IDs or malformed rows."""
+    atoms: Dict[int, _Coordinate] = {}
+    bonds: Set[Tuple[int, int]] = set()
+
+    def add_atom(index: int, name: str, element: str, coord: np.ndarray) -> None:
+        if index <= 0 or index in atoms or not name or not np.isfinite(coord).all():
+            raise ValueError(f"Invalid or duplicate coordinate atom {index} in {structure_file}")
+        atoms[index] = _Coordinate(name, element, coord)
 
     with open(structure_file, "r") as handle:
-        header_lines = [handle.readline().strip() for _ in range(10)]  # Read more lines for better detection
+        lines = handle.read().splitlines()
+    path = str(structure_file).lower()
+    header_lines = [line.strip() for line in lines[:10]]
+    if path.endswith(".mol2") or any(line.startswith("@<TRIPOS>") for line in header_lines):
+        for atom in read_mol2_atoms(structure_file):
+            add_atom(atom.index, atom.name, atom.element, atom.coord)
+        return _Structure("MOL2", atoms, set(_parse_mol2_bonds(structure_file)))
 
-    first_nonempty = next((line for line in header_lines if line), "")
-    # Check if any line starts with ATOM/HETATM (more robust PDB detection)
-    is_pdb = any(
-        line.startswith("ATOM") or line.startswith("HETATM") or line.startswith("REMARK") for line in header_lines
-    )
-    is_mol2 = any(line.startswith("@<TRIPOS>MOLECULE") for line in header_lines)
-    is_sdf = str(structure_file).lower().endswith((".sdf", ".mol")) or any(
+    if path.endswith((".sdf", ".mol")) or any(
         "V2000" in line or "V3000" in line for line in header_lines[:6]
-    )
+    ):
+        if len(lines) < 4 or "V3000" in lines[3]:
+            raise ValueError("Expected a V2000 ligand with explicit atoms and bonds")
+        n_atoms, n_bonds = int(lines[3][:3]), int(lines[3][3:6])
+        if len(lines) < 4 + n_atoms + n_bonds:
+            raise ValueError("Incomplete SDF atom or bond table")
+        elem_counts: Dict[str, int] = {}
+        for idx, line in enumerate(lines[4 : 4 + n_atoms], start=1):
+            parts = line.split()
+            if len(parts) < 4:
+                raise ValueError(f"Malformed SDF atom: {line}")
+            elem = normalize_element_symbol(parts[3])
+            elem_counts[elem] = elem_counts.get(elem, 0) + 1
+            xyz = angstrom_xyz_to_nm(*map(float, parts[:3]))
+            add_atom(idx, f"{elem}{elem_counts[elem]}", elem, np.array(xyz))
+        for line in lines[4 + n_atoms : 4 + n_atoms + n_bonds]:
+            bonds.add(tuple(sorted((int(line[:3]), int(line[3:6])))))
+        return _Structure("SDF", atoms, bonds)
 
-    if is_pdb:
-        with open(structure_file, "r") as handle:
-            for line in handle:
-                if not (line.startswith("ATOM") or line.startswith("HETATM")):
-                    continue
-                try:
-                    atom_name = line[12:16].strip()
-                    atom_id = int(line[6:11].strip())
-                    x, y, z = angstrom_xyz_to_nm(
-                        float(line[30:38].strip()),
-                        float(line[38:46].strip()),
-                        float(line[46:54].strip()),
-                    )
-                except (ValueError, IndexError):
-                    continue
+    if path.endswith(".pdb") or any(line.startswith(("ATOM  ", "HETATM")) for line in header_lines):
+        for line in lines:
+            if line.startswith("CONECT"):
+                ids = [int(line[i : i + 5]) for i in range(6, len(line.rstrip()), 5) if line[i : i + 5].strip()]
+                bonds.update(tuple(sorted((ids[0], other))) for other in ids[1:])
+            if not line.startswith(("ATOM", "HETATM")):
+                continue
+            name = line[12:16].strip()
+            element = normalize_element_symbol(line[76:78]) or _extract_element(name)
+            xyz = angstrom_xyz_to_nm(float(line[30:38]), float(line[38:46]), float(line[46:54]))
+            add_atom(int(line[6:11]), name, element, np.array(xyz))
+        return _Structure("PDB", atoms, bonds or None)
 
-                coord = np.array([x, y, z])
-                coords_by_id[atom_id] = coord
-                coords_by_name[atom_name] = coord
-                elements_by_id[atom_id] = _extract_element(atom_name)
-        return coords_by_id, coords_by_name, elements_by_id
-
-    if is_mol2:
-        with open(structure_file, "r") as handle:
-            in_atom_section = False
-            for line in handle:
-                stripped = line.strip()
-                if stripped.startswith("@<TRIPOS>ATOM"):
-                    in_atom_section = True
-                    continue
-                if stripped.startswith("@<TRIPOS>") and in_atom_section:
-                    break
-                if not in_atom_section or not stripped:
-                    continue
-
-                parts = stripped.split()
-                if len(parts) < 6:
-                    continue
-                try:
-                    atom_id = int(parts[0])
-                    atom_name = parts[1]
-                    x, y, z = angstrom_xyz_to_nm(
-                        float(parts[2]),
-                        float(parts[3]),
-                        float(parts[4]),
-                    )
-                except ValueError:
-                    continue
-
-                atom_type_field = parts[5]
-                # MOL2 atom types carry explicit element identity (e.g. C.ar, O.2, S.O2).
-                # Prefer that over the atom name because some inputs use generic or reordered names.
-                element_symbol = normalize_element_symbol(atom_type_field.split(".", 1)[0])
-                if not element_symbol:
-                    element_symbol = _extract_element(atom_name)
-                coord = np.array([x, y, z])
-                coords_by_id[atom_id] = coord
-                coords_by_name[atom_name] = coord
-                elements_by_id[atom_id] = element_symbol
-        return coords_by_id, coords_by_name, elements_by_id
-
-    if is_sdf:
-        with open(structure_file, "r", encoding="utf-8", errors="ignore") as handle:
-            lines = handle.read().splitlines()
-        if len(lines) >= 4:
-            try:
-                n_atoms = int(lines[3][0:3].strip())
-            except ValueError:
-                n_atoms = 0
-            elem_counts: Dict[str, int] = {}
-            for idx, line in enumerate(lines[4 : 4 + n_atoms], start=1):
-                parts = line.split()
-                if len(parts) < 4:
-                    continue
-                try:
-                    x, y, z = angstrom_xyz_to_nm(float(parts[0]), float(parts[1]), float(parts[2]))
-                except ValueError:
-                    continue
-                elem = normalize_element_symbol(parts[3]) or parts[3]
-                elem_counts[elem] = elem_counts.get(elem, 0) + 1
-                aname = f"{elem}{elem_counts[elem]}"
-                coord = np.array([x, y, z])
-                coords_by_id[idx] = coord
-                coords_by_name[aname] = coord
-                elements_by_id[idx] = elem
-        return coords_by_id, coords_by_name, elements_by_id
-
-    with open(structure_file, "r") as handle:
-        lines = handle.readlines()
-
+    if len(lines) < 3 or int(lines[1]) != len(lines) - 3:
+        raise ValueError("GRO atom count does not match coordinate rows")
     for line in lines[2:-1]:
-        parts = line.split()
-        if len(parts) >= 7:
-            atom_name = parts[2]
-            atom_id = int(parts[3])
-            x = float(parts[4])
-            y = float(parts[5])
-            z = float(parts[6])
-        elif len(parts) >= 6:
-            atom_name = parts[1]
-            atom_id = int(parts[2])
-            x = float(parts[3])
-            y = float(parts[4])
-            z = float(parts[5])
-        else:
-            continue
-
         try:
-            coord = np.array([x, y, z])
-            coords_by_id[atom_id] = coord
-            coords_by_name[atom_name] = coord
-        except (ValueError, IndexError):
-            continue
-
-    return coords_by_id, coords_by_name, elements_by_id
+            name = line[10:15].strip()
+            index = int(line[15:20])
+            xyz = [float(line[i : i + 8]) for i in (20, 28, 36)]
+        except ValueError:
+            parts = line.split()
+            if len(parts) not in (6, 7, 9, 10):
+                raise ValueError(f"Malformed GRO atom: {line}") from None
+            offset = 1 if len(parts) in (6, 9) else 2
+            name, index = parts[offset], int(parts[offset + 1])
+            xyz = list(map(float, parts[offset + 2 : offset + 5]))
+        add_atom(index, name, _extract_element(name), np.array(xyz))
+    return _Structure("GRO", atoms, None)
 
 
 def _read_mol2_atom_names(mol2_file: Optional[str]) -> Tuple[Optional[List[str]], Set[str]]:
@@ -290,62 +202,128 @@ def _parse_mol2_bonds(mol2_file: str) -> List[Tuple[int, int]]:
                 continue
             if stripped.startswith("@<TRIPOS>") and in_bonds:
                 break
-            if not in_bonds or not stripped:
+            if not in_bonds or not stripped or stripped.startswith("#"):
                 continue
             parts = stripped.split()
-            if len(parts) >= 4:
-                try:
-                    bonds.append((int(parts[1]), int(parts[2])))
-                except ValueError:
-                    continue
+            if len(parts) < 4:
+                raise ValueError(f"Malformed MOL2 bond: {stripped}")
+            bonds.append(tuple(sorted((int(parts[1]), int(parts[2])))))
+    if len(set(bonds)) != len(bonds):
+        raise ValueError("Duplicate MOL2 bond")
     return bonds
 
 
-def _map_generic_itp_atoms_to_mol2(itp_file: str, mol2_file: str) -> Optional[Dict[int, int]]:
-    """Match generic-typed ITP atom indices onto the original MOL2 atom order via graph isomorphism."""
-    try:
-        import networkx as nx
-        from pathlib import Path
-        from prism.fep.gromacs.itp_builder import ITPBuilder
-    except Exception:
-        return None
+def _itp_bonds(itp_file: str, atom_ids: Set[int]) -> Set[Tuple[int, int]]:
+    """Read covalent endpoints, not the GROMACS bond function as a chemical order."""
+    bonds = set()
+    in_bonds = False
+    with open(itp_file) as handle:
+        for raw in handle:
+            line = raw.partition(";")[0].strip()
+            if line.startswith("["):
+                in_bonds = line.strip("[] \t").lower() == "bonds"
+            elif in_bonds and line and not line.startswith("#"):
+                parts = line.split()
+                if len(parts) < 3:
+                    raise ValueError(f"Malformed ITP bond: {line}")
+                u, v = int(parts[0]), int(parts[1])
+                if u == v or u not in atom_ids or v not in atom_ids:
+                    raise ValueError(f"Invalid ITP bond: {line}")
+                bonds.add((min(u, v), max(u, v)))
+    return bonds
 
-    parsed = ITPBuilder._parse_source_itp(Path(itp_file).read_text())
-    atom_names = parsed.get("atom_names", {})
-    bond_terms = parsed.get("sections", {}).get("bonds", [])
-    if not atom_names or not bond_terms:
-        return None
+
+def _itp_element(atom: Dict[str, Any]) -> str:
+    """Sequential force-field types carry no element; the explicit mass must agree."""
+    mass = atom["mass"]
+    # Allow rounded force-field masses, never the carbon default for unknown elements.
+    matches = [symbol for symbol, weight in _ATOMIC_MASSES.items() if abs(mass - weight) <= 0.1]
+    if len(matches) != 1:
+        raise ValueError(f"Unsupported ITP mass {mass} at atom {atom['id']}")
+    element = matches[0]
+    label = _extract_element(atom["name"])
+    if label in _ATOMIC_MASSES and label != element and any(c.isalpha() for c in atom["name"]):
+        raise ValueError(f"ITP element/mass mismatch for {atom['name']}: {mass}")
+    return element
+
+
+def _input_permutation(
+    itp_file: str, records: List[Dict[str, Any]], selected: List[Dict[str, Any]], structure: _Structure
+) -> Dict[int, int]:
+    """Prove the within-ligand bijection before using coordinates for cross-ligand matching."""
+    original_names = {atom["id"]: atom["name"] for atom in records}
+    elements = {atom["id"]: _itp_element(atom) for atom in selected}
+    atoms = structure.atoms
+    bonds = _itp_bonds(itp_file, set(original_names))
+    if not elements:
+        raise ValueError("No real ITP atoms in the selected state")
+    if structure.format == "GRO":
+        # A hybrid GRO retains all slots (including dummies) and the original names.
+        if list(atoms) != list(original_names):
+            raise ValueError("GRO atom IDs or order do not match the ITP")
+        for i, name in original_names.items():
+            if atoms[i].name != name[:5]:
+                raise ValueError(f"GRO atom name/order mismatch at ITP atom {i}: expected {name}")
+    elif len(elements) != len(atoms):
+        raise ValueError(f"ITP and {structure.format} atom counts differ")
+
+    bonds = {(u, v) for u, v in bonds if u in elements and v in elements}
+    if structure.bonds is not None:
+        if any(u == v or u not in atoms or v not in atoms for u, v in structure.bonds):
+            raise ValueError(f"Invalid {structure.format} bond endpoint")
+        if len(bonds) != len(structure.bonds) or (len(elements) > 1 and not bonds):
+            raise ValueError(f"Missing or inconsistent ITP/{structure.format} bonds")
+
+    permutation = {i: i for i in elements}
+    if structure.format in {"MOL2", "PDB"}:
+        # Prefer a complete name match to preserve identity across graph symmetries.
+        by_name = {atom.name: i for i, atom in atoms.items()}
+        names = {atom["id"]: atom["name"] for atom in selected}
+        if len(by_name) == len(atoms) and set(names.values()) == set(by_name):
+            permutation = {i: by_name[name] for i, name in names.items()}
+        elif structure.format == "MOL2":
+            permutation = _match_bond_graph(elements, bonds, structure)
+        elif structure.bonds is None:
+            raise ValueError("Cannot verify PDB atom order without matching names or bonds")
+
+    if set(permutation) != set(elements) or len(set(permutation.values())) != len(elements):
+        raise ValueError("Incomplete or non-bijective ITP coordinate permutation")
+    for i, j in permutation.items():
+        if j not in atoms or atoms[j].element != elements[i]:
+            raise ValueError(f"ITP/{structure.format} element or mass mismatch at atom {i}")
+    if structure.bonds is not None:
+        mapped_bonds = {tuple(sorted((permutation[u], permutation[v]))) for u, v in bonds}
+        if mapped_bonds != structure.bonds:
+            raise ValueError(f"ITP/{structure.format} bond connectivity mismatch")
+    return permutation
+
+
+def _match_bond_graph(
+    elements: Dict[int, str], bonds: Set[Tuple[int, int]], structure: _Structure
+) -> Dict[int, int]:
+    """Recover generator-local labels using a full element-labeled isomorphism."""
+    import networkx as nx
 
     itp_graph = nx.Graph()
-    for idx in atom_names.keys():
-        itp_graph.add_node(int(idx))
-    for term in bond_terms:
-        ai, aj = (int(term.atoms[0]), int(term.atoms[1]))
-        itp_graph.add_edge(ai, aj)
-    for node in itp_graph.nodes:
-        itp_graph.nodes[node]["degree"] = itp_graph.degree[node]
-
-    mol2_atoms = read_mol2_atoms(mol2_file)
+    itp_graph.add_nodes_from((i, {"element": element}) for i, element in elements.items())
+    itp_graph.add_edges_from(bonds)
     mol2_graph = nx.Graph()
-    for atom in mol2_atoms:
-        mol2_graph.add_node(atom.index)
-    for ai, aj in _parse_mol2_bonds(mol2_file):
-        mol2_graph.add_edge(ai, aj)
-    for node in mol2_graph.nodes:
-        mol2_graph.nodes[node]["degree"] = mol2_graph.degree[node]
-
+    for i, atom in sorted(structure.atoms.items(), key=lambda item: (item[1].name, item[0])):
+        mol2_graph.add_node(i, element=atom.element)
+    mol2_graph.add_edges_from(structure.bonds)
     matcher = nx.algorithms.isomorphism.GraphMatcher(
-        itp_graph,
-        mol2_graph,
-        node_match=lambda a, b: a.get("degree") == b.get("degree"),
+        itp_graph, mol2_graph, node_match=lambda a, b: a["element"] == b["element"]
     )
     if not matcher.is_isomorphic():
-        return None
+        raise ValueError("No element- and bond-preserving ITP/MOL2 permutation")
+    return matcher.mapping
 
-    mapping = {int(itp_idx): int(mol2_idx) for itp_idx, mol2_idx in matcher.mapping.items()}
-    if len(mapping) != len(atom_names):
-        return None
-    return mapping
+
+def _map_generic_itp_atoms_to_mol2(itp_file: str, mol2_file: str) -> Dict[int, int]:
+    """Return the same verified source permutation used by the ligand reader."""
+    records = _parse_itp_atoms(itp_file)
+    structure = _load_structure_coordinates(mol2_file)
+    return _input_permutation(itp_file, records, _select_state_atoms(records, None), structure)
 
 
 def _parse_itp_atoms(itp_file: str, capture_state_b_names: bool = False) -> List[Dict[str, Any]]:
@@ -358,13 +336,11 @@ def _parse_itp_atoms(itp_file: str, capture_state_b_names: bool = False) -> List
         for line in handle:
             line_stripped = line.strip()
 
-            if "[ atoms ]" in line.lower():
-                in_atoms_section = True
+            if line_stripped.startswith("["):
+                in_atoms_section = line_stripped.partition(";")[0].strip("[] \t").lower() == "atoms"
+                pending_name_b = None
                 continue
-            if line_stripped.startswith("[") and in_atoms_section:
-                in_atoms_section = False
-                continue
-            if not in_atoms_section:
+            if not in_atoms_section or line_stripped.startswith("#"):
                 continue
 
             if line_stripped.startswith(";"):
@@ -379,102 +355,56 @@ def _parse_itp_atoms(itp_file: str, capture_state_b_names: bool = False) -> List
                 line_stripped = line_stripped[:comment_idx].strip()
 
             parts = line_stripped.split()
-            if len(parts) < 8:
-                continue
-
             try:
                 atom_record = {
                     "id": int(parts[0]),
                     "name": parts[4],
                     "type_a": parts[1],
                     "charge_a": float(parts[6]),
+                    "mass_a": float(parts[7]),
                     "type_b": parts[8] if len(parts) >= 11 else None,
                     "charge_b": float(parts[9]) if len(parts) >= 11 else None,
+                    "mass_b": float(parts[10]) if len(parts) >= 11 else None,
                     "name_b": pending_name_b,
                 }
-            except (ValueError, IndexError):
-                pending_name_b = None
-                continue
+            except (ValueError, IndexError) as exc:
+                raise ValueError(f"Malformed ITP atom or missing mass: {line_stripped}") from exc
+            if atom_record["id"] != len(atoms_data) + 1:
+                raise ValueError(f"Expected consecutive ITP atom IDs in order: {line_stripped}")
+            if len(parts) in (9, 10):
+                raise ValueError(f"Incomplete ITP state B atom or mass: {line_stripped}")
 
             atoms_data.append(atom_record)
             pending_name_b = None
 
+    if not atoms_data:
+        raise ValueError(f"No ITP atoms found in {itp_file}")
     return atoms_data
 
 
 def _select_state_atoms(atoms_data: List[Dict[str, Any]], state: Optional[str]) -> List[Dict[str, Any]]:
     """Project parsed hybrid-ITP atoms onto a requested state representation."""
-    if state is None:
-        return [
-            {
-                "id": atom["id"],
-                "name": atom["name"],
-                "type": atom["type_a"],
-                "charge": atom["charge_a"],
-            }
-            for atom in atoms_data
-        ]
-
-    all_atom_names = {atom["name"] for atom in atoms_data}
+    hybrid = any(atom["type_b"] or atom["name_b"] for atom in atoms_data)
+    all_atom_names = {atom["name"] for atom in atoms_data} if hybrid else set()
     selected_atoms: List[Dict[str, Any]] = []
 
     for atom in atoms_data:
-        atom_name = atom["name"]
-        atom_type_a = atom["type_a"]
-        atom_type_b = atom["type_b"]
-
-        if state == "a":
-            if atom_type_a.startswith("DUM"):
+        source = "b" if state == "b" and atom["type_b"] is not None else "a"
+        if state is not None and atom[f"type_{source}"].startswith("DUM"):
+            continue
+        name = atom["name"]
+        if state == "b":
+            # Explicit FEbuilder names take precedence over suffix matching.
+            if source == "a" and not atom["name_b"] and f"{name}B" in all_atom_names:
                 continue
-            selected_atoms.append(
-                {
-                    "id": atom["id"],
-                    "name": atom_name,
-                    "type": atom_type_a,
-                    "charge": atom["charge_a"],
-                }
-            )
-            continue
-
-        if atom_type_b is not None:
-            if atom_type_b.startswith("DUM"):
-                continue
-            selected_atoms.append(
-                {
-                    "id": atom["id"],
-                    "name": atom["name_b"] or atom_name,
-                    "type": atom_type_b,
-                    "charge": atom["charge_b"],
-                }
-            )
-            continue
-
-        if atom_type_a.startswith("DUM"):
-            continue
-
-        # FEbuilder may store the B-state identity in comments even when a
-        # separate `XXXB` atom exists in the hybrid topology. That explicit
-        # comment should win over the suffix heuristic.
-        if atom["name_b"]:
-            selected_atoms.append(
-                {
-                    "id": atom["id"],
-                    "name": atom["name_b"],
-                    "type": atom_type_a,
-                    "charge": atom["charge_a"],
-                }
-            )
-            continue
-
-        if f"{atom_name}B" in all_atom_names:
-            continue
-
+            name = atom["name_b"] or name
         selected_atoms.append(
             {
                 "id": atom["id"],
-                "name": atom_name,
-                "type": atom_type_a,
-                "charge": atom["charge_a"],
+                "name": name,
+                "type": atom[f"type_{source}"],
+                "charge": atom[f"charge_{source}"],
+                "mass": atom[f"mass_{source}"],
             }
         )
 
@@ -521,17 +451,11 @@ def _extract_element(atom_name: str) -> str:
     #   - Uppercase: position code (CA, CB, CG, CD, CE, CZ = carbons)
     #   - Lowercase: part of two-letter element ONLY for rare elements (Fe, Cl, Br, etc.)
 
-    # Common two-letter elements in drug-like molecules that use lowercase
-    # These are the ONLY cases where the second letter matters
-    organic_two_letter_elements = {"Cl", "Br", "Fe", "Mg", "Ca", "Zn", "Cu", "Mn", "Se", "Si"}
-
-    # Check if this could be a two-letter element
-    if len(letters) >= 2:
-        # Check case pattern: two-letter elements are like "Cl", "Fe" (upper + lower)
-        if letters[0].isupper() and letters[1].islower():
-            candidate = letters[0] + letters[1]
-            if candidate in organic_two_letter_elements:
-                return candidate
+    # Uppercase halogens are common in GRO/ITP. Keep CA as carbon, not calcium.
+    if letters[:2].upper() in {"CL", "BR", "FE", "MG", "ZN", "CU", "MN", "SE", "SI"}:
+        return letters[:2].capitalize()
+    if letters.startswith("Ca"):
+        return "Ca"
 
     # Default: use first letter only (C, H, N, O, S, P, F, etc.)
     return letters[0].upper()
@@ -568,44 +492,29 @@ def read_mol2_atoms(mol2_file: str) -> List[Atom]:
 
     with open(mol2_file, "r") as f:
         for line in f:
+            line = line.strip()
             if line.startswith("@<TRIPOS>ATOM"):
                 in_atom_section = True
                 continue
             elif line.startswith("@<TRIPOS>") and in_atom_section:
                 break
 
-            if in_atom_section and line.strip():
-                parts = line.split()
-                if len(parts) >= 9:
-                    try:
-                        atom_id = int(parts[0])
-                        name = parts[1]
-                        x, y, z = angstrom_xyz_to_nm(
-                            float(parts[2]),
-                            float(parts[3]),
-                            float(parts[4]),
-                        )
-                        atom_type = parts[5]
-                        charge = float(parts[8])
-
-                        # Extract element from atom_type
-                        if "." in atom_type:
-                            element = normalize_element_symbol(atom_type.split(".")[0])
-                        else:
-                            element = normalize_element_symbol(atom_type)
-
-                        atoms.append(
-                            Atom(
-                                name=name,
-                                element=element,
-                                coord=np.array([x, y, z]),
-                                charge=charge,
-                                atom_type=atom_type,
-                                index=atom_id,
-                            )
-                        )
-                    except (ValueError, IndexError) as e:
-                        continue
+            if not in_atom_section or not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) < 6:
+                raise ValueError(f"Malformed MOL2 atom: {line}")
+            xyz = angstrom_xyz_to_nm(*map(float, parts[2:5]))
+            atoms.append(
+                Atom(
+                    name=parts[1],
+                    element=normalize_element_symbol(parts[5].partition(".")[0]),
+                    coord=np.array(xyz),
+                    charge=float(parts[8]) if len(parts) >= 9 else 0.0,
+                    atom_type=parts[5],
+                    index=int(parts[0]),
+                )
+            )
 
     return atoms
 
@@ -806,7 +715,9 @@ def read_hybrid_topology_dual(
     atoms_data_a = _select_state_atoms(atoms_data, "a")
     atoms_data_b = _select_state_atoms(atoms_data, "b")
 
-    coords_by_id, coords_by_name, _ = _load_structure_coordinates(gro_file)
+    coordinates = _load_structure_coordinates(gro_file).atoms
+    coords_by_id = {i: atom.coord for i, atom in coordinates.items()}
+    coords_by_name = {atom.name: atom.coord for atom in coordinates.values()}
 
     mol2_order, mol2_atom_names = _read_mol2_atom_names(mol2_file)
     _, mol2_atom_names_b = _read_mol2_atom_names(mol2_file_b)
